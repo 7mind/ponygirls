@@ -7,6 +7,8 @@ import base64, collections, contextlib, datetime, hashlib, http.client, json, ma
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 KiB, MiB, GiB = 1 << 10, 1 << 20, 1 << 30
 SERVER = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True)
@@ -23,7 +25,7 @@ def packaged(collector):
     return found[1], found[2]
 
 
-NODE, COLLECTOR = packaged(os.environ['CHRONICLE_COLLECTOR']) if os.environ.get('CHRONICLE_COLLECTOR') else (None, None)
+NODE, COLLECTOR = packaged(os.environ['CHRONICLE_COLLECTOR'])
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
@@ -472,7 +474,7 @@ class Fixture:
 
 # One line per sample: epoch ms, monotonic start and end (s), status; `stop` once the stop file appeared. A writer
 # thread owns the file, so a write held up by the disk (other processes' fsyncs) never delays the next sample.
-PROBE = r'''
+PROBE = 'media = ' + repr(MEDIA_TYPE) + r'''
 import os, queue, sys, threading, time, urllib.request
 url, out, period, timeout, stop = sys.argv[1], sys.argv[2], int(sys.argv[3]) / 1000, float(sys.argv[4]), sys.argv[5]
 lines = queue.SimpleQueue()
@@ -483,7 +485,8 @@ writer = threading.Thread(target=write); writer.start()
 while not os.path.exists(stop):
     wall, t0 = time.time(), time.monotonic()
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r: r.read(); status = r.status
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'Accept': media}), timeout=timeout) as r:
+            status = r.status if r.headers.get('Content-Type') == media and len(r.read(65537)) <= 65536 else 'invalid-reply'
     except Exception as e: status = type(e).__name__
     t1 = time.monotonic()
     lines.put(f"{int(wall * 1000)} {t0:.4f} {t1:.4f} {status}\n")
@@ -719,8 +722,9 @@ class Server:
                 self.probe.stop(time.monotonic())
                 raise AssertionError(f'the {label} server exited during start: {self.log_path.read_text()[-3000:]}')
             try:
-                with urllib.request.urlopen(self.origin + '/api/versions', timeout=1) as response:
-                    if response.status == 200:
+                probe = urllib.request.Request(self.origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
+                with urllib.request.urlopen(probe, timeout=1) as response:
+                    if response.status == 200 and response.headers.get('Content-Type') == MEDIA_TYPE:
                         break
             except OSError:
                 pass
@@ -766,7 +770,7 @@ NODE_GC = re.compile(r'ms: (Scavenge|Mark-Compact|Mark-Sweep|Minor Mark-Sweep)[^
 class Proxy:
     """The collector's endpoint: forwards every request to the server and logs method, path (ids elided), status,
     milliseconds and body bytes, and the answer of every request that is not a part (progress reports, opens, commits)."""
-    def __init__(self, root, target):
+    def __init__(self, root, target, codec):
         target = urllib.parse.urlsplit(target)
         self.log = open(root / 'proxy.log', 'a', buffering=1)
         log = self.log
@@ -785,11 +789,27 @@ class Proxy:
                 try:
                     upstream.request(self.command, self.path, body=body, headers={k: v for k, v in self.headers.items() if k.lower() not in ('host', 'connection', 'keep-alive')})
                     response = upstream.getresponse()
-                    data = response.read()
+                    data = response.read(64 * KiB + 1)
+                    assert len(data) <= 64 * KiB, 'oversized collector response'
                 finally:
                     upstream.close()
                 path = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', ':id', self.path)
-                answer = '' if path.endswith('/parts') and response.status < 300 else data[:300].decode(errors='replace')
+                answer = ''
+                if response.getheader('Content-Type') != MEDIA_TYPE:
+                    answer = 'no-ueba-reply'
+                elif response.status >= 300:
+                    failure = codec.decode('chronicle', 'Failure', data)
+                    answer = json.dumps(dict(code=failure['code']))[:300]
+                elif not path.endswith('/parts'):
+                    if path == '/api/collector/progress':
+                        kind = 'CollectorProgressAck'
+                    elif path.endswith('/commit') or path == '/api/ingest':
+                        kind = 'IngestReceipt'
+                    elif self.command == 'GET' and path == '/api/ingest/uploads':
+                        kind = 'UploadLimits'
+                    else:
+                        kind = 'UploadState'
+                    answer = json.dumps(codec.decode('chronicle', kind, data), separators=(',', ':'))[:300]
                 log.write(f'{int(started * 1000)} {(time.time() - started) * 1000:.1f} {self.command} {path} {response.status} {length} {len(data)} {answer}\n')
                 try:
                     self.send_response(response.status)
@@ -831,10 +851,10 @@ class Collector:
     logging proxy only with UPLOAD_BOUNDS_PROXY=1). After every run its `--status --json` is read: no `report-failed`
     diagnostic may remain (U8 finding 1), and the per-source `lastPass` of the incremental append (spec §2.2 item 6) is
     looked up there."""
-    def __init__(self, root, origin, token_file, max_file_bytes, max_messages):
+    def __init__(self, root, origin, token_file, max_file_bytes, max_messages, codec):
         self.root, self.home = root, root / 'home'
         self.config = root / 'collector.json'
-        self.proxy = Proxy(root, origin) if PROXY else None
+        self.proxy = Proxy(root, origin, codec) if PROXY else None
         self.config.write_text(json.dumps(dict(enabled=True, endpoint=self.proxy.origin if PROXY else origin, tokenFile=str(token_file),
                                                stateDir=str(root / 'collector-state'), homeDir=str(self.home), discoverYolo=False, quietMs=0,
                                                uploadProtocol='parts', maxFileBytes=max_file_bytes, maxScanBytes=max_file_bytes, maxMessages=max_messages,
@@ -935,16 +955,24 @@ class Cli:
         return '--output' in json.dumps(help_text)
 
 
-def login_cookie(origin, password):
+def reply(codec, response, name):
+    assert response.headers.get('Content-Type') == MEDIA_TYPE, (response.status, name)
+    data = response.read(64 * KiB + 1)
+    assert len(data) <= 64 * KiB, f'oversized {name}'
+    return codec.decode('chronicle', name, data)
+
+
+def login_cookie(origin, password, codec):
     """`chronicle_session=…` of a browser login as alice."""
-    request = urllib.request.Request(origin + '/api/login', method='POST', data=json.dumps(dict(login='alice', password=password)).encode(),
-                                     headers={'Content-Type': 'application/json', 'Origin': origin})
+    request = urllib.request.Request(origin + '/api/login', method='POST', data=codec.encode('chronicle', 'LoginRequest', dict(login='alice', password=password)),
+                                     headers={'Accept': MEDIA_TYPE, 'Content-Type': MEDIA_TYPE, 'Origin': origin})
     with urllib.request.urlopen(request, timeout=30) as response:
+        reply(codec, response, 'LoginResponse')
         return next(value.split(';')[0] for name, value in response.headers.items() if name.lower() == 'set-cookie' and value.startswith('chronicle_session='))
 
 
 class WebSocket:
-    """A minimal WebSocket client: text messages, masked frames out, continuation and control frames in (pings answered)."""
+    """WebSocket framing for Chronicle (binary) and Chromium DevTools (text); pings may interleave fragments."""
     def __init__(self, host, port, path, headers=(), timeout=600):
         self.socket = socket.create_connection((host, int(port)), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -973,26 +1001,26 @@ class WebSocket:
                                             else bytes([0x80 | 127]) + length.to_bytes(8, 'big'))
         self.socket.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
-    def send(self, value):
-        self.frame(1, json.dumps(value).encode())
-
-    def receive(self):
+    def receive(self, expected, limit):
         message = bytearray()
         while True:
             first, second = self.exact(2)
+            assert not (first & 0x70 or second & 0x80), 'unexpected extension or mask'
             length = second & 0x7f
             length = int.from_bytes(self.exact(2 if length == 126 else 8), 'big') if length >= 126 else length
-            payload = self.exact(length)
             opcode = first & 0x0f
-            if opcode == 9:
-                self.frame(10, payload)
+            if opcode in (9, 10):
+                assert first & 0x80 and length <= 125, 'invalid control frame'
+                payload = self.exact(length)
+                if opcode == 9:
+                    self.frame(10, payload)
                 continue
-            assert opcode in (0, 1, 10), f'websocket opcode {opcode}: {payload[:200]!r}'
-            if opcode == 10:
-                continue
-            message += payload
+            assert opcode == expected, f'websocket opcode {opcode}, expected {expected}'
+            assert length <= limit - len(message), 'oversized WebSocket reply'
+            message += self.exact(length)
             if first & 0x80:
-                return json.loads(message)
+                return bytes(message)
+            expected = 0  # continuation only
 
     def close(self):
         self.socket.close()
@@ -1001,19 +1029,26 @@ class WebSocket:
 class Rpc:
     """The browser protocol over the minimal WebSocket client (cookie login, Hello, the server's Ping answered): failure
     messages, which the CLI replaces by its own text, and pages read both ways."""
-    def __init__(self, origin, password):
+    def __init__(self, origin, password, codec):
         host, port = origin.removeprefix('http://').split(':')
-        self.socket = WebSocket(host, port, '/api/ws', [('Origin', origin), ('Cookie', login_cookie(origin, password))])
+        self.codec = codec
+        self.socket = WebSocket(host, port, '/api/ws', [('Origin', origin), ('Cookie', login_cookie(origin, password, codec))])
         hello = self.call({'Hello': {'versions': ['1.9.0']}})
         assert 'Hello' in hello, hello
 
+    def send(self, request, operation):
+        payload = self.codec.encode('chronicle', 'ClientEnvelope', dict(requestId=request, operation=operation))
+        assert len(payload) <= 64 * KiB
+        self.socket.frame(2, payload)
+
     def call(self, operation):
         request = str(uuid.uuid4())
-        self.socket.send(dict(requestId=request, operation=operation))
+        self.send(request, operation)
         while True:
-            envelope = self.socket.receive()
+            # This fixture requests messages (one page or one large record) and GetRaw errors only.
+            envelope = self.codec.decode('chronicle', 'ServerEnvelope', self.socket.receive(2, MAX_PAGE_BYTES + MiB))
             if 'Ping' in envelope['result']:
-                self.socket.send(dict(requestId=envelope['requestId'], operation={'Pong': envelope['result']['Ping']}))
+                self.send(envelope['requestId'], {'Pong': envelope['result']['Ping']})
             elif envelope['requestId'] == request:
                 return envelope['result']
 
@@ -1067,9 +1102,10 @@ class Chromium:
 
     def call(self, method, params=None, session=None):
         self.sequence += 1
-        self.socket.send(dict(id=self.sequence, method=method, params=params or {}, **({'sessionId': session} if session else {})))
+        command = dict(id=self.sequence, method=method, params=params or {}, **({'sessionId': session} if session else {}))
+        self.socket.frame(1, json.dumps(command).encode())
         while True:
-            message = self.socket.receive()
+            message = json.loads(self.socket.receive(1, MAX_PAGE_BYTES))
             if message.get('id') == self.sequence:
                 assert 'error' not in message, f'{method}: {message["error"]}'
                 return message['result']
@@ -1251,7 +1287,8 @@ class Harness:
         self.config.write_text(json.dumps(config))
         self.server = None
         self.form = None  # the stored form of the run's embedding space, once the leg has stated it (prepare)
-        self.collector = Collector(root, self.origin, self.token_file, max_file_bytes, DEPLOYMENT_MESSAGES)
+        self.codec = UebaFixture()
+        self.collector = Collector(root, self.origin, self.token_file, max_file_bytes, DEPLOYMENT_MESSAGES, self.codec)
         note(f'run {run} (stage {STAGE}): server heap {self.heap} B, indexing budget {self.budget}{" (default)" if SCALE == 1 else " (development scale)"}, '
              f'maxFileBytes {max_file_bytes} (server and collector), maxMessages {DEPLOYMENT_MESSAGES}, maxRecordBytes {RECORD_BYTES}, '
              f'maxBodyBytes {BODY_BYTES}, collector heap {COLLECTOR_HEAP_MB} MB, collector {"through the logging proxy" if PROXY else "direct"}')
@@ -1279,13 +1316,17 @@ class Harness:
 
     def api(self, method, path, body=None):
         token = self.token_file.read_text().strip()
-        request = urllib.request.Request(self.origin + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                         headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+        headers = {'Authorization': f'Bearer {token}', 'Accept': MEDIA_TYPE}
+        if body is not None:
+            headers['Content-Type'] = MEDIA_TYPE
+        request = urllib.request.Request(self.origin + path, method=method, headers=headers,
+                                         data=None if body is None else self.codec.encode('chronicle', 'UploadOpen', body))
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
-                return response.status, json.loads(response.read())
+                return response.status, reply(self.codec, response, 'UploadState')
         except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
+            with error:
+                return error.code, reply(self.codec, error, 'Failure')
 
     # --- the stored form of the embedding space's vectors
 
@@ -1580,7 +1621,7 @@ class Harness:
 
     def rpc(self, operation):
         """One operation on its own socket: an idle socket misses the server's 20 s heartbeat and is closed (1013)."""
-        socket = Rpc(self.origin, self.password.read_text().strip())
+        socket = Rpc(self.origin, self.password.read_text().strip(), self.codec)
         try:
             return socket.call(operation)
         finally:
@@ -1590,6 +1631,7 @@ class Harness:
         n = fixture.messages
         got = page['messages']
         expected = [fixture.message(i) for i in range(offset, min(n, offset + PAGE))]
+        # The server still pages by the stored PostgreSQL values, not the WebSocket representation.
         sizes = [len(json.dumps(m, separators=(',', ':')).encode()) for m in expected]
         within = len(expected) if sum(sizes) <= MAX_PAGE_BYTES else next(i for i in range(len(sizes)) if sum(sizes[:i + 1]) > MAX_PAGE_BYTES)
         check(f'{label}: messages page at offset {offset:,} through {client} ({len(got)} messages, {sum(sizes[:len(got)]):,} B, {elapsed:.2f} s) equals the synthetic messages',
@@ -1670,14 +1712,14 @@ class Harness:
         peak RSS), and by Chromium through the dashboard's download link (renderer JS heap). Each saved copy is removed
         once checked."""
         timeout = max(600, fixture.bytes / DOWNLOAD_MIN_RATE)
-        cookie = login_cookie(self.origin, self.password.read_text().strip())
+        cookie = login_cookie(self.origin, self.password.read_text().strip(), self.codec)
         outcome = {}
 
         def get(path, headers=()):
             request = urllib.request.Request(self.origin + path, headers={'Cookie': cookie, **dict(headers)})
             return urllib.request.urlopen(request, timeout=120)
-        with get(f'/api/raw/{session}/{revision}') as response:
-            manifest = json.loads(response.read())
+        with get(f'/api/raw/{session}/{revision}', [('Accept', MEDIA_TYPE)]) as response:
+            manifest = reply(self.codec, response, 'RawManifest')
         files = manifest['files']
         check(f'{label}: the raw manifest names one file of {fixture.bytes:,} bytes with the fixture\'s SHA-256',
               manifest['revision'] == revision and len(files) == 1 and int(files[0]['bytes']) == fixture.bytes and files[0]['sha256'] == fixture.sha256(), manifest)
@@ -2325,8 +2367,8 @@ def run_d(root):
 
 
 def run_e(root):
-    """Gate O (test-main-collector.sh, unchanged) against this tree's server: the server at the default heap, -XX:+PrintGC and
-    probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc.
+    """Gate O (test-main-collector.sh) against this tree's server: the server at the default heap, -XX:+PrintGC and
+    probed every 100 ms while it runs; both collectors' heaps bounded with --trace-gc.
     On an embedding space of the form `piece`, planted before gate O's start of the server, the leg's first
     (plant_piece): the form in which the leg's assertions were validated. test-raw-compat.sh, which follows, starts
     this tree's server alone since its half with the base server was retired: the leg starts no server of another
@@ -2335,7 +2377,7 @@ def run_e(root):
     assert shutil.which('git') is not None, 'git on PATH (the collector reads repositories)'
     server_log, probe, probe_stop, collector_log = root / 'server-E.log', root / 'probe-E.txt', root / 'probe-E.stop', root / 'collector-E.log'
     term = root / 'server-E.term'
-    server_wrapper, collector_wrapper = root / 'chronicle-server', root / 'chronicle-collector'
+    server_wrapper, old_wrapper, collector_wrapper = root / 'chronicle-server', root / 'old-collector', root / 'chronicle-collector'
     python = shlex.quote(sys.executable)
     server_wrapper.write_text(f"""#!/usr/bin/env bash
 if [[ ${{1-}} == serve || ${{1-}} == serve-standby ]]; then
@@ -2351,19 +2393,20 @@ if [[ ${{1-}} == serve || ${{1-}} == serve-standby ]]; then
 fi
 exec {shlex.quote(str(SERVER))} "$@"
 """)
-    collector_wrapper.write_text(f"""#!/usr/bin/env bash
-{shlex.quote(node)} --max-old-space-size={COLLECTOR_HEAP_MB} --trace-gc {shlex.quote(entry)} "$@" | tee -a {shlex.quote(str(collector_log))} | grep -v -E '^\\[[0-9]+:0x[0-9a-f]+\\]'
+    for wrapper, runtime, cli in ((old_wrapper, node, entry), (collector_wrapper, NODE, COLLECTOR)):
+        wrapper.write_text(f"""#!/usr/bin/env bash
+{shlex.quote(runtime)} --max-old-space-size={COLLECTOR_HEAP_MB} --trace-gc {shlex.quote(cli)} "$@" | tee -a {shlex.quote(str(collector_log))} | grep -v -E '^\\[[0-9]+:0x[0-9a-f]+\\]'
 exit "${{PIPESTATUS[0]}}"
 """)
-    for wrapper in (server_wrapper, collector_wrapper):
+    for wrapper in (server_wrapper, old_wrapper, collector_wrapper):
         wrapper.chmod(0o700)
     # The space of the servers that the two scripts start: each writes the example configuration's `embedding` block
     # with 3 dimensions (test-main-collector.sh, test-raw-compat.sh).
     embedding = dict(json.loads(Path('chronicle/config.example.json').read_text())['embedding'], dimensions=3)
     plant_piece(embedding)
     started = time.monotonic()
-    result = subprocess.run(['bash', 'chronicle/scripts/test-main-collector.sh'], env=dict(os.environ, CHRONICLE_SERVER=str(server_wrapper), MAIN_COLLECTOR=str(collector_wrapper),
-                            CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
+    result = subprocess.run(['bash', 'chronicle/scripts/test-main-collector.sh'], env=dict(os.environ, CHRONICLE_SERVER=str(server_wrapper), MAIN_COLLECTOR=str(old_wrapper),
+                            CHRONICLE_COLLECTOR=str(collector_wrapper), CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
     print(result.stdout, result.stderr[-4000:], sep='\n', flush=True)
     passed = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     check('E: gate O passes against the S2 server', result.returncode == 0 and passed and passed[-1]['status'] == 'passed', result.returncode)
@@ -2397,7 +2440,7 @@ exit "${{PIPESTATUS[0]}}"
     servers.append(server)
     text = collector_log.read_text(errors='replace') if collector_log.exists() else ''
     node_gcs = [(kind, float(before), float(after)) for kind, before, _, after, _ in NODE_GC.findall(text)]
-    collector = dict(label='E main collector (all --once/--status runs)', heapLimitMB=COLLECTOR_HEAP_MB, outOfMemory='heap out of memory' in text,
+    collector = dict(label='E legacy and current collectors (all invocations)', heapLimitMB=COLLECTOR_HEAP_MB, outOfMemory='heap out of memory' in text,
                      peakLiveHeapMB=max((after for kind, _, after in node_gcs if kind == 'Mark-Compact'), default=None),
                      peakHeapBeforeCollectionMB=max((before for _, before, _ in node_gcs), default=None))
     collectors.append(collector)
@@ -2405,8 +2448,8 @@ exit "${{PIPESTATUS[0]}}"
           f'{probe_summary.get("maxMs")} ms), none was missing for more than {probe_summary["allowedGapMs"]} ms (longest {probe_summary["maxGapMs"]} ms), '
           f'and the probe outlived the server', probe_summary['maxGapMs'] is not None and probe_ok(probe_summary), probe_summary)
     check('E: no out-of-memory on either side', server['outOfMemory'] == 0 and not collector['outOfMemory'], (server, collector))
-    # R2's raw read compatibility on the same owned database after gate O: tree server × base CLI, and tree × tree
-    # byte-exact (its own server, serve-standby).
+    # On the same owned database after gate O: legacy CLI refusal and byte-exact current raw reads
+    # (its own server, serve-standby).
     compat_started = time.monotonic()
     compat = subprocess.run(['bash', 'chronicle/scripts/test-raw-compat.sh'], env=dict(os.environ, CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=1800)
