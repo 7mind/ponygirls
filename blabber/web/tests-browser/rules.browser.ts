@@ -6,6 +6,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
+import { decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { RoomsResult } from "@ponygirls/blabber-api/blabber/api/RoomsResult.js";
+import { historyRequest, markRequest } from "./wire.ts";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import { openWorld, type World } from "./harness.ts";
@@ -40,7 +43,7 @@ test("P6, U16-10: a tall card of the person's below a new direct message: the me
     }), "its row is indeed out of the viewport");
     same(operations(world, "alice", "readMark"), marks, "no read mark for it");
     // U16-12: the proof is the service's record of the mark at the direct message, after its row entered the viewport.
-    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark") && Number(JSON.parse(response.request().postData() ?? "{}").seq) >= direct);
+    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark") && markRequest(response.request()).seq >= direct);
     await message(page, direct).scrollIntoViewIfNeeded();
     await marked;
     assert.ok(world.service.log.some((call) => call.operation === "readMark" && call.account === "alice" && (call.request as { seq: number }).seq >= direct), "the service recorded the mark at the direct message");
@@ -92,7 +95,7 @@ test("P6: more than a page of unread messages, the older page held: no mark unti
   for (let index = 0; index < PAGE_SIZE + 10; index++) seqs.push(await agent.post(`unread ${index}`));
   const before = await readSeq("alice", "long-unread");
   await scene(world, "alice", "#/rooms", async ({ page }) => {
-    const older = await holding(page, "/api/v1/history", false, (body) => typeof (JSON.parse(body) as { before: number | null }).before === "number");
+    const older = await holding(page, "/api/v1/history", false, (request) => historyRequest(request).before !== undefined);
     await page.evaluate(() => { location.hash = "#/room/long-unread"; });
     await message(page, seqs.at(-1)!).waitFor();
     assert.equal(await message(page, seqs[0]!).count(), 0, "the oldest unread messages are not loaded");
@@ -100,7 +103,7 @@ test("P6: more than a page of unread messages, the older page held: no mark unti
     await older.arrived;
     same(marksIn("alice", "long-unread"), [], "no read mark while the region below the loaded rows is unread");
     const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark")
-      && JSON.parse(response.request().postData() ?? "{}").seq === seqs.at(-1));
+      && markRequest(response.request()).seq === seqs.at(-1));
     await older.release();
     await message(page, seqs[0]!).waitFor();
     // The rows are displayed one after the other from the oldest: the mark follows them, one request at a time.
@@ -191,9 +194,11 @@ test("U16-07: a room's Join dialog ends with the room's acts when the room is co
     // The room leaves this account's list (as retention would remove its last record): a fresh, authoritative list.
     await page.route("**/api/v1/rooms", async (route) => {
       const answer = await route.fetch();
-      const body = await answer.json() as { rooms: Array<{ room: { id: string } }> };
+      const list = decodeUeba(RoomsResult.binCodec(), await answer.body());
+      const body = Buffer.from(encodeUeba(RoomsResult.binCodec(), new RoomsResult(list.rooms.filter((entry) => entry.room.id !== "lost-room"))));
+      const headers = { ...answer.headers(), "content-length": String(body.byteLength) };
       // A read the page aborted meanwhile (a newer epoch reads the list again) cannot be fulfilled; nothing else may fail.
-      await handOver(route, () => route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } }));
+      await handOver(route, () => route.fulfill({ response: answer, headers, body }));
     });
     await world.say("alice", "kept-room", "a commit that makes the page read its list again");
     await dialog.waitFor({ state: "detached" });

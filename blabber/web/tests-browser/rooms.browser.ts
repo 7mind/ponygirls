@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { failure, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { openWorld, type World } from "./harness.ts";
 import { goOffline, lacks, main, same, scene, shows, text } from "./scenes.ts";
 
@@ -11,7 +12,7 @@ let world: World;
 before(async () => { world = await openWorld(); });
 after(async () => { await world.close(); });
 
-const FAILURE = JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null });
+const FAILURE = failure("unavailable", "service unavailable");
 const row = (page: import("playwright-core").Page, room: string) => main(page).locator(".rl-row").filter({ has: page.getByRole("link", { name: room, exact: true }) });
 
 test("1b, 1c, 1d: joined, not joined and archived rooms; the two counts with 999+; activity the account may not see changes nothing", async () => {
@@ -71,7 +72,7 @@ test("1e: loading; 1f: an error with Retry keeps the rows read before", async ()
     // The held route stays, passing through (the socket's read of the list may still be in it); this one answers before it.
     let failing = true;
     // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
-    await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
+    await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: FAILURE }) : route.continue());
     await world.advance(60_000);
     const alert = page.getByRole("alert").filter({ hasText: "The room list could not be read" });
     await alert.waitFor();

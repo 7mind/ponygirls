@@ -5,6 +5,8 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { encodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { EPOCH, openWorld, PASSWORD, type World } from "./harness.ts";
 import { bar, freshHeartbeat, goOffline, indicator, message, nextAttempt, roster, same, scene, shows, text, timeline, toNextAttempt, until } from "./scenes.ts";
 
@@ -67,11 +69,13 @@ test("3b: offline with Reconnect: the bar, the roster marked possibly out of dat
   });
 });
 
+const UPDATED = { status: 200, contentType: UEBA_MEDIA_TYPE, body: Buffer.from(encodeUeba(VersionInfo.binCodec(), new VersionInfo("0.3.0", "0.3.0", ["0.3.0"]))) };
+
 test("3c: after a reconnect the server no longer serves this page's version: update required, with Reload", async () => {
   await world.join("alice", "updated");
   await scene(world, "alice", "#/room/updated", async ({ page }) => {
     await page.locator('button.conn[data-state="connected"]').waitFor();
-    await page.route("**/api/versions", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ current: "0.3.0", minimum: "0.3.0", supported: ["0.3.0"] }) }));
+    await page.route("**/api/versions", (route) => route.fulfill(UPDATED));
     world.service.live.closeSockets("alice", 1013);
     await page.locator('button.conn[data-state="reconnecting"]').waitFor();
     await indicator(page).click();
@@ -153,7 +157,7 @@ test("R14: a pong that does not come ends the socket at its deadline, not before
 test("R13: update required is said on the room list and on Connect an agent too, with Reload", async () => {
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     await page.locator('button.conn[data-state="connected"]').waitFor();
-    await page.route("**/api/versions", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ current: "0.3.0", minimum: "0.3.0", supported: ["0.3.0"] }) }));
+    await page.route("**/api/versions", (route) => route.fulfill(UPDATED));
     world.service.live.closeSockets("alice", 1013);
     await page.locator('button.conn[data-state="reconnecting"]').waitFor();
     await indicator(page).click();

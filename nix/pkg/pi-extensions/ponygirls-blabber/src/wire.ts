@@ -1,6 +1,6 @@
 /**
- * Shape checks for response JSON. The generated codecs cast fields without
- * checking them, so a response is checked here before it is decoded.
+ * Domain checks on the generated local projection of each decoded UEBA response:
+ * in particular, sequence numbers and counters are non-negative, and scores finite.
  */
 import { Accept_values } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity_values } from "@ponygirls/blabber-api/blabber/api/Activity.js";

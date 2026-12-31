@@ -4,7 +4,7 @@
  * secret (the repository's rule for test output). Messages are found by their sequence (`data-seq`).
  */
 import assert from "node:assert/strict";
-import type { BrowserContext, Locator, Page, Route } from "playwright-core";
+import type { BrowserContext, Locator, Page, Request, Route } from "playwright-core";
 import type { ModelsAnswers, World } from "./harness.ts";
 
 export interface Scene { context: BrowserContext; page: Page; errors: string[]; session: string | null }
@@ -189,13 +189,13 @@ export async function handOver(route: Route, act: () => Promise<void>): Promise<
 /** Holds the page's requests of `path` (those whose body satisfies `where`) until `release`; `answered`: the service
  * answers each at once and the answer is held (an answer of the state before a change, handed over after it). Released,
  * the route passes every request through; it goes where the scene ends. */
-export async function holding(page: Page, path: string, answered: boolean, where: (body: string) => boolean): Promise<{ arrived: Promise<void>; release(): Promise<void> }> {
+export async function holding(page: Page, path: string, answered: boolean, where: (request: Request) => boolean): Promise<{ arrived: Promise<void>; release(): Promise<void> }> {
   const held: Array<() => Promise<void>> = [];
   let arrive: () => void = () => undefined;
   const arrived = new Promise<void>((resolve) => { arrive = resolve; });
   let releasing = false;
   await page.route(`**${path}`, async (route) => {
-    if (releasing || !where(route.request().postData() ?? "")) { await handOver(route, () => route.continue()); return; }
+    if (releasing || !where(route.request())) { await handOver(route, () => route.continue()); return; }
     if (answered) {
       const response = await route.fetch();
       const handing = () => handOver(route, () => route.fulfill({ response }));

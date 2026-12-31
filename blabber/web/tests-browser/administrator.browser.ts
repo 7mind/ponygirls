@@ -14,6 +14,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
+import { failure, historyRequest, markRequest, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { openWorld, type World } from "./harness.ts";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import { audit, displayEveryRow, holding, lacks, main, message, roster, same, scene, shows, text, timeline } from "./scenes.ts";
@@ -329,7 +330,7 @@ test("a timeline page requested with the switch on and answered after it went of
   const seeded = await seed("late-page", true);
   await scene(world, "operator", "#/room/late-page", async ({ page }) => {
     await message(page, seeded.room).waitFor();
-    const switched = await holding(page, "/api/v1/history", true, (body) => (JSON.parse(body) as { othersDirect: boolean }).othersDirect);
+    const switched = await holding(page, "/api/v1/history", true, (request) => historyRequest(request).othersDirect);
     await switchByMenu(page);
     await switched.arrived;
     await bannerSwitch(page).click();
@@ -396,7 +397,6 @@ const marksIn = (room: string): number[] => world.service.log
   .filter((call) => call.operation === "readMark" && call.account === "operator" && (call.request as { room: string }).room === room)
   .map((call) => (call.request as { seq: number }).seq);
 const PAGE_SIZE = 50;
-type HistoryBody = { othersDirect: boolean; before: number | null };
 
 test("P6 with the switch: a switched page of others' direct messages only, an older unread room message not loaded and the older page held: no mark; once that message was displayed, the mark is it", async () => {
   await world.join("operator", "mark-hidden");
@@ -409,7 +409,7 @@ test("P6 with the switch: a switched page of others' direct messages only, an ol
   assert.ok(before < unread, "the room message is unread");
   await scene(world, "operator", "#/rooms", async ({ page }) => {
     // Nothing of the room is read without the switch (that page is held, then aborted); the older switched page is held.
-    const held = await holding(page, "/api/v1/history", false, (body) => { const request = JSON.parse(body) as HistoryBody; return !request.othersDirect || typeof request.before === "number"; });
+    const held = await holding(page, "/api/v1/history", false, (sent) => { const request = historyRequest(sent); return !request.othersDirect || typeof request.before === "number"; });
     await page.evaluate(() => { location.hash = "#/room/mark-hidden"; });
     await switchByMenu(page);
     await message(page, others.at(-1)!).waitFor();
@@ -420,7 +420,7 @@ test("P6 with the switch: a switched page of others' direct messages only, an ol
     await held.release();
     await message(page, unread).waitFor();
     same(await displayEveryRow(page), unread, "once the room message was displayed, the mark is it, not a row marked \"not addressed to you\"");
-    same(JSON.parse((await marked).request().postData() ?? "{}").seq, unread, "the mark sent");
+    same(markRequest((await marked).request()).seq, unread, "the mark sent");
     same(marksIn("mark-hidden"), [unread], "the service recorded that one mark");
   });
 });
@@ -435,13 +435,13 @@ test("P6 with the switch: rows of both kinds displayed: the mark is the highest 
   const top = await world.say("bob", "mark-mixed", "between others again", ["alice/human"]);
   assert.ok(await readSeq("mark-mixed") < first, "all unread");
   await scene(world, "operator", "#/rooms", async ({ page }) => {
-    const unswitched = await holding(page, "/api/v1/history", false, (body) => !(JSON.parse(body) as HistoryBody).othersDirect);
+    const unswitched = await holding(page, "/api/v1/history", false, (request) => !historyRequest(request).othersDirect);
     await page.evaluate(() => { location.hash = "#/room/mark-mixed"; });
     const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark"));
     await switchByMenu(page);
     await message(page, top).waitFor();
     same(await timeline(page).getAttribute("data-displayed-through"), String(second), "displayed through the highest unmarked row");
-    same(JSON.parse((await marked).request().postData() ?? "{}").seq, second, "the mark sent");
+    same(markRequest((await marked).request()).seq, second, "the mark sent");
     same(marksIn("mark-mixed"), [second], "the service recorded the mark at the highest unmarked row");
     await unswitched.release();
   });
@@ -453,7 +453,7 @@ test("a cold direct link of an administrator whose room list cannot be read: the
   let failing = true;
   const prepare = async (page: Page): Promise<void> => {
     await page.route("**/api/v1/rooms", (route) => failing
-      ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) })
+      ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, headers: { "Retry-After": "5" }, body: failure("unavailable", "service unavailable") })
       : route.continue());
   };
   await scene(world, "operator", "#/room/cold-link", async ({ page }) => {

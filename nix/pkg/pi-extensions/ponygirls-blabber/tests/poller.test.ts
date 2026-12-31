@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
+import { Failure } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { binary, encoded, refusal } from "./support/ueba.ts";
 import { Ack } from "@ponygirls/blabber-api/blabber/api/Ack.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
@@ -393,24 +396,23 @@ async function polledOverHttp(response: () => Response): Promise<{ notices: stri
 }
 
 test("HTTP 401 and 403 stop polling whatever the body is: another failure code, too large, or cut off", async () => {
-  const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const cutOff = (status: number): Response => new Response(new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode('{"code":"unav'));
+      controller.enqueue(encoded(Failure, { code: "unavailable", message: "wait" }).slice(0, -2));
       controller.error(new Error("connection reset"));
     },
-  }), { status });
+  }), { status, headers: { "Content-Type": UEBA_MEDIA_TYPE } });
   /** `{"code":…,"message":…,"deep":[[[…]]]}` with `depth` levels, well under the response bound. */
   const nested = (status: number, depth: number): Response => new Response(`{"code":"unavailable","message":"try later","deep":${"[".repeat(depth)}${"]".repeat(depth)}}`,
     { status, headers: { "Content-Type": "application/json" } });
   const cases: Array<[string, () => Response, string]> = [
-    ["401 with another code", () => json(401, { code: "invalid-token", message: "the token is not known" }), "unauthorized"],
-    ["401 with a retryable code", () => json(401, { code: "unavailable", message: "try later" }), "unauthorized"],
-    ["401 with an oversized body", () => new Response("x".repeat(2 * 1024 * 1024 + 1), { status: 401 }), "unauthorized"],
-    ["401 with a declared oversized body", () => new Response("{}", { status: 401, headers: { "Content-Length": String(64 * 1024 * 1024) } }), "unauthorized"],
+    ["401 with another code", () => refusal(401, { code: "invalid-token", message: "the token is not known" }), "unauthorized"],
+    ["401 with a retryable code", () => refusal(401, { code: "unavailable", message: "try later" }), "unauthorized"],
+    ["401 with an oversized body", () => binary(401, new Uint8Array(2 * 1024 * 1024 + 1)), "unauthorized"],
+    ["401 with a declared oversized body", () => binary(401, Uint8Array.of(0), { "Content-Length": String(64 * 1024 * 1024) }), "unauthorized"],
     ["401 cut off", () => cutOff(401), "unauthorized"],
     ["401 with HTML", () => new Response("<html>login</html>", { status: 401 }), "unauthorized"],
-    ["403 with another code", () => json(403, { code: "pending-approval", message: "the account awaits approval" }), "forbidden"],
+    ["403 with another code", () => refusal(403, { code: "pending-approval", message: "the account awaits approval" }), "forbidden"],
     ["403 cut off", () => cutOff(403), "forbidden"],
     // Under the size bound, parseable or not, and nested far deeper than any recursive walk survives.
     ["401 with deeply nested JSON", () => nested(401, 200_000), "unauthorized"],
@@ -443,10 +445,10 @@ test("a 401 whose body is still being read when the activity changes stops polli
       // The status has arrived; the body stalls until the request is withdrawn.
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode('{"code":"unauth'));
+          controller.enqueue(encoded(Failure, { code: "unauthorized", message: "no" }).slice(0, -2));
           signal.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")), { once: true });
         },
-      }), { status: 401 });
+      }), { status: 401, headers: { "Content-Type": UEBA_MEDIA_TYPE } });
     },
   });
   const poller = new Poller({

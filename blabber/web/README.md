@@ -4,7 +4,7 @@ The browser side of Blabber (design `docs/drafts/20261127-1430-blabber-product-d
 mockup and its build brief `docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`). React, TypeScript and Vite, as
 Haystack's and Chronicle's dashboards; the shared design system (`shared/ui-web`), account module (`shared/account-web`)
 and Models view (`shared/models-web`) are emitted beside the bundle under `/ui/`, `/account*.{js,css}` and
-`/models.js`, `/models-client.js`, `/models.css` (`vite.config.ts`, `sharedAssets`). The server serves the built files
+`/models.js`, `/models-client.js`, `/models-ueba.js`, `/models.css` (`vite.config.ts`, `sharedAssets`). The server serves the built files
 from its web root (`blabber/README.md`, "The web root").
 
 Units U15 (the reading part: the shell with masthead, room switcher, connection indicator, theme and account menus,
@@ -20,8 +20,8 @@ room at its message, or "Back to results" when retention removed it).
 | File | Holds |
 |---|---|
 | `src/wire.ts` | The routes a browser session uses, with the generated DTOs and codecs (`@ponygirls/blabber-api/…` is `blabber/generated/typescript`) |
-| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason`; every answer read through its exact shape (`blabber/api-shapes`) first, one that is neither the route's result nor a `Failure` an `InvalidResponse` (`invalid-response`, treated as no answer) |
-| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401; a frame that is not exactly a `LiveFrame` of a known kind is read as a `rooms` hint (the contract is silent on it) |
+| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason`; every answer decoded as one compact Baboon UEBA value and checked against its exact shape (`blabber/api-shapes`), one that is neither the route's result nor a `Failure` an `InvalidResponse` (`invalid-response`, treated as no answer) |
+| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401; text closes the connection, a binary UEBA hint that is not exactly a `LiveFrame` of a known kind is read as a `rooms` hint |
 | `src/workspace.ts` | The data layer of one credential (account and `Identity.tokenId`): room list, opened rooms, hints, timers, loss of access, the authority epoch, the server's `Retry-After` |
 | `src/participation.ts` | The person's part (U16): drafts per room, the frozen act of sending and its retry, join, leave, the read mark, under the mutation epoch the workspace reduces and ends |
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
