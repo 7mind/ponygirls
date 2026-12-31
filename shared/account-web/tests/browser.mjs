@@ -1478,6 +1478,146 @@ try {
     await page.locator('[data-view="sign-in"] [data-provider]').first().waitFor();
   });
 
+  // The duplicates of declared users (docs/drafts/20261231-0000-assigned-identity-duplicates/design.md §5.2), on the rows of
+  // withDuplicates (dev/fake-server.js). A control of a row is told by its `data-account-action`, a mark by its
+  // `data-account-mark`. What a case changes in the fake's users reaches the page with the next list it reads.
+  const userRow = (page, id) => page.locator(`table[data-list="users"] tr[data-row-id="${id}"]`);
+  const rowActions = (page, id) => userRow(page, id).locator('[data-account-action]').evaluateAll(nodes => nodes.map(node => node.dataset.accountAction).sort());
+  const rowMarks = (page, id) => userRow(page, id).locator('[data-account-mark]').evaluateAll(nodes => nodes.map(node => node.dataset.accountMark));
+  // Opens what a control of the row opens; the control is a button of the row or an item of its menu.
+  const rowControl = async (page, id, action) => {
+    const control = userRow(page, id).locator(`[data-account-action="${action}"]`);
+    if (!await control.isVisible()) await userRow(page, id).locator('button[aria-haspopup="menu"]').click();
+    await control.click();
+    const opened = page.locator('dialog[open]');
+    await opened.waitFor();
+    return opened;
+  };
+  const usersReads = page => page.evaluate(() => window.__accountFake.calls.filter(call => call.method === 'GET' && call.path === '/admin/users').length);
+  const usersReadAgain = (page, before, what) => page.waitForFunction(count => window.__accountFake.calls.filter(call => call.method === 'GET' && call.path === '/admin/users').length === count + 1, before)
+    .catch(() => assert.fail(`${what}: the list was not read again`));
+  const userPosts = calls => calls.filter(call => call.method === 'POST' && call.path.startsWith('/admin/users/')).map(call => [call.path, call.body, call.actor]);
+
+  await run('duplicates: a superseded or stranded row has its mark and neither the enabling nor the approval nor the change of role, whatever its status, and the deletion exactly when the account holds nothing', async ({ page, calls, open }) => {
+    await open('users-duplicates');
+    await userRow(page, 'dmitri-2').waitFor();
+    // As a server lists them once it has reconciled: disabled, the first one kept because it holds something.
+    assert.deepEqual([await rowMarks(page, 'dmitri-2'), await userRow(page, 'dmitri-2').locator('.col-actions button').count()], [['superseded'], 0], 'superseded and not deletable: no control at all');
+    assert.deepEqual([await rowMarks(page, 'dmitri-k'), await rowActions(page, 'dmitri-k'), await userRow(page, 'dmitri-k').locator('.col-actions button').count()], [['stranded'], ['delete'], 1], 'stranded and deletable: the deletion alone');
+    // The rows beside them: a disabled account that holds nothing is enabled or deleted; an application is approved; an account in use has its role changed.
+    assert.deepEqual([await rowActions(page, 'erin-west'), await rowActions(page, 'bob-stone'), await rowActions(page, 'carol-diaz')], [['delete', 'enable'], ['approve'], ['admin', 'disable']]);
+    assert.deepEqual(await Promise.all(['erin-west', 'bob-stone', 'carol-diaz', 'dmitri'].map(id => rowMarks(page, id))), [[], [], [], []], 'no mark without the member');
+    const filters = page.locator('[data-view="users"] .segmented button'), listed = () => page.locator('table[data-list="users"] tbody tr').evaluateAll(rows => rows.map(row => row.dataset.rowId));
+    await filters.nth(2).click();
+    assert.deepEqual(await listed(), ['dmitri-2', 'dmitri-k', 'erin-west'], 'the disabled filter has the superseded rows that are disabled');
+    await filters.first().click();
+    assert.equal(await page.locator('.account-nav a[data-section="users"] .count').textContent(), '2');
+
+    // Rows that the server's list has not reached yet have the status they still have, and are superseded all the same.
+    await page.evaluate(() => {
+      const user = id => window.__accountFake.state.users.find(entry => entry.id === id);
+      delete user('dmitri-2').deletable; Object.assign(user('dmitri-2'), { status: 'active', admin: true });
+      delete user('nora-3').namesake; user('nora-3').superseded = { by: 'nora' };
+    });
+    // The deletion: one confirmation of the danger kind, nothing to fill in; it posts to the user's route and the list is read again.
+    const removal = await rowControl(page, 'dmitri-k', 'delete');
+    assert.deepEqual([await removal.locator('button[type="submit"].btn-danger').count(), await removal.locator('input, select').count()], [1, 0]);
+    await removal.locator('button[type="submit"]').click();
+    await removal.waitFor({ state: 'detached' });
+    await userRow(page, 'dmitri-k').waitFor({ state: 'detached' });
+    assert.deepEqual(userPosts(calls), [['/admin/users/dmitri-k/delete', {}, 'actor-alice']]);
+    assert.deepEqual([await rowMarks(page, 'dmitri-2'), await rowActions(page, 'dmitri-2')], [['superseded'], ['disable']], 'superseded and still in use: it can be disabled, and nothing else');
+    assert.deepEqual([await rowMarks(page, 'nora-3'), await userRow(page, 'nora-3').locator('.col-actions button').count()], [['superseded'], 0], 'a superseded application is not approved');
+    assert.equal(await page.locator('.account-nav a[data-section="users"] .count').textContent(), '1', 'nor counted among those that wait for approval');
+  });
+
+  await run('duplicates: the approval of an account with a namesake leads with the declaration, cannot be sent before the box is ticked and names the declared user; without a namesake the dialog and the request are those of before', async ({ page, calls, open }) => {
+    await open('users-duplicates');
+    await userRow(page, 'nora-3').waitFor();
+    const application = page.locator('dialog[open]'), submit = application.locator('button[type="submit"]'), box = application.locator('input[type="checkbox"]'), fragment = application.locator('[data-account-identity-fragment]');
+    const submitDisabled = () => submit.isDisabled();
+    await rowControl(page, 'nora-3', 'approve');
+    assert.deepEqual([await box.count(), await submitDisabled()], [1, true], 'the approval waits for the confirmation');
+    assert.deepEqual([await box.isChecked(), JSON.parse(await fragment.textContent())], [false, { provider: 'github', subject: '10493001' }]);
+    assert.equal(await application.evaluate(node => (node.querySelector('[data-account-identity-fragment]').compareDocumentPosition(node.querySelector('input[type="checkbox"]')) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0), true, 'the declaration comes before the confirmation');
+    // A submission that is not a click on the button sends nothing either: Enter on the box, and the form submitted by script.
+    await box.press('Enter');
+    await application.locator('form').evaluate(form => form.requestSubmit());
+    await box.check();
+    assert.equal(await submitDisabled(), false);
+    await box.uncheck();
+    assert.equal(await submitDisabled(), true, 'taking the confirmation back disables the approval again');
+    await application.locator('form').evaluate(form => form.requestSubmit());
+    assert.deepEqual(userPosts(calls), [], 'nothing was sent without the confirmation');
+    // The request states the confirmation as the box has it: a button enabled past the page claims none, and the server refuses it.
+    await submit.evaluate(node => { node.disabled = false; });
+    await submit.click();
+    await application.locator('[role="alert"]:visible').waitFor();
+    assert.deepEqual([userPosts(calls), await submitDisabled()], [[['/admin/users/nora-3/approve', {}, 'actor-alice']], true]);
+    // An account in use that waits for review is approved the same way.
+    await page.evaluate(() => { Object.assign(window.__accountFake.state.users.find(user => user.id === 'nora-2'), { standing: 'waiting' }); });
+    await box.check();
+    await submit.click();
+    await application.waitFor({ state: 'detached' });
+    await userRow(page, 'nora-3').locator('button[aria-haspopup="menu"]').waitFor();
+    assert.deepEqual(userPosts(calls).slice(1), [['/admin/users/nora-3/approve', { distinctFrom: 'nora' }, 'actor-alice']]);
+    assert.deepEqual([await rowMarks(page, 'nora-3'), await rowMarks(page, 'nora-2')], [['namesake'], ['namesake']], 'the rows are marked, the approved one too');
+    assert.equal((await rowActions(page, 'nora-2')).includes('link'), false, 'an account that waits has the declaration in its approval');
+    await rowControl(page, 'nora-2', 'approve');
+    assert.deepEqual([await box.count(), await submitDisabled(), JSON.parse(await fragment.textContent())], [1, true, { provider: 'microsoft', subject: '00000000-0000-4000-8000-0000000000a2' }]);
+    await box.check();
+    await submit.click();
+    await application.waitFor({ state: 'detached' });
+    await userRow(page, 'nora-2').locator('[data-account-action="link"]').waitFor({ state: 'attached' });
+    assert.deepEqual(userPosts(calls).slice(2), [['/admin/users/nora-2/approve', { distinctFrom: 'nora' }, 'actor-alice']]);
+
+    // An account in use with a namesake: its menu gives the same declaration, and sends nothing.
+    const link = await rowControl(page, 'nora-2', 'link');
+    assert.deepEqual([JSON.parse(await fragment.textContent()), await link.locator('button[type="submit"]').count(), await box.count()], [{ provider: 'microsoft', subject: '00000000-0000-4000-8000-0000000000a2' }, 0, 0]);
+    await page.keyboard.press('Escape');
+    await link.waitFor({ state: 'detached' });
+
+    // Without a namesake: no box, the approval is enabled, and its body is empty.
+    await rowControl(page, 'bob-stone', 'approve');
+    assert.deepEqual([await box.count(), await submitDisabled()], [0, false]);
+    await submit.click();
+    await application.waitFor({ state: 'detached' });
+    assert.deepEqual(userPosts(calls).slice(3), [['/admin/users/bob-stone/approve', {}, 'actor-alice']]);
+  });
+
+  await run('duplicates: a refused approval, enabling or deletion keeps its dialog with the refusal and reads the list again', async ({ page, calls, open }) => {
+    await open('users-duplicates');
+    await userRow(page, 'nora-3').waitFor();
+    // Each time the server has moved on since the page read its list: `change` is what happened there.
+    const refused = async (id, action, change) => {
+      const reads = await usersReads(page);
+      await page.evaluate(([name, members]) => { Object.assign(window.__accountFake.state.users.find(user => user.id === name), members); }, [id, change]);
+      const opened = await rowControl(page, id, action), box = opened.locator('input[type="checkbox"]');
+      if (await box.count() > 0) await box.check();
+      await opened.locator('button[type="submit"]').click();
+      await opened.locator('[role="alert"]:visible').waitFor();
+      await usersReadAgain(page, reads, `${action} of ${id}`);
+      assert.equal(await opened.isVisible(), true, `${action} of ${id}: the dialog stays with the refusal`);
+      await page.keyboard.press('Escape');
+      await opened.waitFor({ state: 'detached' });
+    };
+    // The identity of a disabled account was assigned: enabling is forbidden. The row then is the one of the list read again.
+    await refused('erin-west', 'enable', { superseded: { by: 'dmitri' } });
+    await userRow(page, 'erin-west').locator('[data-account-mark="superseded"]').waitFor();
+    assert.deepEqual(await rowActions(page, 'erin-west'), ['delete']);
+    // The identity of an application was assigned: the server removes the application and answers that it is gone.
+    await refused('nora-3', 'approve', { superseded: { by: 'nora' } });
+    await userRow(page, 'nora-3').waitFor({ state: 'detached' });
+    // A declared user of that name appeared: an approval without the confirmation is invalid.
+    await refused('bob-stone', 'approve', { namesake: 'nora' });
+    await userRow(page, 'bob-stone').locator('[data-account-mark="namesake"]').waitFor();
+    // The account came to hold something: its deletion is forbidden.
+    await refused('dmitri-k', 'delete', { deletable: false });
+    await userRow(page, 'dmitri-k').locator('[data-account-action]').waitFor({ state: 'detached' });
+    assert.deepEqual(userPosts(calls), [['/admin/users/erin-west/enabled', { enabled: true }, 'actor-alice'], ['/admin/users/nora-3/approve', { distinctFrom: 'nora' }, 'actor-alice'],
+      ['/admin/users/bob-stone/approve', {}, 'actor-alice'], ['/admin/users/dmitri-k/delete', {}, 'actor-alice']]);
+  });
+
   await run('390 px: no account view scrolls sideways or clips text; table cells, row actions and dialogs stay within the viewport; Tab follows the reading order', async ({ page, errors }) => {
     const PHONE = { width: 390, height: 844 }, WIDE = { width: 1440, height: 900 };
     // Each scenario is driven into its state by the harness (with ?steps), on its own page: the states with a shown-once
@@ -1485,6 +1625,7 @@ try {
     const VIEWS = ['login-default', 'login-locked', 'login-totp', 'login-pending', 'signup-default', 'signup-pending', 'signup-enroll', 'recover-default',
       'settings-profile', 'settings-indexing', 'settings-indexing-managed', 'settings-password', 'settings-totp-replace', 'users-menu', 'users-indexing-override', 'settings-tokens-long-strings', 'users-long-strings',
       'signin-providers-password', 'signin-providers-only', 'waiting', 'refused', 'users', 'users-application', 'sign-in-methods', 'profile',
+      'users-duplicates', 'users-duplicates-approve', 'users-duplicates-link', 'users-duplicates-delete',
       'settings-tokens-secret', 'users-enroll-link'];
     const outside = view => view.evaluate(() => {
       const width = document.scrollingElement.clientWidth;
