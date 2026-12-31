@@ -70,8 +70,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const [action, service, name] = JSON.parse(read(header.readUInt32BE(0)));
     const data = read(header.readUInt32BE(4));
     const converter = await codec(service, name);
-    const out = action === 'encode' ? converter.encode(JSON.parse(data)) : Buffer.from(JSON.stringify(converter.decode(data)));
     const length = Buffer.allocUnsafe(4);
+    let out;
+    try {
+      out = action === 'encode' ? converter.encode(JSON.parse(data)) : Buffer.from(JSON.stringify(converter.decode(data)));
+    } catch {
+      // A refused message is not a failed subprocess. Do not log its inputs.
+      length.writeInt32BE(-1);
+      write(length);
+      continue;
+    }
     length.writeUInt32BE(out.byteLength);
     write(length);
     write(out);

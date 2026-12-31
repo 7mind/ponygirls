@@ -1,6 +1,7 @@
 """For owned acceptance fixtures only: run the checked-in Baboon codecs, not a second schema."""
 import atexit
 import json
+from contextlib import suppress
 from pathlib import Path
 import struct
 import subprocess
@@ -21,7 +22,8 @@ class UebaFixture:
 
     def close(self):
         with self._lock:
-            self._child.stdin.close()
+            with suppress(BrokenPipeError):
+                self._child.stdin.close()
             self._child.stdout.close()
             self._child.wait()
         atexit.unregister(self.close)
@@ -36,7 +38,9 @@ class UebaFixture:
             header = self._child.stdout.read(4)
             if len(header) != 4:
                 raise RuntimeError(f'codec exited during {action} of {service}.{name}')
-            size, = struct.unpack('>I', header)
+            size, = struct.unpack('>i', header)
+            if size < 0:
+                raise ValueError(f'codec refused {action} of {service}.{name}')
             result = self._child.stdout.read(size)
             if len(result) != size:
                 raise RuntimeError('truncated fixture codec output')
