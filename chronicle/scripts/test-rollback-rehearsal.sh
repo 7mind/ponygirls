@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Rollback rehearsal against the release deployed before this one, on demand: "the previous release, this release, and
 # back". Can the release that is deployed today be started again after this tree's has run? On one owned database the
-# servers run serve-standby one after the other, on one port:
+# servers run serve-standby one after the other, on one port. This rehearses the JSON → compact UEBA cutover:
+# each server uses its own client. Cross-protocol calls must fail; a carried sign-in is checked with the matching
+# client over the other release's unchanged state directory.
 #   1  the previous server on the new database: a synthetic session A is sent (POST /api/ingest with the configured
-#      token: the CLI has no command that sends one) and read back exactly through the previous CLI; token 1 is issued;
-#   2  this tree's server on the same database (the upgrade): both CLIs read A exactly and token 1 is accepted; session B
+#      token) and read back exactly through the previous CLI; token 1 is issued;
+#   2  this tree's server on the same database (the upgrade): both sessions read A exactly and token 1 is accepted; session B
 #      is sent and token 2 issued (rpc MintToken with a request id) through this release. The way back must still be
 #      open: where migration 044 is of the difference no embedding space of the form `text` is registered, and where 040
 #      is no start retargeted. A row there ends the run `closed`: the texts close the way back. A previous release that
@@ -18,8 +20,8 @@
 #   5  the previous server again: A and B (which this release wrote) read exactly through the previous CLI. Tokens 1 and
 #      2 are accepted as bearer credentials: asserted for every pair, from the contract. They are listed as the text
 #      of migration 035 says they come back (the creation times; token 2's id, name and scopes, not revoked): asserted
-#      where 035 is of the difference, recorded elsewhere. Token 2 is revoked through the previous CLI. This tree's CLI
-#      reads A and B too (recorded);
+#      where 035 is of the difference, recorded elsewhere. Token 2 is revoked through the previous CLI. The sign-in
+#      of this tree's CLI is tried too (recorded);
 #   6  this tree's server again: A and B read exactly. Token 2 is listed revoked and token 1 is accepted: asserted for
 #      every pair, from the contract. That the revoked token 2 is refused as a bearer credential, and token 1's
 #      creation time, are of the text of migration 035 alone: asserted where 035 is of the difference, recorded
@@ -89,7 +91,7 @@
 # The rehearsal of a rollout takes `piece` for a deployment whose archive was registered before migration 044 and has
 # had no change of the model (the team's, today), and `as-registered` after its first change of the model.
 #
-# PREVIOUS_REV is the full id of the commit that the release deployed today was built from: the release that the
+# PREVIOUS_REV is the full id of the commit that the previous (JSON) release was built from: the release that the
 # team's deployment runs, which its deployment repository and its Helm release name. From the repository root:
 #
 #   PREVIOUS_REV=<that commit>
@@ -118,7 +120,9 @@ command -v git >/dev/null || { echo 'git is required: the script reads PREVIOUS_
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
 import glob, hashlib, json, os, re, secrets, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request, uuid
+from contextlib import closing
 from pathlib import Path
+from scripts.ueba_fixture import MEDIA_TYPE, UebaFixture
 
 THIS_SERVER, THIS_CLI = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True), Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
 PREVIOUS_SERVER, PREVIOUS_CLI = Path(os.environ['PREVIOUS_SERVER']).resolve(strict=True), Path(os.environ['PREVIOUS_CLI']).resolve(strict=True)
@@ -141,7 +145,7 @@ EARLIER_SPACE = os.environ.get('EARLIER_SPACE')
 PLANT = """CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);
 INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'space',:'descriptor'::jsonb) ON CONFLICT DO NOTHING;
 """
-EXIT_AUTH = 3
+EXIT_AUTH, EXIT_PROTOCOL = 3, 6
 EXIT_NOT_COVERED, EXIT_CLOSED = 2, 3
 
 
@@ -362,7 +366,9 @@ STARTED = []
 
 
 class Server:
-    def __init__(self, root, label, binary, config, env):
+    def __init__(self, root, label, release, config, env):
+        self.release = release
+        binary, self.media = {'previous': (PREVIOUS_SERVER, 'application/json'), 'this': (THIS_SERVER, MEDIA_TYPE)}[release]
         self.label, self.path = label, root / f'{label}.log'
         self.log = self.path.open('x')
         configured = json.loads(config.read_text())
@@ -377,13 +383,15 @@ class Server:
         the server's line that it listens on that port. The second makes the answer this server's: another listener
         on the port that answers 200 while this process is still starting leaves no such line in this log. `exited`
         once the process has ended; `neither` after `seconds`."""
+        probe = urllib.request.Request(self.origin + '/api/versions', headers={'Accept': self.media})
         deadline = time.monotonic() + seconds
         while True:
             if self.process.poll() is not None:
                 return 'exited'
             try:
-                with DIRECT.open(self.origin + '/api/versions', timeout=1) as response:
+                with DIRECT.open(probe, timeout=1) as response:
                     if response.status == 200 and self.listens.search(ANSI.sub('', self.output())) is not None:
+                        assert response.headers.get_all('Content-Type') == [self.media], 'unexpected versions media type'
                         return 'ready'
             except OSError:
                 pass
@@ -413,14 +421,28 @@ class Server:
             self.log.close()
 
 
-def post(origin, path, token, body):
-    request = urllib.request.Request(origin + path, method='POST', data=json.dumps(body).encode(),
-                                     headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
-    try:
-        with DIRECT.open(request, timeout=30) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as failure:
-        return failure.code, failure.read()
+def ingest(wire, server, token, body):
+    """Use each release's wire explicitly. A refused JSON write must not consume the new source's revision."""
+    url = server.origin + '/api/ingest'
+    headers = {'Authorization': f'Bearer {token}', 'Content-Type': server.media, 'Accept': server.media}
+    if server.release == 'previous':
+        data = json.dumps(body).encode()
+    else:
+        old = json.dumps(dict(body, requestId=str(uuid.uuid4()))).encode()
+        for accept, expected in (('application/json', 406), (MEDIA_TYPE, 415)):
+            legacy = urllib.request.Request(url, data=old, headers={**headers, 'Content-Type': 'application/json', 'Accept': accept})
+            try:
+                with DIRECT.open(legacy, timeout=30):
+                    raise AssertionError('the upgraded server accepted JSON ingest')
+            except urllib.error.HTTPError as failure:
+                with failure:
+                    check(f'step 2: JSON ingest with Accept {accept} is refused before writing',
+                          failure.code == expected and not failure.read(1) and failure.headers.get('Cache-Control') == 'no-store', failure.code)
+        data = wire.encode('chronicle', 'IngestRequest', body)
+    with DIRECT.open(urllib.request.Request(url, data=data, headers=headers), timeout=30) as response:
+        assert response.status == 200 and response.headers.get_all('Content-Type') == [server.media]
+        data = response.read(8192)
+        return json.loads(data) if server.release == 'previous' else wire.decode('chronicle', 'IngestReceipt', data)
 
 
 def interrupted(signal_number, _frame):
@@ -472,7 +494,7 @@ def main():
         print('earlier space -', 'planted before step 1 as a release before migration 044 registered it: the form piece' if EARLIER_SPACE == 'piece'
               else 'registered by the previous server itself at step 1', flush=True)
 
-    with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary, closing(UebaFixture()) as wire:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH', 'NODE_V8_COVERAGE')}
         env.update(HOME=str(root / 'home'))
@@ -506,8 +528,8 @@ def main():
             path.write_text(json.dumps(value))
             return path
 
-        def cli(who, *args, token=None, stdin=None):
-            selected = dict(env, CHRONICLE_STATE_DIR=str(root / f'{who}-cli'))
+        def cli(who, *args, token=None, stdin=None, state=None):
+            selected = dict(env, CHRONICLE_STATE_DIR=str(root / f'{state or who}-cli'))
             if token is not None:
                 selected['CHRONICLE_TOKEN_FILE'] = str(token)
             source = dict(stdin=subprocess.DEVNULL) if stdin is None else dict(input=stdin)
@@ -523,33 +545,47 @@ def main():
 
         signed = {}
 
-        def sign_in(step, who):
-            result = cli(who, 'login', '--login', 'alice', '--password-file', str(root / 'password'))
-            check(f'step {step}: the {who} CLI signs in', result.returncode == 0, said(result))
-            signed[who] = step
+        def sign_in(step, client, state=None):
+            state = state or client
+            result = cli(client, 'login', '--login', 'alice', '--password-file', str(root / 'password'), state=state)
+            check(f'step {step}: the {client} CLI signs in ({state} state)', result.returncode == 0, said(result))
+            signed[state] = step
 
-        def carried(step, who, by_the_texts):
-            """Whether the sign-in that a CLI made at an earlier step is still accepted (`settings` is of the human
-            session alone). Asserted where the texts say that sign-ins are carried; elsewhere recorded, and a sign-in
-            that is refused is made again so that the run goes on."""
-            result = cli(who, 'settings', '--json')
-            told(by_the_texts, f'step {step}: the {who} CLI\'s sign-in of step {signed[who]} is still accepted, with no new sign-in', result.returncode == 0, said(result))
+        def carried(step, client, state, by_the_texts):
+            """Check the sign-in, not wire compatibility: the server's own CLI uses the unchanged state directory.
+            Asserted where the texts say sign-ins are carried; elsewhere recorded and a refused sign-in made again."""
+            result = cli(client, 'settings', '--json', state=state)
+            told(by_the_texts, f'step {step}: the sign-in of step {signed[state]} ({state} state) is still accepted, with no new sign-in', result.returncode == 0, said(result))
             if result.returncode != 0:
-                sign_in(step, who)
+                sign_in(step, client, state)
 
         sessions = {}
 
+        def refused_client(step, who):
+            # The wrong client already has a sign-in for this origin. Neither HTTP nor WS may work by downgrading.
+            result = cli(who, 'settings', '--json')
+            check(f'step {step}: the {who} CLI cannot read settings across the cutover',
+                  result.returncode == EXIT_PROTOCOL and b'protocol-error' in result.stderr and not result.stdout, said(result))
+            for name, (identifier, _) in sessions.items():
+                result = cli(who, 'raw', identifier, '--revision', '1', '--json')
+                # An old CLI may report a binary-only close (1003) as unavailable rather than protocol-error.
+                check(f'step {step}: the {who} CLI cannot read {name} across the cutover',
+                      result.returncode == EXIT_PROTOCOL and not result.stdout and
+                      (b'protocol-error' in result.stderr or who == 'previous' and b'unavailable' in result.stderr), said(result))
+
         def send(step, name, server, texts):
             body, files = session(name, texts)
-            status, answer = post(origin, '/api/ingest', ingest_secret, body)
-            check(f'step {step}: session {name} is sent through {server} (POST /api/ingest with the configured token)', status == 200, (status, answer[:300]))
-            sessions[name] = (json.loads(answer)['sessionId'], files)
+            answer = ingest(wire, server, ingest_secret, body)
+            check(f'step {step}: session {name} is sent (POST /api/ingest with the configured token)',
+                  answer['requestId'] == body['requestId'] and answer['revision'] == 1, answer)
+            sessions[name] = (answer['sessionId'], files)
 
-        def reads(step, who, name, by_the_texts=True):
+        def reads(step, client, name, by_the_texts=True, *, state=None):
             identifier, files = sessions[name]
-            result = cli(who, 'raw', identifier, '--revision', '1', '--json')
+            state = state or client
+            result = cli(client, 'raw', identifier, '--revision', '1', '--json', state=state)
             exact = result.returncode == 0 and json.loads(result.stdout)['Raw']['result']['files'] == files
-            told(by_the_texts, f'step {step}: the {who} CLI reads session {name} exactly', exact, said(result) if result.returncode != 0 else 'the files are not those that were sent')
+            told(by_the_texts, f'step {step}: the {client} CLI reads session {name} exactly ({state} state)', exact, said(result) if result.returncode != 0 else 'the files are not those that were sent')
 
         def listed(who):
             return {t['id']: t for t in ok(who, 'tokens', 'list')['tokens']}
@@ -568,11 +604,12 @@ def main():
         def times(tokens, identifiers):
             return {identifier: tokens.get(identifier, {}).get('createdAt') for identifier in identifiers}
 
-        def start(step, label, binary, configuration, what):
-            server = Server(root, label, binary, configuration, env)
+        def start(step, label, release, what):
+            server = Server(root, label, release, configurations[release], env)
             outcome = server.outcome(READY_SECONDS)
             check(f'step {step}: {what} (its own log has the line that it listens on the port, and GET /api/versions there answers 200)', outcome == 'ready',
                   f'{outcome}: {server.output()[-2000:]}')
+            return server
 
         def stop():
             STARTED[-1].stop()
@@ -647,7 +684,7 @@ def main():
             """The previous server, started where the texts say that it refuses: its process ends with a status that is
             not 0, its output has the texts' line, whole, and it leaves nothing."""
             before = shape()
-            refused = Server(root, f'previous-refused-{len(STARTED)}', PREVIOUS_SERVER, previous_config, env)
+            refused = Server(root, f'previous-refused-{len(STARTED)}', 'previous', previous_config, env)
             outcome = refused.outcome(REFUSAL_SECONDS)
             refused.stop()
             check(f'{step}: the previous server does not start {where}: its process ends with a status that is not 0',
@@ -663,13 +700,13 @@ def main():
                 earlier, descriptor = declared_space(previous_config)
                 planted = psql('-v', f'space={earlier}', '-v', f'descriptor={descriptor}', '-f', '-', script=PLANT)
                 check('step 1: the row of the previous configuration\'s embedding space is planted as a release before migration 044 registered it', planted.returncode == 0, planted.stderr)
-            start(1, 'previous-1', PREVIOUS_SERVER, previous_config, 'the previous server starts on the new database')
+            previous_server = start(1, 'previous-1', 'previous', 'the previous server starts on the new database')
             if EARLIER_SPACE == 'piece':
                 check('step 1: the registry holds that one space, in the form piece', sql('SELECT id, vector_form FROM ch_embedding_spaces') == [f'{earlier}|piece'],
                       sql('SELECT id, vector_form FROM ch_embedding_spaces'))
             retargeted.update(count=recorded_retargetings(), target='previous')
             sign_in(1, 'previous')
-            send(1, 'A', 'the previous server', ['first é question', 'second 🙂 answer'])
+            send(1, 'A', previous_server, ['first é question', 'second 🙂 answer'])
             reads(1, 'previous', 'A')
             minted = ok('previous', 'tokens', 'mint', '--name', 'rehearsal-first', '--scopes', 'Read', '--secret-out', str(root / 'first-token'), '--yes')
             first = minted['token']['id']
@@ -681,17 +718,21 @@ def main():
             stop()
 
             # 2. This server on the same database: the upgrade.
-            start(2, 'this-1', THIS_SERVER, this_config, 'this server starts on the previous release\'s database')
+            this_server = start(2, 'this-1', 'this', 'this server starts on the previous release\'s database')
             model(2, 'this')
-            carried(2, 'previous', sessions_move)
-            reads(2, 'previous', 'A')
+            refused_client(2, 'previous')
+            carried(2, 'this', 'previous', sessions_move)
+            reads(2, 'this', 'A', state='previous')
             sign_in(2, 'this')
             reads(2, 'this', 'A')
-            for who in ('this', 'previous'):
-                check(f'step 2: token 1 is accepted as a bearer credential through the {who} CLI', *accepted(who, root / 'first-token'))
-            send(2, 'B', 'this server', ['third question, of this release', 'fourth ✓ answer'])
-            for who in ('this', 'previous'):
-                reads(2, who, 'B')
+            # Bearer whoami still uses MCP, but a CLI first checks /api/versions on its own wire.
+            old = cli('previous', 'whoami', '--auth', 'bearer', '--json', token=root / 'first-token')
+            check('step 2: the previous CLI cannot pass the version probe',
+                  old.returncode == EXIT_PROTOCOL and b'protocol-error' in old.stderr and not old.stdout, said(old))
+            check('step 2: token 1 is accepted as a bearer credential through this CLI', *accepted('this', root / 'first-token'))
+            send(2, 'B', this_server, ['third question, of this release', 'fourth ✓ answer'])
+            for state in ('this', 'previous'):
+                reads(2, 'this', 'B', state=state)
             mint['request'] = str(uuid.uuid4())
             minted = cli('this', 'rpc', '--file', '-', '--yes', '--secret-out', str(root / 'second-token'), '--request-id', mint['request'], '--json',
                          stdin=json.dumps({'MintToken': {'name': 'rehearsal-second', 'scopes': ['Read']}}).encode())
@@ -742,7 +783,7 @@ def main():
                 refusal('step 3', 'on the upgraded database, with no way back applied', REFUSAL)
             else:
                 before = recorded_shape()
-                start(3, 'previous-2', PREVIOUS_SERVER, previous_config, 'the previous server starts on the upgraded database, with no way back applied')
+                start(3, 'previous-2', 'previous', 'the previous server starts on the upgraded database, with no way back applied')
                 model(3, 'previous')
                 stop()
                 after = recorded_shape()
@@ -761,12 +802,12 @@ def main():
                 record('step 4: the ways back', 'none is required by the difference')
 
             # 5. The previous server again.
-            start(5, 'previous-3', PREVIOUS_SERVER, previous_config, 'the previous server starts' + (' after the ways back' if required else ' again'))
+            start(5, 'previous-3', 'previous', 'the previous server starts' + (' after the ways back' if required else ' again'))
             model(5, 'previous')
             if MODEL_CHANGE:
                 spaces(5)
                 change_records(5)
-            carried(5, 'previous', sessions_move)
+            carried(5, 'previous', 'previous', sessions_move)
             for name in ('A', 'B'):
                 reads(5, 'previous', name)
             # Tokens, here and at step 6. Asserted for every pair, from CONTRACT.md: an issued token with the scope Read is
@@ -786,25 +827,26 @@ def main():
             for number, name in ((1, 'first-token'), (2, 'second-token')):
                 check(f'step 5: token {number} is accepted as a bearer credential by the previous server', *accepted('previous', root / name))
             receipt(5, 'previous')
-            # After a rollback the installed CLIs are this release's: no text speaks of them against the previous server.
-            carried(5, 'this', False)
+            refused_client(5, 'this')
+            carried(5, 'previous', 'this', False)
             for name in ('A', 'B'):
-                reads(5, 'this', name, False)
+                reads(5, 'previous', name, False, state='this')
             ok('previous', 'tokens', 'revoke', second, '--yes')
             check('step 5: the previous CLI revokes token 2, and the previous server lists it revoked', listed('previous')[second]['revoked'])
             stop()
 
             # 6. This server again.
-            start(6, 'this-2', THIS_SERVER, this_config, 'this server starts again')
+            start(6, 'this-2', 'this', 'this server starts again')
             model(6, 'this')
+            refused_client(6, 'previous')
             if MODEL_CHANGE:
                 spaces(6)
                 change_records(6)
-            for who in ('this', 'previous'):
-                carried(6, who, sessions_move)
-            for who in ('this', 'previous'):
+            for state in ('this', 'previous'):
+                carried(6, 'this', state, sessions_move)
+            for state in ('this', 'previous'):
                 for name in ('A', 'B'):
-                    reads(6, who, name)
+                    reads(6, 'this', name, state=state)
             at_6 = listed('this')
             check('step 6: token 2, which the previous release revoked, is listed revoked', second in at_6 and at_6[second]['revoked'], at_6.get(second))
             answer = cli('this', 'whoami', '--auth', 'bearer', '--json', token=root / 'second-token')

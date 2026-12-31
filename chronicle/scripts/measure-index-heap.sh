@@ -34,7 +34,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
 import hashlib, http.client, json, math, os, random, re, secrets, signal, socket, subprocess, sys, tempfile, time, uuid
+from contextlib import closing
 from pathlib import Path
+from scripts.ueba_fixture import MEDIA_TYPE, UebaFixture
 
 MIB = 1 << 20
 SERVER = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True)
@@ -152,12 +154,15 @@ ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
 
 PROBE = r'''
 import sys, time, urllib.request
+from scripts.ueba_fixture import MEDIA_TYPE
 url, out, period, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+probe = urllib.request.Request(url, headers={'Accept': MEDIA_TYPE})
 with open(out, 'a', buffering=1) as f:
     while True:
         start = time.time()
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
+            with urllib.request.urlopen(probe, timeout=timeout) as response:
+                assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
                 response.read(); status = str(response.status)
         except Exception as error:
             status = type(error).__name__
@@ -273,24 +278,61 @@ class Fixture:
         pads = [int(padding * weight / total) for weight in weights]
         pads[-1 if weights[-1] else next(i for i in range(self.lines - 1, -1, -1) if weights[i])] += padding - sum(pads)
         raw_digest, reduced_digest = hashlib.sha256(), hashlib.sha256()
-        sizes = dict(raw=0, rawEncoded=0, reduced=0, reducedEncoded=0, messagesEncoded=0)
         derived_count = 0
-        with open(self.directory / 'session.jsonl', 'wb') as raw, open(self.directory / 'raw.part', 'wb') as raw_part, \
-                open(self.directory / 'reduced.part', 'wb') as reduced_part, open(self.directory / 'messages.part', 'wb') as messages_part:
+        with open(self.directory / 'session.jsonl', 'wb') as raw, open(self.directory / 'reduced.jsonl', 'wb') as reduced, \
+                open(self.directory / 'messages.jsonl', 'wb') as messages:
             for index in range(self.lines):
                 record, derived = self.record(index, pads[index])
-                line = compact(record) + '\n'
-                skeleton = compact({key: record[key] for key in ('type', 'id', 'parentId', 'timestamp') if key in record}) + '\n'
-                for value, digest, file, key in ((line, raw_digest, raw, 'raw'), (skeleton, reduced_digest, None, 'reduced')):
-                    data = value.encode(); digest.update(data); sizes[key] += len(data)
-                    if file is not None:
-                        file.write(data)
-                    encoded = json.dumps(value, ensure_ascii=False)[1:-1].encode()
-                    (raw_part if key == 'raw' else reduced_part).write(encoded); sizes[key + 'Encoded'] += len(encoded)
+                line = (compact(record) + '\n').encode()
+                skeleton = (compact({key: record[key] for key in ('type', 'id', 'parentId', 'timestamp') if key in record}) + '\n').encode()
+                raw.write(line); raw_digest.update(line)
+                reduced.write(skeleton); reduced_digest.update(skeleton)
                 if derived is not None:
-                    encoded = ((',' if derived_count else '') + compact(derived)).encode()
-                    messages_part.write(encoded); sizes['messagesEncoded'] += len(encoded); derived_count += 1
-        return dict(lines=self.lines, messages=derived_count, rawDigest=raw_digest.hexdigest(), reducedDigest=reduced_digest.hexdigest(), **sizes)
+                    messages.write((compact(derived) + '\n').encode()); derived_count += 1
+            return dict(lines=self.lines, messages=derived_count, raw=raw.tell(), rawDigest=raw_digest.hexdigest(), reducedDigest=reduced_digest.hexdigest())
+
+
+# A 556 MB file exceeds V8's single-string limit, as can a JSON projection of a request that fits on the wire.
+# Read the derived messages separately. Skip the full raw file only if even its UTF-8 bytes plus the message texts
+# already exceed the bound; otherwise decide by the actual compact encoding. Exit before measuring the server.
+ENCODE = r'''
+import { createReadStream, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { codec } from './scripts/ueba_fixture.mjs';
+const { directory, request, built, limit } = JSON.parse(readFileSync(0, 'utf8'));
+const ingest = await codec('chronicle', 'IngestRequest');
+const messages = [];
+let textBytes = 0;
+for await (const line of createInterface({ input: createReadStream(join(directory, 'messages.jsonl')), crlfDelay: Infinity })) {
+  const message = JSON.parse(line);
+  messages.push(message);
+  textBytes += Buffer.byteLength(message.text);
+}
+function encode(reduced) {
+  const digest = reduced ? built.reducedDigest : built.rawDigest;
+  const content = readFileSync(join(directory, reduced ? 'reduced.jsonl' : 'session.jsonl'), 'utf8');
+  const files = [{ path: 'synthetic/heap-sizing/session.jsonl', sha256: digest, content }];
+  return ingest.encode({ ...request, digest, messages, files });
+}
+let reduced = built.raw + textBytes > limit;
+let bytes = encode(reduced);
+if (!reduced && bytes.byteLength > limit) { reduced = true; bytes = encode(true); }
+writeFileSync(join(directory, 'request.ueba'), bytes, { flag: 'wx' });
+process.stdout.write(JSON.stringify({ reduced }));
+'''
+
+
+def prepare(fixture, built, request_id):
+    request = dict(requestId=request_id, source=dict(collectorNamespace='heap-sizing', discoveryRootId='synthetic', format='Pi',
+                                                    producerSessionId=fixture.session, subagentId=None),
+                   expectedRevision=0, completion='Quiescent', redacted=False,
+                   metadata=dict(title='synthetic heap sizing session', project='/synthetic/heap-sizing', workdir='/synthetic/heap-sizing', gitRemote=None,
+                                 gitBranch=None, gitCommit=None, producer='Pi', model='synthetic-model', startedAt='2026-01-01T00:00:00.000Z', endedAt=None, tags=[]))
+    spec = dict(directory=str(fixture.directory), request=request, built=built, limit=BODY_BYTES)
+    encoded = subprocess.run(['node', '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', ENCODE],
+                             input=json.dumps(spec), text=True, stdout=subprocess.PIPE, check=True, timeout=600)
+    return fixture.directory / 'request.ueba', json.loads(encoded.stdout)['reduced']
 
 
 def gc_events(log_path, started):
@@ -308,13 +350,13 @@ def pump(port, token, log_path):
     is read), one at a time, until the log shows a new complete collection; its live heap is the server's own plus at most
     one such body. Returns when the pump started, or None when no complete collection followed (another policy)."""
     seen, started = complete_collections(log_path), time.time()
-    body = b'[' + b' ' * PUMP_BODY_BYTES + b'x'
+    body = b'\xff' * PUMP_BODY_BYTES  # invalid compact header, after the bounded body read
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
     try:
         for count in range(1, PUMP_REQUESTS + 1):
-            connection.request('POST', '/api/ingest', body=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+            connection.request('POST', '/api/ingest', body=body, headers={'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE, 'Authorization': 'Bearer ' + token})
             response = connection.getresponse(); response.read()
-            assert response.status == 400, response.status
+            assert response.status == 400 and response.headers.get_all('Content-Type') == [MEDIA_TYPE], response.status
             if count % 8 == 0 and complete_collections(log_path) > seen:
                 return started
         return None
@@ -331,7 +373,16 @@ def regression(points):
     return my - b * mx, b
 
 
-def measure(spec, root):
+def upload(port, token, path):
+    headers = {'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE, 'Authorization': 'Bearer ' + token, 'Content-Length': str(path.stat().st_size)}
+    with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=3600, blocksize=4 * MIB)) as connection, path.open('rb') as body:
+        connection.request('POST', '/api/ingest', body=body, headers=headers)
+        response = connection.getresponse()
+        assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+        return response.status, response.read(8192)
+
+
+def measure(spec, root, wire):
     raw_mb, dimensions = (int(part) for part in spec.split(':'))
     label = f'{raw_mb}mb-d{dimensions}'
     out = OUTPUT / label; out.mkdir(parents=True)
@@ -340,23 +391,11 @@ def measure(spec, root):
     began = time.time()
     fixture = Fixture(work, raw_mb, seed=raw_mb)
     built = fixture.build()
-    generated = time.time() - began
     owner = f'heap-{label}'
     request_id = str(uuid.uuid4())
-    head = lambda digest: compact({'requestId': request_id, 'source': {'collectorNamespace': 'heap-sizing', 'discoveryRootId': 'synthetic', 'format': 'Pi',
-                                                                      'producerSessionId': fixture.session, 'subagentId': None},
-                                   'expectedRevision': 0, 'digest': digest, 'completion': 'Quiescent', 'redacted': False,
-                                   'metadata': {'title': 'synthetic heap sizing session', 'project': '/synthetic/heap-sizing', 'workdir': '/synthetic/heap-sizing', 'gitRemote': None,
-                                                'gitBranch': None, 'gitCommit': None, 'producer': 'Pi', 'model': 'synthetic-model', 'startedAt': '2026-01-01T00:00:00.000Z',
-                                                'endedAt': None, 'tags': []}})[:-1] + ',"messages":['
-    def body(digest, part):
-        middle = '],"files":[{"path":"synthetic/heap-sizing/session.jsonl","sha256":"%s","content":"' % digest
-        pieces = [head(digest).encode(), work / 'messages.part', middle.encode(), work / part, b'"}]}']
-        return pieces, sum(p.stat().st_size if isinstance(p, Path) else len(p) for p in pieces)
-    pieces, size = body(built['rawDigest'], 'raw.part')
-    reduced = size > BODY_BYTES
-    if reduced:
-        pieces, size = body(built['reducedDigest'], 'reduced.part')
+    path, reduced = prepare(fixture, built, request_id)
+    size = path.stat().st_size
+    generated = time.time() - began
     print(f'   {built["lines"]} lines, {built["messages"]} messages, raw {built["raw"]} B, request {size} B ({"reduced raw" if reduced else "full raw"}), generated in {generated:.0f} s', flush=True)
     check(f'{label}: the request fits maxBodyBytes', size <= BODY_BYTES, size)
 
@@ -392,9 +431,13 @@ def measure(spec, root):
         while True:
             assert server.poll() is None, 'the server exited during start'
             try:
-                connection = http.client.HTTPConnection('127.0.0.1', port, timeout=1); connection.request('GET', '/api/versions')
-                if connection.getresponse().status == 200:
-                    break
+                with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=1)) as connection:
+                    connection.request('GET', '/api/versions', headers={'Accept': MEDIA_TYPE})
+                    response = connection.getresponse()
+                    if response.status == 200:
+                        assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+                        wire.decode('chronicle', 'VersionInfo', response.read(8192))
+                        break
             except OSError:
                 pass
             assert time.monotonic() < deadline, 'server readiness'
@@ -406,22 +449,13 @@ def measure(spec, root):
         time.sleep(IDLE_SECONDS)
         print('   ingest', flush=True)
         ingest_start = time.time()
-        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3600)
-        connection.putrequest('POST', '/api/ingest')
-        for name, value in (('Content-Type', 'application/json'), ('Authorization', 'Bearer ' + token), ('Content-Length', str(size))):
-            connection.putheader(name, value)
-        connection.endheaders()
-        for piece in pieces:
-            if isinstance(piece, Path):
-                with piece.open('rb') as f:
-                    while chunk := f.read(4 * MIB):
-                        connection.send(chunk)
-            else:
-                connection.send(piece)
-        response = connection.getresponse(); answer = response.read().decode()
+        status, answer = upload(port, token, path)
         ingest_end = time.time()
-        check(f'{label}: /api/ingest accepted the session', response.status == 200, f'{response.status} {answer[:500]}')
-        session = json.loads(answer)['sessionId'] if response.status == 200 else None
+        check(f'{label}: /api/ingest accepted the session', status == 200, status)
+        if status == 200:
+            receipt = wire.decode('chronicle', 'IngestReceipt', answer)
+            assert receipt['requestId'] == request_id
+            session = receipt['sessionId']
         print(f'   ingest {ingest_end - ingest_start:.1f} s; indexing', flush=True)
         deadline = time.monotonic() + JOB_DEADLINE_SECONDS
         while session is not None and time.monotonic() < deadline and server.poll() is None:
@@ -498,12 +532,12 @@ def measure(spec, root):
         check(f'{label}: E ({e / 1e9:.3f} GB) is at least the job heap measured ({job_heap / 1e9:.3f} GB)', e >= job_heap)
     else:
         check(f'{label}: live heap before and during the job observed', False, dict(baseline=baseline, peak=peak_live_job))
-    check(f'{label}: no /api/versions answer of 1 s or more and none failed ({len(latencies)} answers)', not bad, bad[:5])
+    check(f'{label}: no /api/versions answer of 1 s or more and none failed ({len(latencies)} answers)', bool(latencies) and not bad, bad[:5])
     (out / 'measurement.json').write_text(json.dumps(result, indent=1))
     (out / 'gc.txt').write_text(''.join(f'{t:.3f} {kind} {before} {after} {pause}\n' for t, kind, before, after, pause in events))
     (out / 'live-vs-windows.txt').write_text(''.join(f'{x} {y}\n' for x, y in points))
     print(json.dumps(result), flush=True)
-    for name in ('session.jsonl', 'raw.part', 'reduced.part', 'messages.part'):
+    for name in ('session.jsonl', 'reduced.jsonl', 'messages.jsonl', 'request.ueba'):
         (work / name).unlink()
     return result
 
@@ -513,8 +547,8 @@ def main():
     OUTPUT.mkdir(parents=True, exist_ok=False)
     specs = sys.argv[1:] or ['25:768', '145:768', '556:768', '556:4000']
     assert all(re.fullmatch(r'\d+:\d+', spec) for spec in specs), 'arguments: RAW_MB:DIMENSIONS ...'
-    with tempfile.TemporaryDirectory(prefix='chronicle-heap-') as temporary:
-        results = [measure(spec, Path(temporary)) for spec in specs]
+    with tempfile.TemporaryDirectory(prefix='chronicle-heap-') as temporary, closing(UebaFixture()) as wire:
+        results = [measure(spec, Path(temporary), wire) for spec in specs]
     print('\nsession | messages | raw MB | M | F | pieces | windows | d | E GB | baseline MiB | peak live job MiB | job heap / E | per piece B | max pause ms | probe max ms')
     for r in results:
         print(' | '.join(str(v) for v in (r['session'], r['messages'], round(r['rawMB'], 1), r['messageBytesM'], r['fragmentsF'], r['pieces'], r['windows'], r['dimensions'],

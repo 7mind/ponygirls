@@ -9,8 +9,12 @@ statements of a vector leg that the service sent, in their order, must be the on
 phase (the fragments below LEG_MARKS; ServerLog, legs, asked, due). The script is its server's only client and sends
 one request at a time: on that the statements of a leg between a request's two reads are taken for the request's."""
 import base64, hashlib, json, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 # The stored form of the vectors of the server's embedding space (StoredVector.scala; ch_embedding_spaces.vector_form).
 # `piece`: a vector in each piece's rows, the index over the search rows; the form of a space that a release before the
@@ -254,7 +258,8 @@ def stop_cluster():
 # ---------------------------------------------------------------- the server
 
 class Server:
-    def __init__(self, stub_origin, label):
+    def __init__(self, stub_origin, label, wire):
+        self.wire = wire
         port = free_port(); self.origin = f'http://127.0.0.1:{port}'
         root = DATA / 'server'; root.mkdir(exist_ok=True); (root / 'home').mkdir(exist_ok=True)
         if not (root / 'password-hash').exists():
@@ -280,11 +285,21 @@ class Server:
         log = (root / f'{label}.log').open('w')
         self.process = subprocess.Popen([str(SERVER), '-XX:MaxHeapSize=2g', 'serve', str(root / f'{label}.json')], stdout=log, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, HOME=str(root / 'home')))
+        try:
+            self.ready(label)
+        except BaseException:
+            self.stop()
+            raise
+
+    def ready(self, label):
+        probe = urllib.request.Request(self.origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
         deadline = time.monotonic() + 600
         while True:
-            assert self.process.poll() is None, (root / f'{label}.log').read_text()[-3000:]
+            assert self.process.poll() is None, (self.root / f'{label}.log').read_text()[-3000:]
             try:
-                with urllib.request.urlopen(self.origin + '/api/versions', timeout=1): break
+                with urllib.request.urlopen(probe, timeout=1) as response:
+                    assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+                    break
             except OSError: pass
             assert time.monotonic() < deadline, 'server readiness'
             time.sleep(0.3)
@@ -295,9 +310,18 @@ class Server:
             try: self.process.wait(60)
             except subprocess.TimeoutExpired: os.killpg(self.process.pid, signal.SIGKILL); self.process.wait(10)
 
-    def api(self, path, body, token):
-        request = urllib.request.Request(self.origin + path, method='POST', data=json.dumps(body).encode(), headers={
-            'Authorization': 'Bearer ' + (self.root / f'token-{token}').read_text().strip(), 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
+    def ingest(self, body):
+        request = urllib.request.Request(self.origin + '/api/ingest', method='POST', data=self.wire.encode('chronicle', 'IngestRequest', body), headers={
+            'Authorization': 'Bearer ' + (self.root / 'token-ingest').read_text().strip(), 'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+            receipt = self.wire.decode('chronicle', 'IngestReceipt', response.read(8192))
+            assert receipt['requestId'] == body['requestId']
+            return receipt
+
+    def mcp(self, body):
+        request = urllib.request.Request(self.origin + '/mcp', method='POST', data=json.dumps(body).encode(), headers={
+            'Authorization': 'Bearer ' + (self.root / 'token-read').read_text().strip(), 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
         try:
             with urllib.request.urlopen(request, timeout=120) as r: return json.loads(r.read())
         except urllib.error.HTTPError as e: return json.loads(e.read() or b'null')
@@ -305,27 +329,35 @@ class Server:
     def search(self, mode, **filters):
         """MCP search_sessions (JSON): (seconds, result or failure)."""
         t0 = time.monotonic()
-        data = self.api('/mcp', dict(jsonrpc='2.0', id=str(uuid.uuid4()), method='tools/call', params=dict(name='search_sessions', arguments=dict(query=QUERY, mode=mode, limit=20, **filters))), 'read')
+        data = self.mcp(dict(jsonrpc='2.0', id=str(uuid.uuid4()), method='tools/call', params=dict(name='search_sessions', arguments=dict(query=QUERY, mode=mode, limit=20, **filters))))
         seconds = round(time.monotonic() - t0, 3); result = data['result']; text = json.loads(result['content'][0]['text'])
         return seconds, ({'failure': text} if result['isError'] else text['Search']['result'])
 
 
 class Browser:
     """The browser protocol over a minimal WebSocket client (cookie login, Hello; answers server pings)."""
-    def __init__(self, origin):
+    def __init__(self, origin, wire):
+        self.wire = wire
         host, port = origin.removeprefix('http://').split(':')
-        request = urllib.request.Request(origin + '/api/login', method='POST', data=json.dumps(dict(login='alice', password='synthetic-ann-budget')).encode(),
-                                         headers={'Content-Type': 'application/json', 'Origin': origin})
+        login = wire.encode('chronicle', 'LoginRequest', dict(login='alice', password='synthetic-ann-budget'))
+        request = urllib.request.Request(origin + '/api/login', method='POST', data=login,
+                                         headers={'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE, 'Origin': origin})
         with urllib.request.urlopen(request, timeout=30) as r:
+            assert r.status == 200 and r.headers.get_all('Content-Type') == [MEDIA_TYPE]
+            signed_in = wire.decode('chronicle', 'LoginResponse', r.read(8192))
+            assert signed_in['user']['id'] == 'alice'
             cookie = next(v.split(';')[0] for n, v in r.headers.items() if n.lower() == 'set-cookie' and v.startswith('chronicle_session='))
         self.socket = socket.create_connection((host, int(port)), timeout=120)
         key = base64.b64encode(os.urandom(16)).decode()
         self.socket.sendall((f'GET /api/ws HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
                              f'Sec-WebSocket-Version: 13\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n\r\n').encode())
         head = b''
-        while b'\r\n\r\n' not in head: head += self.socket.recv(1)
-        assert head.startswith(b'HTTP/1.1 101'), head
-        assert 'Hello' in self.call({'Hello': {'versions': ['1.9.0']}})
+        while b'\r\n\r\n' not in head:
+            assert len(head) < 16384, 'oversize upgrade response'
+            head += self.exact(1)
+        assert head.startswith(b'HTTP/1.1 101'), 'WebSocket upgrade refused'
+        hello = self.call({'Hello': {'versions': ['1.9.0']}})
+        assert 'Hello' in hello
 
     def exact(self, n):
         data = bytearray()
@@ -333,23 +365,43 @@ class Browser:
             chunk = self.socket.recv(n - len(data)); assert chunk, 'socket closed'; data += chunk
         return bytes(data)
 
-    def send(self, value):
-        payload = json.dumps(value).encode(); mask = os.urandom(4); n = len(payload)
-        header = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + n.to_bytes(2, 'big') if n < 65536 else bytes([0x80 | 127]) + n.to_bytes(8, 'big'))
+    def frame(self, opcode, payload):
+        mask = os.urandom(4); n = len(payload)
+        header = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + n.to_bytes(2, 'big') if n < 65536 else bytes([0x80 | 127]) + n.to_bytes(8, 'big'))
         self.socket.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, value):
+        if 'Hello' in value['operation']:
+            self.frame(2, self.wire.encode('chronicle', 'ArchiveHelpOffer', dict(value, wantArchiveReader=False)))
+        else:
+            self.frame(2, self.wire.encode('chronicle', 'ClientEnvelope', value))
+
+    def receive(self):
+        data, opcode = bytearray(), 2
+        while True:
+            first, second = self.exact(2); n = second & 0x7f
+            assert not (first & 0x70 or second & 0x80), 'unexpected WebSocket flags'
+            n = int.from_bytes(self.exact(2 if n == 126 else 8), 'big') if n >= 126 else n
+            kind, final = first & 0x0f, first & 0x80
+            assert kind != 8, 'socket closed by the server'
+            if kind in (9, 10):
+                assert final and n <= 125, 'invalid control frame'
+                payload = self.exact(n)
+                if kind == 9: self.frame(10, payload)
+                continue
+            assert kind == opcode and len(data) + n <= 8 * 1024 * 1024, 'expected a bounded binary message'
+            data.extend(self.exact(n))
+            if final: return self.wire.decode('chronicle', 'ServerEnvelope', bytes(data))
+            opcode = 0
 
     def call(self, operation):
         request = str(uuid.uuid4()); self.send({'requestId': request, 'operation': operation})
         while True:
-            first, second = self.exact(2); n = second & 0x7f
-            n = int.from_bytes(self.exact(2 if n == 126 else 8), 'big') if n >= 126 else n
-            payload = self.exact(n); opcode = first & 0x0f
-            assert opcode != 8, 'socket closed by the server'
-            if opcode != 1: continue
-            envelope = json.loads(payload); result = envelope['result']
+            envelope = self.receive(); result = envelope['result']
             if 'Ping' in result:
                 self.send({'requestId': envelope['requestId'], 'operation': {'Pong': {'nonce': result['Ping']['nonce']}}}); continue
-            if envelope['requestId'] == request: return result
+            assert envelope['requestId'] == request, 'uncorrelated WebSocket reply'
+            return result
 
     def archive(self, operation, expression):
         """An expression with the query's word by meaning, as the web sends it: `ArchiveSearch`, its Search, which is
@@ -507,7 +559,7 @@ def ingest_template(server):
                               startedAt='2026-11-01T00:00:00Z', endedAt=None, tags=[]),
                 messages=[dict(id=f'm{i}', parentId=None, role='user', text=t, timestamp='2026-11-01T00:00:00Z', recordIndex=i) for i, t in enumerate(texts)],
                 files=[dict(path='session.jsonl', sha256=digest, content=raw)])
-    receipt = server.api('/api/ingest', body, 'ingest')
+    receipt = server.ingest(body)
     deadline = time.monotonic() + 600
     while psql(f"SELECT count(*) FROM ch_search_chunks WHERE session_id='{receipt['sessionId']}'")[0][0] != '100':
         assert time.monotonic() < deadline, 'template publication'
@@ -689,7 +741,7 @@ def measure(label, server, log, crowded):
     seconds, wider, sent = sends('medium', lambda: server.search('semantic', project='medium'))
     record['medium'] = dict(seconds=seconds, sent=sent, **({'failure': wider['failure']} if 'failure' in wider else dict(total=wider['total'],
                             sessions=sorted(h['session']['id'] for h in wider['hits']) == sorted(medium[:20]))))
-    browser = Browser(server.origin)   # a fresh socket per phase: an idle one is closed by the server's heartbeat
+    browser = Browser(server.origin, server.wire)   # a fresh socket per phase: an idle one is closed by the server's heartbeat
     seconds, archive, sent = sends('archive', lambda: browser.archive('ArchiveSearch', f'mode:semantic {QUERY}'))
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
     record['archive'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
@@ -721,7 +773,7 @@ def measure(label, server, log, crowded):
               f'it sent {sent}, not one of {statements} with each later pass through the index under scan settings larger than its first\'s; the fragments: {named(key)[0]}')
 
 
-def main():
+def main(wire):
     assert not DATA.exists() or not any(DATA.iterdir()), f'{DATA} must be new or empty'
     DATA.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -730,11 +782,11 @@ def main():
     cluster(); server = None; holders = []; log = ServerLog()
     try:
         role_memory()
-        server = Server(stub_origin, 'template'); registered(); template = ingest_template(server); server.stop()
+        server = Server(stub_origin, 'template', wire); registered(); template = ingest_template(server); server.stop()
         assert log.read('before the phases'), f'{log.path} has no statement of the service\'s role: what a request makes it send could not be read'
         t0 = time.monotonic(); background(template); summary['backgroundSeconds'] = round(time.monotonic() - t0, 1)
         summary['searchRows'] = int(psql('SELECT count(*) FROM ch_search_chunks')[0][0])
-        server = Server(stub_origin, 'search')
+        server = Server(stub_origin, 'search', wire)
         measure('baseline', server, log, crowded=False)
         t0 = time.monotonic(); holders = hold_invisible(); summary['insertSeconds'] = round(time.monotonic() - t0, 1)
         measure('uncommitted', server, log, crowded=True)
@@ -750,4 +802,5 @@ def main():
     sys.exit(1 if summary['failed'] else 0)
 
 
-main()
+with closing(UebaFixture()) as fixture:
+    main(fixture)

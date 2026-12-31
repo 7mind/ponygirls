@@ -13,8 +13,12 @@ What the probe finds exactly, and whom it may find, is held against a ranking of
 of the pieces that it planted to be found (`rp_shown`), by pgvector's operator and the order of equal distances that
 the contract gives (session, the piece's place, the piece's id). Neither holds a copy of a statement of the probe."""
 import hashlib, json, os, re, secrets, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 assert len(sys.argv) == 2 and sys.argv[1] in ('build', 'check'), 'usage: test-ann-recall-probe.py build|check'
 STEP = sys.argv[1]
@@ -226,11 +230,21 @@ class Server:
         log = (root / f'{label}.log').open('w')
         self.process = subprocess.Popen([binary, '-XX:MaxHeapSize=2g', 'serve', str(root / f'{label}.json')], stdout=log, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, HOME=str(root / 'home')))
+        try:
+            self.ready(label)
+        except BaseException:
+            self.stop()
+            raise
+
+    def ready(self, label):
+        probe = urllib.request.Request(self.origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
         deadline = time.monotonic() + 600
         while True:
-            assert self.process.poll() is None, (root / f'{label}.log').read_text()[-3000:]
+            assert self.process.poll() is None, (self.root / f'{label}.log').read_text()[-3000:]
             try:
-                with urllib.request.urlopen(self.origin + '/api/versions', timeout=1): break
+                with urllib.request.urlopen(probe, timeout=1) as response:
+                    assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+                    break
             except OSError: pass
             assert time.monotonic() < deadline, 'server readiness'
             time.sleep(0.3)
@@ -241,17 +255,27 @@ class Server:
             try: self.process.wait(60)
             except subprocess.TimeoutExpired: os.killpg(self.process.pid, signal.SIGKILL); self.process.wait(10)
 
-    def api(self, path, body, token):
-        request = urllib.request.Request(self.origin + path, method='POST', data=json.dumps(body).encode(), headers={
-            'Authorization': 'Bearer ' + (self.root / f'token-{token}').read_text().strip(), 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
+    def ingest(self, body):
+        with closing(UebaFixture()) as wire:
+            request = urllib.request.Request(self.origin + '/api/ingest', method='POST', data=wire.encode('chronicle', 'IngestRequest', body), headers={
+                'Authorization': 'Bearer ' + (self.root / 'token-ingest').read_text().strip(), 'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE})
+            with urllib.request.urlopen(request, timeout=120) as response:
+                assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+                receipt = wire.decode('chronicle', 'IngestReceipt', response.read(8192))
+                assert receipt['requestId'] == body['requestId']
+                return receipt
+
+    def mcp(self, body):
+        request = urllib.request.Request(self.origin + '/mcp', method='POST', data=json.dumps(body).encode(), headers={
+            'Authorization': 'Bearer ' + (self.root / 'token-read').read_text().strip(), 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
         try:
             with urllib.request.urlopen(request, timeout=120) as r: return json.loads(r.read())
         except urllib.error.HTTPError as e: return json.loads(e.read() or b'null')
 
     def search(self):
         """MCP search_sessions of READER by meaning, without a filter: the result, or the failure."""
-        data = self.api('/mcp', dict(jsonrpc='2.0', id=str(uuid.uuid4()), method='tools/call',
-                                     params=dict(name='search_sessions', arguments=dict(query='kettle lantern harbor', mode='semantic', limit=20))), 'read')
+        data = self.mcp(dict(jsonrpc='2.0', id=str(uuid.uuid4()), method='tools/call',
+                             params=dict(name='search_sessions', arguments=dict(query='kettle lantern harbor', mode='semantic', limit=20))))
         result = data['result']; text = json.loads(result['content'][0]['text'])
         return {'failure': text} if result['isError'] else text['Search']['result']
 
@@ -360,7 +384,7 @@ def ingest_template(server):
                               startedAt='2026-11-01T00:00:00Z', endedAt=None, tags=[]),
                 messages=[dict(id=f'm{i}', parentId=None, role='user', text=t, timestamp='2026-11-01T00:00:00Z', recordIndex=i) for i, t in enumerate(texts)],
                 files=[dict(path='session.jsonl', sha256=digest, content=raw)])
-    receipt = server.api('/api/ingest', body, 'ingest')
+    receipt = server.ingest(body)
     deadline = time.monotonic() + 600
     while psql(f"SELECT count(*) FROM ch_sources s JOIN ch_search_chunks ch ON ch.session_id=s.id AND ch.generation=s.published JOIN {REFERENCES} r ON r.chunk=ch.id WHERE s.id='{receipt['sessionId']}'")[0][0] == '0':
         assert time.monotonic() < deadline, 'template publication'

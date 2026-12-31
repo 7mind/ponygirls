@@ -2,8 +2,9 @@
 # Job operations for tokens (R-f), an older CLI against this tree's server, on demand. Base = main dca197e2 (before
 # R-f), its CLI alone. On one owned database the tree server runs serve-standby, the owner opted in:
 #   tokens with OperateJobs (configured and issued), a WS-minted typed token with its receipt, a token RetryJob receipt;
-#   base CLI × tree server: settings, tokens list/mint/revoke (the scoped and an unrelated token), whoami --auth bearer
-#     with a scoped token — all unchanged (typed scopes only, no header);
+#   base CLI × tree server: JSON login refused. Without X-Account-Scopes the UEBA settings still show typed scopes only;
+#   tree CLI × tree server: tokens list/mint/revoke (the scoped and an unrelated token), whoami --auth bearer with
+#     a scoped token (typed scopes only);
 #   the tree server started again, this release alone: with a configuration that lacks OperateJobs for the configured
 #     token it refuses that token's PreviewRetryFailed over /api/jobs/v1 (403 with the pinned body), and a scoped token
 #     that this tree's CLI revoked before the restart is listed revoked and refused (jobs --auth bearer exits 3); with
@@ -31,7 +32,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
 import hashlib, json, os, secrets, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request, uuid
+from contextlib import closing
 from pathlib import Path
+from scripts.ueba_fixture import MEDIA_TYPE, UebaFixture
 
 TREE_SERVER, TREE_CLI = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True), Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
 BASE_CLI = Path(os.environ['BASE_CLI']).resolve(strict=True)
@@ -39,8 +42,8 @@ OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
 assert Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OWNED)
-EXIT_AUTH = 3
-PINNED = b'{"code":"forbidden","message":"browser session required"}'
+EXIT_AUTH, EXIT_PROTOCOL = 3, 6
+PINNED = {'code': 'forbidden', 'message': 'browser session required'}
 READY_SECONDS = 60
 checks = []
 
@@ -71,17 +74,25 @@ class Server:
         self.log = (root / f'{label}.log').open('x')
         self.process = subprocess.Popen([str(binary), 'serve-standby', str(config)], env=env, stdin=subprocess.DEVNULL, stdout=self.log,
                                         stderr=subprocess.STDOUT, start_new_session=True)
-        origin = json.loads(config.read_text())['allowedOrigin']
+        try:
+            self.ready(json.loads(config.read_text())['allowedOrigin'])
+        except BaseException:
+            self.stop()
+            raise
+
+    def ready(self, origin):
+        probe = urllib.request.Request(origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
         deadline = time.monotonic() + READY_SECONDS
         while True:
-            assert self.process.poll() is None, f'the {label} server exited during start'
+            assert self.process.poll() is None, f'the {self.label} server exited during start'
             try:
-                with urllib.request.urlopen(origin + '/api/versions', timeout=1) as response:
+                with urllib.request.urlopen(probe, timeout=1) as response:
                     if response.status == 200:
+                        assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
                         return
             except OSError:
                 pass
-            assert time.monotonic() < deadline, f'{label} server readiness'
+            assert time.monotonic() < deadline, f'{self.label} server readiness'
             time.sleep(0.1)
 
     def stop(self):
@@ -95,19 +106,38 @@ class Server:
         self.log.close()
 
 
-def post(origin, path, token, body):
-    request = urllib.request.Request(origin + path, method='POST', data=json.dumps(body).encode(),
-                                     headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+def post(wire, origin, path, token, body):
+    name = {'/api/ingest': 'IngestRequest', '/api/jobs/v1': 'ClientEnvelope'}[path]
+    request = urllib.request.Request(origin + path, method='POST', data=wire.encode('chronicle', name, body),
+                                     headers={'Authorization': f'Bearer {token}', 'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, response.read()
+        response = urllib.request.urlopen(request, timeout=30)
     except urllib.error.HTTPError as failure:
-        return failure.code, failure.read()
+        response = failure
+    with response:
+        assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+        return response.status, response.read(8192)
+
+
+def typed_settings(wire, origin, password):
+    """The current CLI always opts into all scopes. Exercise the no-header account view independently."""
+    browser = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor())
+    headers = {'Origin': origin, 'Accept': MEDIA_TYPE}
+    body = wire.encode('account', 'POST /api/account/v1/login', dict(login='alice', password=password))
+    login = urllib.request.Request(origin + '/api/account/v1/login', data=body, headers={**headers, 'Content-Type': MEDIA_TYPE})
+    with browser.open(login, timeout=30) as response:
+        assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+        user = wire.decode('account', 'POST /api/account/v1/login 200', response.read(8192))['user']
+    with browser.open(urllib.request.Request(origin + '/api/account/v1', headers=headers), timeout=30) as response:
+        assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+        settings = wire.decode('account', 'GET /api/account/v1 200', response.read(16 * 1024 * 1024 + 1))
+        assert settings['user'] == user and user['id'] == 'alice'
+        return settings
 
 
 def main():
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix='chronicle-jobs-compat-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='chronicle-jobs-compat-') as temporary, closing(UebaFixture()) as wire:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
         env.update(HOME=str(root / 'home'))
@@ -162,9 +192,12 @@ def main():
             # Tree server; the owner opts in.
             ops_config, tree = config('tree', ['Read', 'OperateJobs'])
             servers.append(Server(root, 'tree-1', TREE_SERVER, ops_config, env))
-            status, body = post(tree, '/api/ingest', secret['ingest'], ingest_request())
-            check('a synthetic session is ingested', status == 200, body)
-            job = json.loads(body)['jobId']
+            ingest = ingest_request()
+            status, body = post(wire, tree, '/api/ingest', secret['ingest'], ingest)
+            check('a synthetic session is ingested', status == 200, status)
+            receipt = wire.decode('chronicle', 'IngestReceipt', body)
+            assert receipt['requestId'] == ingest['requestId']
+            job = receipt['jobId']
             login(TREE_CLI, tree, 'tree-cli')
             issued = {}
             for name in ('scoped-a', 'scoped-b'):
@@ -181,19 +214,20 @@ def main():
             jobs = ok(TREE_CLI, tree, 'tree-cli', 'jobs', '--auth', 'bearer', token=root / 'scoped-b')['ActivityJobs']['result']['jobs']
             check('tree CLI × tree server: the issued scoped token lists the owner\'s job', [j['job']['id'] for j in jobs] == [job], jobs)
 
-            # Old client × new server after the opt-in: typed scopes only, every command unchanged.
-            login(BASE_CLI, tree, 'base-cli')
-            settings = ok(BASE_CLI, tree, 'base-cli', 'settings')
-            check('base CLI × tree server: settings offer the typed scopes and show scoped tokens with Read',
-                  settings['scopes'] == ['Ingest', 'Read', 'Raw'] and all(t['scopes'] == ['Read'] for t in settings['tokens'] if t['id'] in issued.values() or t['id'] == operator_id), settings)
-            check('base CLI × tree server: tokens list', issued['scoped-a'] in listed(BASE_CLI, tree, 'base-cli'))
-            ok(BASE_CLI, tree, 'base-cli', 'tokens', 'mint', '--name', 'base-minted', '--scopes', 'Read', '--secret-out', str(root / 'base-minted'), '--yes')
-            check('base CLI × tree server: tokens mint', True)
+            result = cli(BASE_CLI, tree, 'base-cli', 'login', '--login', 'alice', '--password-file', str(root / 'password'))
+            check('base CLI × tree server: JSON login is refused', result.returncode == EXIT_PROTOCOL and b'protocol-error' in result.stderr and not result.stdout, result.stderr)
+            settings = typed_settings(wire, tree, password)
+            scoped = {t['id']: t['scopes'] for t in settings['tokens']}
+            check('without X-Account-Scopes: settings offer the typed scopes and show scoped tokens with Read',
+                  settings['scopes'] == ['Ingest', 'Read', 'Raw'] and all(scoped.get(i) == ['Read'] for i in [*issued.values(), operator_id]), scoped)
+            check('tree CLI × tree server: tokens list', issued['scoped-a'] in listed(TREE_CLI, tree, 'tree-cli'))
+            minted = ok(TREE_CLI, tree, 'tree-cli', 'tokens', 'mint', '--name', 'base-minted', '--scopes', 'Read', '--secret-out', str(root / 'base-minted'), '--yes')
+            check('tree CLI × tree server: tokens mint', minted['token']['scopes'] == ['Read'] and (root / 'base-minted').exists())
             for name, identifier in (('scoped', issued['scoped-a']), ('unrelated', unrelated)):
-                ok(BASE_CLI, tree, 'base-cli', 'tokens', 'revoke', identifier, '--yes')
-                check(f'base CLI × tree server: tokens revoke of the {name} token', True)
-            whoami = ok(BASE_CLI, tree, 'base-cli', 'whoami', '--auth', 'bearer', token=root / 'scoped-b')['Whoami']['user']
-            check('base CLI × tree server: whoami --auth bearer of a scoped token shows its typed scopes', whoami['scopes'] == ['Read'], whoami)
+                ok(TREE_CLI, tree, 'tree-cli', 'tokens', 'revoke', identifier, '--yes')
+                check(f'tree CLI × tree server: tokens revoke of the {name} token', listed(TREE_CLI, tree, 'tree-cli')[identifier]['revoked'])
+            whoami = ok(TREE_CLI, tree, 'tree-cli', 'whoami', '--auth', 'bearer', token=root / 'scoped-b')['Whoami']['user']
+            check('tree CLI × tree server: whoami --auth bearer of a scoped token shows its typed scopes', whoami['scopes'] == ['Read'], whoami)
 
             # The tree server again, this release alone: the configured token follows configuration, and a revoked token
             # stays revoked. The revocation is made through this tree's CLI on this server.
@@ -202,16 +236,20 @@ def main():
             servers.pop().stop()
             read_config, read = config('tree-read', ['Read'])
             servers.append(Server(root, 'tree-2', TREE_SERVER, read_config, env))
-            status, body = post(read, '/api/jobs/v1', secret['operator'], {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}})
-            check('tree server, OperateJobs removed from configuration: the configured token is refused with today\'s bearer refusal', status == 403 and body == PINNED, (status, body))
+            status, body = post(wire, read, '/api/jobs/v1', secret['operator'], {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}})
+            check('tree server, OperateJobs removed from configuration: the configured token is refused with today\'s bearer refusal',
+                  status == 403 and body == wire.encode('chronicle', 'Failure', PINNED), status)
             login(TREE_CLI, read, 'tree-cli')
             check('tree server: the token that the tree CLI revoked stays revoked after the restart', listed(TREE_CLI, read, 'tree-cli')[issued['scoped-b']]['revoked'])
             result = cli(TREE_CLI, read, 'tree-cli', 'jobs', '--auth', 'bearer', token=root / 'scoped-b')
             check('tree server: the revoked token is refused (exit 3)', result.returncode == EXIT_AUTH, result.stderr)
             servers.pop().stop()
             servers.append(Server(root, 'tree-3', TREE_SERVER, ops_config, env))
-            status, body = post(tree, '/api/jobs/v1', secret['operator'], {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}})
-            check('tree server, OperateJobs configured again: the configured token previews Retry failed', status == 200, (status, body))
+            preview = {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}}
+            status, body = post(wire, tree, '/api/jobs/v1', secret['operator'], preview)
+            reply = wire.decode('chronicle', 'ServerEnvelope', body) if status == 200 else None
+            check('tree server, OperateJobs configured again: the configured token previews Retry failed',
+                  status == 200 and reply['requestId'] == preview['requestId'] and 'RetryFailedPreview' in reply['result'], status)
             servers.pop().stop()
         except BaseException:
             for log in sorted(root.glob('*.log')):
