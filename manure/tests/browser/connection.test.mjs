@@ -3,8 +3,8 @@
 // own error), the heartbeat schedule and its back-off, and what a hidden tab does.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CONNECTION, createConnection } from '../../web/dashboard/common.js';
-import { answeredByManure } from '../../web/dashboard/current-protocol.js';
+import { CONNECTION, createConnection, MAX_REPLY_BYTES, MAX_SMALL_REPLY_BYTES } from '../../web/dashboard/common.js';
+import { answeredByManure, putChunk, request, whoami } from '../../web/dashboard/current-protocol.js';
 import { encodeAccountResponse } from '../../web/dashboard/account-ueba.js';
 import { encodeModelsResponse } from '../../web/dashboard/models-ueba.js';
 import { ClientEnvelope } from '../../web/dashboard/current/manure/api/index.js';
@@ -172,6 +172,40 @@ test('an answer counts when its body is complete: headers followed by a failing 
   await response.text().catch(() => {});
   await page.settle();
   assert.equal(page.connection.snapshot().phase, 'live');
+});
+
+test('the monitor cancels oversized API bodies with the caller but lets a larger raw download finish', async () => {
+  const page = harness(), chunk = new Uint8Array(256 * 1024);
+  let pulled, cancelled;
+  const stream = (size, status) => {
+    pulled = 0; cancelled = false;
+    page.respond(async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (pulled >= size) return controller.close();
+        controller.enqueue(chunk); pulled += chunk.length;
+      },
+      cancel() { cancelled = true; },
+    }), { status, headers: ueba }));
+  };
+  const management = () => request(page.connection.fetch, whoami());
+  const upload = () => putChunk(page.connection.fetch, 'a'.repeat(32), 'f', 0, new Blob(['x']), 'a'.repeat(64));
+  for (const [limit, status, send] of [[MAX_REPLY_BYTES, 200, management], [MAX_SMALL_REPLY_BYTES, 401, management], [MAX_SMALL_REPLY_BYTES, 200, upload]]) {
+    stream(2 * limit, status);
+    await assert.rejects(send(), /bad-response/);
+    await page.settle();
+    assert.equal(cancelled, true);
+    assert.ok(pulled < 2 * limit, 'the clone did not drain the rejected body');
+    assert.equal(page.connection.snapshot().pending, 0);
+  }
+  // Even a raw file whose media type is UEBA is not a command reply.
+  const size = MAX_REPLY_BYTES + chunk.length;
+  stream(size, 200);
+  const file = await page.connection.fetch('/api/current/artifacts/' + 'a'.repeat(32) + '/files/f/content');
+  let received = 0;
+  for await (const part of file.body) received += part.length;
+  await page.settle();
+  assert.equal(received, size);
+  assert.equal(page.connection.snapshot().phase, 'live', 'the monitor saw a complete raw download');
 });
 
 test('a gateway status is an answer only when Manure produced it: JSON error pages of a gateway are not, its own error envelope and unavailable body are', async () => {

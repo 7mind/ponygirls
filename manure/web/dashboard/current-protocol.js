@@ -4,7 +4,7 @@
 import * as p from './current/manure/api/index.js';
 import { BaboonCodecContext, UEBA_MEDIA_TYPE, encodeUeba, decodeUeba } from './current/BaboonSharedRuntime.js';
 import { schema } from './current-schema.js';
-import { API, NIL_REQUEST_ID, errorCode, readUebaBody, requestId } from './common.js';
+import { API, MAX_REPLY_BYTES, NIL_REQUEST_ID, errorCode, readUebaBody, requestId } from './common.js';
 import { ACCOUNT_API_PATH } from './account-client.js';
 import { decodeAccountResponse } from './account-ueba.js';
 import { decodeModelsResponse } from './models-ueba.js';
@@ -78,7 +78,7 @@ async function exchange(fetch, descriptor, init) {
   validate('ClientEnvelope',p.ClientEnvelope.jsonCodec().encode(ctx,envelope));
   const res = await fetch(API,{method:'POST',...init,
     headers:{Accept:UEBA_MEDIA_TYPE,'Content-Type':UEBA_MEDIA_TYPE},body:encodeUeba(p.ClientEnvelope.binCodec(),envelope)});
-  const result=decode('ServerEnvelope',await readUebaBody(res));
+  const result=decode('ServerEnvelope',await readUebaBody(res,MAX_REPLY_BYTES));
   if (result.requestId !== id && !(result.requestId === NIL_REQUEST_ID && result.result instanceof p.Result_Error && !res.ok)) { bad(); }
   if (result.result instanceof p.Result_Error) {
     const code=errorCode(result.result.failure.code);
