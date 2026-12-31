@@ -14,7 +14,7 @@ import org.http4s.dsl.io.*
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.http4s.AccountPlane
-import ponygirls.retrieval.{ModelsPlane, ModelsPlaneSettings}
+import ponygirls.retrieval.{ModelsHttp, ModelsPlane, ModelsPlaneSettings}
 import ponygirls.runtime.UebaHttp
 import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
@@ -35,7 +35,6 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
-  private def json(status: Status, value: Json): Response[IO] = Http.json(status, value)
   private def ok[A](codec: BaboonBinCodec[A], value: A): Response[IO] = UebaHttp.response(Status.Ok, codec, value)
 
   /** A client must be able to read its receipt before the operation starts, including on discovery and reads.
@@ -68,7 +67,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     // Every 429 and every 503 carries Retry-After (R29, R51): its own wait, or for an outage the account protocol's.
     val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
     val value = Wire.failure(fault)
-    val answer = if (modelsResponse) json(status(fault.code), api.Failure.codecJson.encode(BaboonCodecContext.Default, value))
+    val answer = if (modelsResponse) UebaHttp.projected(status(fault.code), api.Failure.codecJson.encode(BaboonCodecContext.Default, value))
       else UebaHttp.response(status(fault.code), api.Failure.codecUeba, value)
     answer.putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
   }
@@ -124,7 +123,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     * does not have is an unknown operation, a query string is `invalid` in the words of every other route, and a
     * store that failed and an answer that failed otherwise are both `unavailable` with its `Retry-After`, as every
     * failure that is no refusal ([[failure]]); of the second the plane tells the log one fixed line. */
-  private val modelsPlane: Option[ModelsPlane] = models.map(_.plane(ModelsPlaneSettings(authorized = _ => IO.unit, respond = json,
+  private val modelsPlane: Option[ModelsPlane] = models.map(_.plane(ModelsPlaneSettings(authorized = _ => IO.unit, respond = UebaHttp.projected,
     refused = code => refused(code match {
       case "not-found" => UnknownOperation
       case "invalid" => QueryParameters
@@ -238,10 +237,16 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   def app(ws: WebSocketBuilder2[IO]): HttpApp[IO] = HttpApp[IO] { request =>
     IO.monotonic.flatMap { start =>
       val (route, operation) = dispatch(request, ws)
-      IO.defer(operation).handleErrorWith {
-        case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
-        case error => failure(route, error, modelsResponse = request.uri.path.renderString.startsWith("/api/models/")).map((_, None))
-      }.flatMap { case (response, caller) =>
+      // The Models plane only projects its answer; select its final DTO after the session recheck, including an
+      // admission refusal and a not-found on a store without the view. AccountPlane delivers its own responses.
+      val modelsResponse = request.uri.path.renderString.startsWith("/api/models/")
+      def deliver(answer: Response[IO]): Response[IO] = if (modelsResponse) ModelsHttp.deliver(request, answer) else answer
+      val result = if (modelsResponse && !UebaHttp.accepts(request)) IO.pure((UebaHttp.notAcceptable, None))
+        else IO.defer(operation).map((answer, caller) => (deliver(answer), caller)).handleErrorWith {
+          case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
+          case error => failure(route, error, modelsResponse).map(answer => (deliver(answer), None))
+        }
+      result.flatMap { case (response, caller) =>
         IO.monotonic.flatMap { end =>
           // An upgrade's response is the listener's to write: it switches protocols.
           val status = if (response.attributes.contains(Upgrade)) Status.SwitchingProtocols else response.status
@@ -266,9 +271,6 @@ object Http {
     callers.recheck(upgrade, Admission.Live, admitted).map(now => Option(Standing(now.caller.administrator))).recover {
       case fault: Fault if fault.code != FaultCode.Unavailable => None
     }
-  /** A JSON answer: its content type and the service's caching rule. */
-  def json(status: Status, value: Json): Response[IO] = Response[IO](status).withEntity(value.noSpaces)
-    .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("Cache-Control"), "no-store"))
   /** What the request log names of a request that succeeded: its account and the id of its credential. */
   final case class Label(account: String, credential: String)
   private val Labelled: org.typelevel.vault.Key[Label] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Label].unsafeRunSync()

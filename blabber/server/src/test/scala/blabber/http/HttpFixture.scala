@@ -17,7 +17,7 @@ import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
-import ponygirls.runtime.{CheckedIO, JdbcDatabase}
+import ponygirls.runtime.{CheckedIO, JdbcDatabase, UebaHttp}
 import ponygirls.wire.Ueba
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, DigestReader, ImperativeAccountsConfig}
 import ponygirls.auth.sso.{IdentityProviders, MemoryHosts, SignInProviders}
@@ -284,7 +284,7 @@ object Routes {
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
       AccountLayer.create(UnitsOpen.counted(storage.accounts), storage.declared, published, runtime,
-        IndexingPolicy.defaults, Http.json, Http.labelled, Http.BodyReadTimeout, log)
+        IndexingPolicy.defaults, UebaHttp.projected, Http.labelled, Http.BodyReadTimeout, log)
     }
     built = store(storage.chat)
     _ <- Resource.eval(accounts.install(Accounts.auth))
