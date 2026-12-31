@@ -2,7 +2,7 @@ import {it,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import WebSocket from 'ws';
-import {fixture,api,encode,decode,sleep} from './fixture.mjs';
+import {fixture,api,binary,liveMessage,sleep} from './fixture.mjs';
 
 let f;
 before(async()=>{f=await fixture({},async()=>{},{humans:['alice','carol']});});
@@ -21,11 +21,11 @@ it('healthy automatic protocol pongs keep a socket live across two real30second 
   // HTTP101/open can precede allocation of the upgraded stream resource.
   // Prove admission while still authorized, then leave the connection idle;
   // otherwise a correct pre-admission revocation can close immediately4401.
-  const established=once(idle,'message');idle.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'idle-established',1,undefined))));assert.equal(decode(api.LiveFrame,JSON.parse(String((await established)[0]))).nonce,'idle-established');
+  const established=once(idle,'message');idle.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'idle-established',1,undefined)));assert.equal(liveMessage(...await established).nonce,'idle-established');
   const revoked=Date.now();await f.reload(auth=>{auth.users=auth.users.filter(user=>user.id!=='carol');});
   const [code]=await Promise.race([closed,sleep(32000).then(()=>{throw new Error('revocation heartbeat deadline exceeded');})]);assert.equal(code,4401);assert.ok(Date.now()-revoked>=29000,'production heartbeat interval must not be shortened for tests');
   await twoBeats;
   assert.ok(Date.now()-started>=59000,'real production30second interval must not be shortened for tests');assert.equal(socket.readyState,WebSocket.OPEN);assert.notEqual(pings[0],pings[1]);assert.ok(pings.every(nonce=>nonce.length===16));
-  const response=once(socket,'message');socket.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'after-two-intervals',123,undefined))));const value=decode(api.LiveFrame,JSON.parse(String((await response)[0])));assert.equal(value.kind,'pong');assert.equal(value.nonce,'after-two-intervals');
+  const response=once(socket,'message');socket.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'after-two-intervals',123,undefined)));const value=liveMessage(...await response);assert.equal(value.kind,'pong');assert.equal(value.nonce,'after-two-intervals');
  }finally{idle?.terminate();socket?.terminate();}
 });

@@ -5,7 +5,7 @@ import path from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
 import {once} from 'node:events';
 import WebSocket from 'ws';
-import {fixture,api,encode,decode,passwordHash,sleep} from './fixture.mjs';
+import {fixture,api,encode,binary,requestBody,liveMessage,passwordHash,sleep} from './fixture.mjs';
 
 const pair=response=>response.headers.get('set-cookie').split(';')[0];
 const account=(f,cookie)=>f.call('/api/account/v1',undefined,{method:'GET',headers:{Cookie:cookie,'Sec-Fetch-Site':'same-origin'}});
@@ -75,10 +75,13 @@ it('runtime token ownership and password-only human accounts cannot be bypassed 
  assert.equal((await revoke(f,owner,issued.token.id)).status,200);assert.equal((await who(f,{token:issued.secret})).status,401);
 });
 
-it('account boundary rejects ambiguous credentials, cross-authority origin, query strings and malformed JSON',async()=>{
+it('account boundary rejects ambiguous credentials, cross-authority origin, query strings and malformed UEBA',async()=>{
  const cookie=pair(await f.login({},'boundary'));
- for(const [body,code] of [['{"login":"boundary","login":"bob","password":"x"}','invalid'],[{login:'boundary',password:f.passwords.boundary,token:'extra'},'invalid'],[{login:'boundary'},'invalid']])await fault(await f.call('/api/account/v1/login',body,{headers:{Origin:f.base}}),400,code);
- await fault(await f.call('/api/account/v1/login',' '.repeat(16385),{headers:{Origin:f.base}}),413,'too-large');
+ const path='/api/account/v1/login';const valid=requestBody(path,{login:'boundary',password:f.passwords.boundary});
+ for(const body of [Buffer.from('{"login":"boundary","login":"bob","password":"x"}'),Buffer.concat([valid,Buffer.from('extra')]),valid.slice(0,4)]){
+  const failed=await f.call(path,body,{headers:{Origin:f.base}});await fault(failed,400,'invalid');assert.equal(failed.headers.get('set-cookie'),null);
+ }
+ await fault(await f.call(path,Buffer.alloc(16385),{headers:{Origin:f.base}}),413,'too-large');
  for(const login of ['boundary','unknown'])await fault(await f.call('/api/account/v1/login',{login,password:'incorrect'},{headers:{Origin:f.base}}),401,'unauthorized');
  await fault(await f.call('/api/account/v1?query=forbidden',undefined,{method:'GET',headers:{Cookie:cookie,'Sec-Fetch-Site':'same-origin'}}),400,'invalid');
  await fault(await f.call('/api/account/v1',undefined,{method:'GET',headers:{Cookie:cookie+'; '+cookie,'Sec-Fetch-Site':'same-origin'}}),401,'unauthorized');
@@ -135,8 +138,8 @@ it('cross-process logout is revalidated at live delivery and closes before any p
  let peer;let socket;try{
   peer=await fixture({},async(config,{base})=>{config.database=structuredClone(f.config.database);config.auth={...structuredClone(f.config.auth),allowedOrigins:[...f.config.auth.allowedOrigins,base]};});
   const cookie=pair(await f.login({},'crossproc'));const messages=[];
-  socket=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:f.base,Cookie:cookie}});socket.on('error',()=>{});socket.on('message',bytes=>messages.push(decode(api.LiveFrame,JSON.parse(String(bytes)))));await once(socket,'open');
-  const established=once(socket,'message');socket.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'cross-process',1,undefined))));await established;
+  socket=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:f.base,Cookie:cookie}});socket.on('error',()=>{});socket.on('message',(...args)=>messages.push(liveMessage(...args)));await once(socket,'open');
+  const established=once(socket,'message');socket.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'cross-process',1,undefined)));await established;
   const closed=once(socket,'close');const logout=await peer.call('/api/account/v1/logout',{},{headers:{Cookie:cookie,Origin:peer.base,...await actorHeaders(peer,cookie)}});assert.equal(logout.status,200);
   assert.equal((await f.put('live:private-after-peer-logout')).status,200);
   assert.equal((await Promise.race([closed,sleep(2000).then(()=>{throw new Error('cross-process session close deadline');})]))[0],4401);

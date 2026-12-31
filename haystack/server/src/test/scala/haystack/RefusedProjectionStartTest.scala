@@ -3,14 +3,14 @@ package haystack
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import haystack.auth.{AuthFixtures, MainFixtures}
-import haystack.http.Wire
+import haystack.http.{ApiClient, Wire}
 import haystack.retrieval.ProjectionPolicy
 import haystack.storage.{HaystackStorage, TestSupport}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
 import io.circe.Json
 import java.net.URI
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.http.HttpClient
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
 import ponygirls.auth.IndexingPolicy
@@ -50,11 +50,9 @@ abstract class RefusedProjectionStart(label: String) extends munit.FunSuite {
   /** The sources a lexical query of the configured API token finds, each with what its hit names. */
   private def retrieved(port: Int, text: String): (Int, List[(String, Int, String, String, String)]) = {
     val body = Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest(text, api.RetrievalMode.Lexical, None, false, 0, 10))
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/retrieve")).timeout(JavaDuration.ofSeconds(30))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + AliceToken).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    val sources = if (answer.statusCode != 200) Nil else Wire.decode(api.RetrieveResult.codecJson, io.circe.parser.parse(answer.body).fold(throw _, identity)).sources
-    answer.statusCode -> sources.map(source => (source.key, source.revision, source.pointer, source.text, source.policy))
+    val (status, answer) = ApiClient.post(client, URI.create(s"http://127.0.0.1:$port/api/v1/retrieve"), JavaDuration.ofSeconds(30), AliceToken, body)
+    val sources = if (status != 200) Nil else Wire.decode(api.RetrieveResult.codecJson, answer).sources
+    status -> sources.map(source => (source.key, source.revision, source.pointer, source.text, source.policy))
   }
   /** `serve` from `path` until it is ready, `body` against it, then SIGTERM: it ends with exit 0 and no line of its own. */
   private def serving[A](dir: Path, path: Path)(body: => A): A = {

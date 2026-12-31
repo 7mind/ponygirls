@@ -78,16 +78,16 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
   override def munitFixtures=List(surface)
 
   private def request(method:Method,path:String,body:Option[Json],bearer:Boolean):Request[IO]={
-    val headers=List(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"),Header.Raw(CIString("Content-Type"),"application/json"))++
-      Option.when(bearer)(Header.Raw(CIString("Authorization"),"Bearer "+BotToken))
-    val plain=Request[IO](method,Uri.unsafeFromString(path))
-    headers.foldLeft(body.fold(plain)(json=>plain.withEntity(json.noSpaces)))((request,header)=>request.putHeaders(header))
+    val headers=List(Header.Raw(CIString("Host"),"ts.test:8445"))++Option.when(bearer)(Header.Raw(CIString("Authorization"),"Bearer "+BotToken))
+    val plain=headers.foldLeft(Request[IO](method,Uri.unsafeFromString(path)))((request,header)=>request.putHeaders(header))
+    if(path=="/mcp") plain.withEntity(body.get.noSpaces).putHeaders(Header.Raw(CIString("Accept"),"application/json, text/event-stream"),Header.Raw(CIString("Content-Type"),"application/json"))
+    else ApiClient.request(plain,body)
   }
   private def call(http:Http,method:Method,path:String,body:Option[Json]=None,bearer:Boolean=true):(Status,Json)=run(for {
     ws<-WebSocketBuilder2[IO]
     response<-http.routes(ws).orNotFound(request(method,path,body,bearer))
-    text<-response.as[String]
-  } yield (response.status,io.circe.parser.parse(text).fold(throw _,identity)))
+    result<-if(path=="/mcp") response.as[String].map(text=>io.circe.parser.parse(text).fold(throw _,identity)) else ApiClient.read(path,response)
+  } yield (response.status,result))
   private def modes(http:Http):List[api.RetrievalMode]={
     val (status,body)=call(http,Method.GET,"/api/v1/capabilities")
     assertEquals(status,Status.Ok)

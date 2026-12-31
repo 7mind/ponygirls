@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {createDatabase,ownedServer} from './clickhouse-lane.mjs';
-import {api,document,encode,freePort,rid,root} from './fixture.mjs';
+import {api,document,encode,freePort,rid,root,requestBody,projected,UEBA_MEDIA_TYPE} from './fixture.mjs';
 
 const command=(process.env.HAYSTACK_SERVER_COMMAND??'').split(' ').filter(part=>part!=='');
 const ReadyMs=30000;
@@ -92,8 +92,8 @@ test('migrate-store carries a store a server on PostgreSQL filled into an empty 
     };
     const onPostgres=await configuration('postgresql'),onClickHouse=await configuration('clickhouse');
     const call=async(storage,route,value,token)=>{
-      const response=await fetch(`http://127.0.0.1:${ports[storage]}${route}`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(value),signal:AbortSignal.timeout(30000)});
-      return {status:response.status,body:await response.json()};
+      const response=await fetch(`http://127.0.0.1:${ports[storage]}${route}`,{method:'POST',headers:{Accept:UEBA_MEDIA_TYPE,'Content-Type':UEBA_MEDIA_TYPE,Authorization:'Bearer '+token},body:requestBody(route,value),signal:AbortSignal.timeout(30000)});
+      return {status:response.status,body:await projected(response,route).json()};
     };
     const put=(key,title,expected)=>encode(api.PutRequest,new api.PutRequest(key,new api.DocumentPayload(document({title})),expected,rid()));
     const writes=[[put('native:a','first',0),tokens.alice],[put('native:a','second',1),tokens.bot],[put('native:b','other',0),tokens.bot],[put('native:a','stale',0),tokens.alice]];

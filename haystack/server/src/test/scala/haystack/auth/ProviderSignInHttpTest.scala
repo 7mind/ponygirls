@@ -1,7 +1,7 @@
 package haystack.auth
 
 import cats.effect.IO
-import haystack.http.ServerUnderTest
+import haystack.http.{ApiClient, ServerUnderTest}
 import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, MemoryStorageAdapter, PostgresStorageAdapter, StorageAdapter}
 import io.circe.Json
 import java.nio.file.Path
@@ -59,9 +59,12 @@ abstract class ProviderSignInHttpContract(adapter: StorageAdapter) extends Contr
       (done, _) <- send(Request[IO](Method.GET, Uri.unsafeFromString(s"$Root/sso/people/callback?code=$id&state=$state")),
         "Host" -> "ts.test:8445", "Sec-Fetch-Site" -> "cross-site", "Cookie" -> s"__Host-haystack-sso=$flow")
     } yield done
-    def whoami(session: Option[String]): IO[(Status, Option[String])] =
-      page(Method.GET, "/api/v1/whoami", None, session.map(secret => "Cookie" -> s"__Host-haystack=$secret").toVector*)
-        .map((response, body) => response.status -> io.circe.parser.parse(body).toOption.flatMap(_.hcursor.get[String]("userId").toOption))
+    def whoami(session: Option[String]): IO[(Status, Option[String])] = {
+      val path = "/api/v1/whoami"
+      val request = Request[IO](Method.GET, Uri.unsafeFromString(path)).putHeaders(ApiClient.accept, Header.Raw(CIString("Host"), "ts.test:8445"), Header.Raw(CIString("Origin"), Secure))
+      server.http.routes(ws).orNotFound(session.fold(request)(secret => request.putHeaders(Header.Raw(CIString("Cookie"), s"__Host-haystack=$secret"))))
+        .flatMap(response => ApiClient.read(path, response).map(body => response.status -> body.hcursor.get[String]("userId").toOption))
+    }
   }
   private def cookie(response: Response[IO], name: String): Option[String] =
     response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value).find(_.startsWith(name + "=")).map(_.takeWhile(_ != ';').drop(name.length + 1))

@@ -108,15 +108,21 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
   }
   override def munitFixtures=List(surface)
 
-  private def request(path:String,body:Json,bearer:Boolean):Request[IO]={
-    val headers=List(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Content-Type"),"application/json"))++Option.when(bearer)(Header.Raw(CIString("Authorization"),"Bearer "+BotToken))
-    headers.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(body.noSpaces))((request,header)=>request.putHeaders(header))
+  // Both DTOs start with query; omit every field after that one.
+  private val queryOnly=ponygirls.wire.Ueba.encode(api.QueryRequest.codecUeba,api.QueryRequest("deploy",0)).dropRight(Integer.BYTES)
+  private def request(path:String,body:Json|Array[Byte],bearer:Boolean):Request[IO]={
+    val headers=List(Header.Raw(CIString("Host"),"ts.test:8445"),ApiClient.accept,ApiClient.contentType)++Option.when(bearer)(Header.Raw(CIString("Authorization"),"Bearer "+BotToken))
+    val bytes=body match {
+      case json:Json=>ApiClient.bytes(path,json)
+      case raw:Array[Byte]=>raw
+    }
+    headers.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(bytes))((request,header)=>request.putHeaders(header))
   }
-  private def post(http:Http,path:String,body:Json,bearer:Boolean=true):(Status,Json)=run(for {
+  private def post(http:Http,path:String,body:Json|Array[Byte],bearer:Boolean=true):(Status,Json)=run(for {
     ws<-WebSocketBuilder2[IO]
     response<-http.routes(ws).orNotFound(request(path,body,bearer))
-    text<-response.as[String]
-  } yield (response.status,io.circe.parser.parse(text).fold(throw _,identity)))
+    result<-ApiClient.read(path,response)
+  } yield (response.status,result))
   private val Newest=api.SearchSort("modified-at","desc")
   private def find(http:Http,query:String,limit:Int=20,cursor:Option[String]=None,sort:api.SearchSort=Newest,preferRelevance:Boolean=true,evidence:Boolean=false):(Status,Json)=
     post(http,"/api/v1/find",Wire.encode(api.FindRequest.codecJson,api.FindRequest(query,limit,cursor,sort,preferRelevance,evidence)))
@@ -321,7 +327,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     assertEquals(found(find(surface().configured,"deploy",limit=100)).records.length,4)
     assertEquals(code(find(surface().configured,"deploy",sort=api.SearchSort("size","asc")),Status.BadRequest),"bad-envelope")
     assertEquals(code(find(surface().configured,"deploy",sort=api.SearchSort("title","up")),Status.BadRequest),"bad-envelope")
-    assertEquals(code(post(surface().configured,"/api/v1/find",Json.obj("query"->Json.fromString("deploy"))),Status.BadRequest),"bad-envelope")
+    assertEquals(code(post(surface().configured,"/api/v1/find",queryOnly),Status.BadRequest),"bad-envelope")
     assertEquals(code(post(surface().configured,"/api/v1/find?limit=1",Wire.encode(api.FindRequest.codecJson,api.FindRequest("deploy",20,None,Newest,true,false))),Status.BadRequest),"bad-envelope")
     assertEquals(code(post(surface().configured,"/api/v1/find",Wire.encode(api.FindRequest.codecJson,api.FindRequest("deploy",20,None,Newest,true,false)),bearer=false),Status.Unauthorized),"unauthorized")
     assertEquals(code(find(surface().configured,"mode:fast",limit=0,cursor=Some("garbage")),Status.BadRequest),"bad-envelope")
@@ -337,7 +343,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       assertEquals(code(find(surface().configured,"mode:hybrid deploy",limit=1,cursor=first),Status.BadRequest),"invalid-cursor")
       assertEquals(code(find(surface().configured,"deploy",limit=0),Status.BadRequest),"bad-envelope")
       assertEquals(code(find(surface().configured,"deploy",sort=api.SearchSort("size","asc")),Status.BadRequest),"bad-envelope")
-      assertEquals(code(post(surface().configured,"/api/v1/find",Json.obj("query"->Json.fromString("deploy"))),Status.BadRequest),"bad-envelope")
+      assertEquals(code(post(surface().configured,"/api/v1/find",queryOnly),Status.BadRequest),"bad-envelope")
       assertEquals(code(post(surface().configured,"/api/v1/find",Wire.encode(api.FindRequest.codecJson,api.FindRequest("deploy",20,None,Newest,true,false)),bearer=false),Status.Unauthorized),"unauthorized")
       assertEquals(invalid(find(surface().configured,NineTexts)).map(_.message),List(TooManyTexts))
     }
@@ -397,7 +403,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     assertEquals(asked,Nil)
     val anonymous=post(surface().configured,"/api/v1/find-analyze",Wire.encode(api.QueryRequest.codecJson,api.QueryRequest("deploy",0)),bearer=false)
     assertEquals(code(anonymous,Status.Unauthorized),"unauthorized")
-    assertEquals(code(post(surface().configured,"/api/v1/find-analyze",Json.obj("query"->Json.fromString("deploy"))),Status.BadRequest),"bad-envelope")
+    assertEquals(code(post(surface().configured,"/api/v1/find-analyze",queryOnly),Status.BadRequest),"bad-envelope")
   }
   check("L3: the analysis of the language of search answers a mode token as before") {
     val (status,body)=post(surface().configured,"/api/v1/query/analyze",Wire.encode(api.QueryRequest.codecJson,api.QueryRequest("mode:lexical deploy",0)))
@@ -423,10 +429,10 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
         def find(input:haystack.query.FindInput):IO[haystack.query.FindPage]=repo.find(input).flatTap(_=>entered.complete(()).void *> release.get)
       }
       ws<-WebSocketBuilder2[IO]
-      asked=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/find")).withEntity(body.noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret),Header.Raw(CIString("Content-Type"),"application/json"))
+      asked=ApiClient.request(Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/find")),Some(body)).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret))
       // While the bearer stands, the same request delivers the record.
       delivered<-server.http.routes(ws).orNotFound(asked)
-      shown<-delivered.as[String]
+      shown<-ApiClient.text("/api/v1/find",delivered)
       _=assertEquals((delivered.status,shown.contains(secret)),(Status.Ok,true))
       (response,text)<-(for {
         held<-server.routes(TestItems(delayed),server.retrieval).routes(ws).orNotFound(asked).background
@@ -437,7 +443,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
         _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
         _<-release.complete(())
         response<-held.flatMap(_.embedNever).timeout(5.seconds)
-        text<-response.as[String]
+        text<-ApiClient.text("/api/v1/find",response)
       } yield (response,text) }
     } yield {
       assertEquals(response.status,Status.Unauthorized)

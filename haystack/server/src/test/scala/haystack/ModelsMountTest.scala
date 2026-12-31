@@ -139,7 +139,7 @@ final class PostgresModelsMountTest extends ContractSuite {
     }
     def search(text: String): IO[RetrievalPage] = TestQueries(retrieval).search(text, RetrievalMode.Semantic, Some("p"), false, 0, 20)
     private def asked(method: Method, target: String, credential: Option[Header.Raw]): IO[Response[IO]] = WebSocketBuilder2[IO].flatMap { ws =>
-      http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), "application/json")) ++ credential)
+      http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), if (target == Whoami) ponygirls.wire.Ueba.MediaType else "application/json")) ++ credential)
         .foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) => request.putHeaders(header)))
     }
     private val cookie = Header.Raw(CIString("Cookie"), SessionCookie + session)

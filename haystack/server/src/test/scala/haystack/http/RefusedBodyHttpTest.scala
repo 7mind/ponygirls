@@ -5,6 +5,7 @@ import cats.effect.unsafe.{IORuntime,IORuntimeConfig,Scheduler}
 import cats.syntax.all.*
 import fs2.{Chunk,Stream}
 import haystack.api
+import ponygirls.wire.Ueba
 import haystack.auth.{Auth,AuthFixtures}
 import haystack.storage.{ContractSuite,MemoryStorageAdapter,TestSupport}
 import java.util.concurrent.{ConcurrentLinkedQueue,CountDownLatch,Executors,Semaphore,TimeUnit}
@@ -31,12 +32,15 @@ class RefusedBodyHttpTest extends ContractSuite {
   private val PieceBytes=64*1024
   private val Piece=Chunk.array(Array.fill[Byte](PieceBytes)(' '))
   private val Key="refused:absent"
-  /** `bytes` spaces in pieces: nothing a JSON parser would accept as a request. */
+  /** `bytes` spaces in pieces: not a UEBA request. */
   private def spaces(bytes:Long):Stream[IO,Byte]=Stream.chunk(Piece).repeat.take(bytes)
-  /** A request of `get` for an item that does not exist, with spaces after it up to `bytes`. */
-  private def paddedGet(bytes:Int):Stream[IO,Byte]={
-    val request=Wire.encode(api.GetRequest.codecJson,api.GetRequest(Key,None)).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
-    Stream.chunk(Chunk.array(request))++spaces(bytes.toLong-request.length)
+  /** UEBA has no trailing whitespace. Use a valid DTO with a key beyond the domain limit: an invalid-id
+    * answer proves it made it all the way through decoding and dispatch. */
+  private def fullGet:Stream[IO,Byte]={
+    def encoded(n:Int)=Ueba.encode(api.GetRequest.codecUeba,api.GetRequest(Key+"x"*n,None))
+    val request=encoded(Limit-encoded(Limit).length+Limit)
+    assertEquals(request.length,Limit)
+    Stream.chunk(Chunk.array(request))
   }
   /** What the server read of one body. */
   private final class Reading {
@@ -58,14 +62,14 @@ class RefusedBodyHttpTest extends ContractSuite {
     run(MemoryStorageAdapter.store.use { store=>for{
       server<-ServerUnderTest.start(store,auth,imperative)
       ws<-WebSocketBuilder2[IO]
-      all=Vector("Host"->"ts.test:8445","Content-Type"->"application/json")++route.presented++declared.map(length=>"Content-Length"->length.toString)++headers
+      all=Vector("Host"->"ts.test:8445","Accept"->Ueba.MediaType,"Content-Type"->Ueba.MediaType)++route.presented++declared.map(length=>"Content-Length"->length.toString)++headers
       request=all.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(route.path)).withBodyStream(reading.of(body)))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
       response<-server.http.routes(ws).orNotFound(request).timeout(5.seconds)
-      text<-response.as[String]
-    }yield (response.status->Wire.decode(api.Failure.codecJson,Wire.parse(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))).code,reading.bytes.get->reading.toItsEnd.get)})
+      bytes<-response.body.compile.to(Array)
+    }yield (response.status->Ueba.decode(api.Failure.codecUeba,bytes).fold(throw _,identity).code,reading.bytes.get->reading.toItsEnd.get)})
   }
   private val TooLarge=Status.PayloadTooLarge->"too-large"
-  private val NotFound=Status.NotFound->"not-found"
+  private val InvalidId=Status.BadRequest->"invalid-id"
 
   Vector(Limit+1L,Bound).foreach { declared=>
     test(s"a body declared beyond the limit and within the bound is read to its end and dropped, then refused as too-large: $declared bytes") {
@@ -81,7 +85,7 @@ class RefusedBodyHttpTest extends ContractSuite {
     }
   }
   test("the expectation of 100 Continue changes nothing else: a declared body within the limit is read and answered, and a body without a declared length that passes the limit is read to its end") {
-    assertEquals(answered(Get,paddedGet(Limit),Some(Limit.toLong),"Expect"->"100-continue"),(NotFound,(Limit.toLong,true)))
+    assertEquals(answered(Get,fullGet,Some(Limit.toLong),"Expect"->"100-continue"),(InvalidId,(Limit.toLong,true)))
     assertEquals(answered(Get,spaces(Limit+1L),NoLength,"Expect"->"100-continue"),(TooLarge,(Limit+1L,true)))
   }
   Vector(Limit+1L,Bound).foreach { length=>
@@ -97,8 +101,11 @@ class RefusedBodyHttpTest extends ContractSuite {
     assert(read>Bound && read<=Bound+PieceBytes,s"$read bytes were read")
   }
   test("a body of exactly the limit is read and parsed as before, with and without a declared length") {
-    assertEquals(answered(Get,paddedGet(Limit),Some(Limit.toLong)),(NotFound,(Limit.toLong,true)))
-    assertEquals(answered(Get,paddedGet(Limit),NoLength),(NotFound,(Limit.toLong,true)))
+    val get=Ueba.encode(api.GetRequest.codecUeba,api.GetRequest(Key,None))
+    for(declared<-Vector(true,false)) {
+      assertEquals(answered(Get,fullGet,Option.when(declared)(Limit.toLong)),(InvalidId,(Limit.toLong,true)))
+      assertEquals(answered(Get,Stream.chunk(Chunk.array(get)),Option.when(declared)(get.length.toLong)),(Status.NotFound->"not-found",(get.length.toLong,true)))
+    }
   }
   test("a refused body whose reading fails is refused as too-large all the same; a body within the limit whose reading fails is answered as before") {
     def failing(bytes:Long):Stream[IO,Byte]=spaces(bytes)++Stream.raiseError[IO](new java.io.IOException("synthetic: the sender is gone"))
@@ -117,7 +124,7 @@ class RefusedBodyHttpTest extends ContractSuite {
     assert(read>Limit && read<=Limit+PieceBytes,s"$read bytes were read")
   }
   test("a login's body within the limit is read to its end and answered as before") {
-    val login=Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val login=Ueba.encode(api.LoginRequest.codecUeba,api.LoginRequest(AliceToken))
     assertEquals(answered(Login,Stream.chunk(Chunk.array(login)),Some(login.length.toLong)),(Status.Unauthorized->"unauthorized",(login.length.toLong,true)))
   }
   /** An effect runtime whose timers fire only when a case fires them, with the delay each was set for: time stands
@@ -157,11 +164,11 @@ class RefusedBodyHttpTest extends ContractSuite {
       try run(MemoryStorageAdapter.store.use { store=>for{
         server<-ServerUnderTest.start(store,auth,imperative)
         ws<-WebSocketBuilder2[IO]
-        all=Vector("Host"->"ts.test:8445","Content-Type"->"application/json")++Get.presented++declared.map(length=>"Content-Length"->length.toString)
+        all=Vector("Host"->"ts.test:8445","Accept"->Ueba.MediaType,"Content-Type"->Ueba.MediaType)++Get.presented++declared.map(length=>"Content-Length"->length.toString)
         request=all.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(Get.path)).withBodyStream(spaces(sent)++Stream.exec(IO(stalled.countDown()))++Stream.never[IO]))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
         // The request alone runs where time stands.
-        answer<-IO(server.http.routes(ws).orNotFound(request).flatMap(response=>response.as[String].map(text=>
-          response.status->Wire.decode(api.Failure.codecJson,Wire.parse(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))).code)).unsafeToFuture()(using timers.runtime))
+        answer<-IO(server.http.routes(ws).orNotFound(request).flatMap(response=>response.body.compile.to(Array).map(bytes=>
+          response.status->Ueba.decode(api.Failure.codecUeba,bytes).fold(throw _,identity).code)).unsafeToFuture()(using timers.runtime))
         _<-IO.blocking(assert(stalled.await(5,TimeUnit.SECONDS),"the body did not come to its stall"))
         // The body's time runs beside its reading: its timer may be set after the body has come to its stall.
         _<-IO.blocking(assert(timers.set.tryAcquire(5,TimeUnit.SECONDS),"no timer was set"))
@@ -175,12 +182,12 @@ class RefusedBodyHttpTest extends ContractSuite {
   }
   test("a put whose body is refused writes nothing, with and without a declared length") { directory { dir=>
     val auth=Auth.load(config(dir))
-    val put=Wire.encode(api.PutRequest.codecJson,api.PutRequest("refused:written",api.DocumentPayload(TestSupport.doc("refused")),0,java.util.UUID.fromString(TestSupport.requestId()))).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val put=Ueba.encode(api.PutRequest.codecUeba,api.PutRequest("refused:written",api.DocumentPayload(TestSupport.doc("refused")),0,java.util.UUID.fromString(TestSupport.requestId())))
     run(MemoryStorageAdapter.store.use { store=>for{
       server<-ServerUnderTest.start(store,auth,imperative)
       ws<-WebSocketBuilder2[IO]
       statuses<-Vector(Some(Limit+1L),NoLength).traverse { declared=>
-        val all=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+AliceToken),"Content-Type"->"application/json")++declared.map(length=>"Content-Length"->length.toString)
+        val all=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+AliceToken),"Accept"->Ueba.MediaType,"Content-Type"->Ueba.MediaType)++declared.map(length=>"Content-Length"->length.toString)
         val request=all.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/put")).withBodyStream(Stream.chunk(Chunk.array(put))++spaces(Limit+1L-put.length)))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
         server.http.routes(ws).orNotFound(request).timeout(5.seconds).map(_.status)
       }

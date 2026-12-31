@@ -23,11 +23,11 @@ import ponygirls.clickhouse.Engines
   * today, `503 unavailable`, and the same request sent again is decided anew. */
 final class ClickHouseWritersHttpTest extends ContractSuite {
   import AuthFixtures.*
-  private val headers = List("Host" -> "ts.test:8445", "Content-Type" -> "application/json", "Authorization" -> ("Bearer " + AliceToken))
+  private val headers = List("Host" -> "ts.test:8445", "Authorization" -> ("Bearer " + AliceToken))
   private final class Served(val server: ServerUnderTest, ws: WebSocketBuilder2[IO]) {
     def post(path: String, body: String): IO[(Response[IO], String)] = {
-      val request = headers.foldLeft(Request[IO](Method.POST, Uri.unsafeFromString(path)).withEntity(body))((request, header) => request.putHeaders(Header.Raw(CIString(header._1), header._2)))
-      server.http.routes(ws).orNotFound(request).flatMap(response => response.as[String].map(response -> _))
+      val request = headers.foldLeft(ApiClient.request(Request[IO](Method.POST, Uri.unsafeFromString(path)), Some(parsed(body))))((request, header) => request.putHeaders(Header.Raw(CIString(header._1), header._2)))
+      server.http.routes(ws).orNotFound(request).flatMap(response => ApiClient.text(path, response).map(response -> _))
     }
     def put(body: String): IO[(Response[IO], String)] = post("/api/v1/put", body)
     def get(key: String): IO[(Response[IO], String)] = post("/api/v1/get", Wire.encode(api.GetRequest.codecJson, api.GetRequest(key, None)).noSpaces)

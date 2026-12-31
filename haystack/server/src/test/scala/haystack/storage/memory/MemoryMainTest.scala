@@ -2,11 +2,11 @@ package haystack.storage.memory
 
 import haystack.{ControlledEmbedding,api}
 import haystack.auth.{AuthFixtures,MainFixtures}
-import haystack.http.Wire
+import haystack.http.{ApiClient,Wire}
 import haystack.storage.TestSupport
 import io.circe.Json
 import java.net.URI
-import java.net.http.{HttpClient,HttpRequest,HttpResponse}
+import java.net.http.HttpClient
 import java.time.Duration as JavaDuration
 import java.nio.file.Path
 import scala.concurrent.duration.*
@@ -54,11 +54,9 @@ final class MemoryMainTest extends munit.FunSuite {
     }
     private val client=HttpClient.newBuilder().connectTimeout(JavaDuration.ofSeconds(5)).build()
     private def post(route:String,json:Json):Json={
-      val request=HttpRequest.newBuilder(URI.create(s"http://$Loopback:$port/api/v1/$route")).timeout(JavaDuration.ofSeconds(30))
-        .header("Content-Type","application/json").header("Authorization","Bearer "+AliceToken).POST(HttpRequest.BodyPublishers.ofString(json.noSpaces)).build()
-      val response=client.send(request,HttpResponse.BodyHandlers.ofString())
-      assertEquals(response.statusCode,200,response.body())
-      io.circe.parser.parse(response.body()).fold(throw _,identity)
+      val (status,body)=ApiClient.post(client,URI.create(s"http://$Loopback:$port/api/v1/$route"),JavaDuration.ofSeconds(30),AliceToken,json)
+      assertEquals(status,200,body.noSpaces)
+      body
     }
     def putHarbour():String={
       val key="p:harbour"
