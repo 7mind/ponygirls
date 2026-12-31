@@ -7,7 +7,9 @@ import { UEBA_MEDIA_TYPE } from "./current/BaboonSharedRuntime.js";
 
 export var API = "/api/current";
 export const NIL_REQUEST_ID = "00000000-0000-0000-0000-000000000000";
-export const MAX_REPLY_BYTES = 4 * 1024 * 1024;
+// As in the Python client, leave room for a full page of UTF-8 metadata and for directory manifests.
+export const MAX_REPLY_BYTES = 32 * 1024 * 1024;
+export const MAX_SMALL_REPLY_BYTES = 4 * 1024 * 1024;
 
 // randomUUID needs a secure context; getRandomValues is also available on opted-in HTTP hosts.
 export function requestId() {
@@ -19,8 +21,8 @@ export function requestId() {
 export function errorCode(name) { return name.replace(/[A-Z]/g, (letter, index) => (index > 0 ? '-' : '') + letter.toLowerCase()); }
 
 // Bound the decoded HTTP body as it arrives, even with no Content-Length or with compression. The connection
-// monitor drains its own branch without collecting bytes except when it has to recognise a gateway response.
-async function readBody(response, collect) {
+// monitor must enforce the limit on its clone too, but only needs the bytes to recognise a gateway response.
+async function readBody(response, limit, collect = true) {
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
   let bytes = new Uint8Array(), size = 0;
@@ -28,14 +30,15 @@ async function readBody(response, collect) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return bytes.subarray(0, size);
-      if (!collect) continue;
-      if (size + value.length > MAX_REPLY_BYTES) {
+      if (limit === null) continue;
+      if (size + value.length > limit) {
         // Do not wait on cancellation: the other branch of a clone may still be reading.
         reader.cancel().catch(() => {});
         throw new Error('bad-response');
       }
+      if (!collect) { size += value.length; continue; }
       if (size + value.length > bytes.length) {
-        const grown = new Uint8Array(Math.min(MAX_REPLY_BYTES, Math.max(bytes.length * 2, size + value.length)));
+        const grown = new Uint8Array(Math.min(limit, Math.max(bytes.length * 2, size + value.length)));
         grown.set(bytes); bytes = grown;
       }
       bytes.set(value, size);
@@ -44,12 +47,12 @@ async function readBody(response, collect) {
   } finally { reader.releaseLock(); }
 }
 const isUeba = response => response.headers.get('Content-Type')?.toLowerCase() === UEBA_MEDIA_TYPE;
-export function readUebaBody(response) {
+export function readUebaBody(response, successLimit = MAX_SMALL_REPLY_BYTES) {
   if (!isUeba(response)) {
     response.body?.cancel().catch(() => {});
     throw new Error('bad-response');
   }
-  return readBody(response, true);
+  return readBody(response, response.ok ? successLimit : MAX_SMALL_REPLY_BYTES);
 }
 export var ID_RE = /^[0-9a-f]{32}$/;
 // A control that opens a new tab says so in its title and ends its accessible name with this note.
@@ -227,7 +230,10 @@ export function createConnection(env) {
     pending++;
     return env.fetch(input, init).then(function (response) {
       var gateway = CONNECTION.GATEWAY_STATUSES.includes(response.status);
-      readBody(response.clone(), gateway).then(function (bytes) {
+      // Use the requested format: an uploaded file can have any media type and no API frame limit.
+      var structured = new Headers(init?.headers).get('Accept') === UEBA_MEDIA_TYPE;
+      var limit = response.ok && init?.method !== 'PUT' ? MAX_REPLY_BYTES : MAX_SMALL_REPLY_BYTES;
+      readBody(response.clone(), structured || gateway ? limit : null, gateway).then(function (bytes) {
         pending--;
         if (gateway && !(isUeba(response) && env.answeredByManure(pathOf(input), init, response.status, bytes))) {
           failed("HTTP " + response.status + " from a gateway");

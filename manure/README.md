@@ -485,9 +485,13 @@ server that is reached without a proxy in between.
 
 The dashboard and viewer must ship with the matching server. They use compact Baboon UEBA
 (`application/x-baboon-ueba`) for commands, replies and chunk receipts; there is no JSON wire fallback.
-Upload chunks and downloads still carry the file bytes. Rebuild the viewer and its editable-page module
-when the generated dashboard codecs change; the JavaScript `load` and `save` interface and the stored
-JSON texts of editable values are unchanged.
+The dashboard accepts successful `/api/current` command replies up to **32 MiB**, including catalogue
+and search pages with multi-byte metadata, manifests and upload progress. Chunk receipts, viewer values
+and errors on these Manure routes are limited to **4 MiB**. The browser counts UEBA bytes as it reads,
+after HTTP decompression, and rejects an oversized reply before decoding it. Neither limit applies to
+raw upload or download bytes. Rebuild the viewer and its editable-page module when the generated
+dashboard codecs change; the JavaScript `load` and `save` interface and the stored JSON texts of
+editable values are unchanged.
 
 The dashboard uses the shared design system (`shared/ui-web`): a masthead with
 Artifacts / Search / Upload / CLI views (fragment routes `#/artifacts`, `#/search`,
