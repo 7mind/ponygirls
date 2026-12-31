@@ -42,6 +42,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { startIssuer } from './sso-issuer.mjs';
+import { ACCOUNT_RESPONSE_LIMIT, UEBA_MEDIA_TYPE, decodeAccountResponse, encodeAccountRequest } from '../../account-ueba.js';
 
 const SERVICES = ['reins', 'haystack', 'blabber', 'manure', 'chronicle'];
 const ACCOUNT_ROOT = '/api/account/v1';
@@ -61,7 +62,7 @@ const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const POLL_MS = 100;
 const SERVICE_LOG_LINES = 200;
 // What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
-const PAGE_HEADERS = { Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
+const PAGE_HEADERS = { Accept: UEBA_MEDIA_TYPE, 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
 const PAGE_FETCH = { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' };
 const NAVIGATION_FROM_ELSEWHERE = { Accept: 'text/html', 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-User': '?1' };
 
@@ -89,8 +90,13 @@ async function exchange(url, { method, headers, body, anchors }) {
   request.end(body ?? undefined);
   const [response] = await once(request, 'response');
   const chunks = [];
-  for await (const chunk of response) chunks.push(chunk);
-  return { status: response.statusCode, headers: response.headers, cookies: response.headers['set-cookie'] ?? [], body: Buffer.concat(chunks).toString('utf8') };
+  let length = 0;
+  for await (const chunk of response) {
+    length += chunk.length;
+    if (headers.Accept === UEBA_MEDIA_TYPE && length > ACCOUNT_RESPONSE_LIMIT) throw new Error('Oversized service response');
+    chunks.push(chunk);
+  }
+  return { status: response.statusCode, headers: response.headers, cookies: response.headers['set-cookie'] ?? [], body: Buffer.concat(chunks) };
 }
 
 // The cookies of one browser for the service's origin.
@@ -117,17 +123,22 @@ class Jar {
 }
 
 // `start` as the page sends it.
-const start = origin => exchange(`${origin}${ACCOUNT_ROOT}/sso/${PROVIDER}/start`, { method: 'POST', anchors: null,
-  headers: { ...PAGE_HEADERS, ...PAGE_FETCH, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: '/' }) });
+async function start(origin) {
+  const path = `${ACCOUNT_ROOT}/sso/${PROVIDER}/start`;
+  const reply = await exchange(origin + path, { method: 'POST', anchors: null,
+    headers: { ...PAGE_HEADERS, ...PAGE_FETCH, Origin: origin, 'Content-Type': UEBA_MEDIA_TYPE }, body: encodeAccountRequest('POST', path, { returnTo: '/' }) });
+  assert.equal(reply.headers['content-type'], UEBA_MEDIA_TYPE);
+  return { ...reply, body: decodeAccountResponse('POST', path, reply.status, reply.body) };
+}
 
 // A sign-in as one fresh browser makes it. Answers { word, user, jar, seen: the issuer's requests during it }.
 async function signIn({ origin, issuer, anchors }) {
   const jar = new Jar();
   const from = issuer.requests.length;
   const started = await start(origin);
-  assert.equal(started.status, 200, `start answered ${started.status} ${started.body}`);
+  assert.equal(started.status, 200, `start answered ${started.status}`);
   jar.store(started.cookies);
-  const { location } = JSON.parse(started.body);
+  const { location } = started.body;
   assert.ok(location.startsWith(`${issuer.origin}/`), `start sends the browser to ${location}, not to the issuer`);
 
   const authorized = await exchange(location, { method: 'GET', headers: NAVIGATION_FROM_ELSEWHERE, body: null, anchors });
@@ -136,7 +147,8 @@ async function signIn({ origin, issuer, anchors }) {
   assert.ok(back.startsWith(`${origin}${ACCOUNT_ROOT}/sso/${PROVIDER}/callback?`), `the issuer sends the browser to ${back}`);
 
   const returned = await exchange(back, { method: 'GET', headers: { ...NAVIGATION_FROM_ELSEWHERE, ...jar.header(true) }, body: null, anchors: null });
-  assert.equal(returned.status, 303, `the callback answered ${returned.status} ${returned.body}`);
+  assert.equal(returned.status, 303, `the callback answered ${returned.status}`);
+  assert.equal(returned.body.length, 0, 'the callback is a bodyless navigation');
   jar.store(returned.cookies);
   const landing = returned.headers.location;
   assert.ok(landing.startsWith(`/${FRAGMENT}`), `the callback sends the browser to ${landing}`);
@@ -146,8 +158,9 @@ async function signIn({ origin, issuer, anchors }) {
 
 async function read(origin, jar, pathname) {
   const answer = await exchange(`${origin}${ACCOUNT_ROOT}${pathname}`, { method: 'GET', headers: { ...PAGE_HEADERS, ...PAGE_FETCH, ...jar.header(false) }, body: null, anchors: null });
-  assert.equal(answer.status, 200, `GET ${ACCOUNT_ROOT}${pathname} answered ${answer.status} ${answer.body}`);
-  return JSON.parse(answer.body);
+  assert.equal(answer.status, 200, `GET ${ACCOUNT_ROOT}${pathname} answered ${answer.status}`);
+  assert.equal(answer.headers['content-type'], UEBA_MEDIA_TYPE);
+  return decodeAccountResponse('GET', ACCOUNT_ROOT + pathname, answer.status, answer.body);
 }
 
 const served = (seen, method, pathname) => seen.filter(request => request.method === method && request.path === pathname && request.status === 200).length;
@@ -274,15 +287,15 @@ async function signInWithControls({ service, executable, directory, children, se
 async function startWithSystemAnchors({ service, executable, directory, children, secretFile }, issuer) {
   const document = await exchange(issuer + DISCOVERY_PATH, { method: 'GET', headers: { Accept: 'application/json' }, body: null, anchors: null });
   assert.equal(document.status, 200, `this script's own read of ${issuer}${DISCOVERY_PATH} answered ${document.status}`);
-  const endpoint = JSON.parse(document.body).authorization_endpoint;
+  const endpoint = JSON.parse(document.body.toString('utf8')).authorization_endpoint;
   assert.ok(typeof endpoint === 'string' && endpoint.startsWith('https://'), 'the discovery document names an authorization endpoint');
   say(`the discovery document of ${issuer} names the authorization endpoint ${endpoint}`);
   const block = { otherwise: 'deny', providers: [provider({ issuer, clientId: CLIENT_ID, clientSecretFile: secretFile })], rules: [] };
   await withService({ service, executable, directory, name: 'system-anchors', port: await freePort(), block, children }, async ({ origin }) => {
     const started = await start(origin);
     say(`the service without an anchors file: start answered ${started.status}`);
-    assert.equal(started.status, 200, `start answered ${started.status} ${started.body}`);
-    const { location } = JSON.parse(started.body);
+    assert.equal(started.status, 200, `start answered ${started.status}`);
+    const { location } = started.body;
     say(`start sends the browser to ${new URL(location).origin}${new URL(location).pathname}`);
     assert.ok(location.startsWith(`${endpoint}?`), `start sends the browser to ${location}, not to the authorization endpoint`);
   });

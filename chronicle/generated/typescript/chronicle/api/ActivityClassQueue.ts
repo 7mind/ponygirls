@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ActivityClassQueue implements BaboonGeneratedLatest {
     private readonly _queued: bigint;
@@ -89,6 +89,9 @@ export class ActivityClassQueue implements BaboonGeneratedLatest {
     public static jsonCodec(): ActivityClassQueue_JsonCodec {
         return ActivityClassQueue_JsonCodec.instance
     }
+    public static binCodec(): ActivityClassQueue_UEBACodec {
+        return ActivityClassQueue_UEBACodec.instance
+    }
 }
 
 export class ActivityClassQueue_JsonCodec {
@@ -136,5 +139,122 @@ export class ActivityClassQueue_JsonCodec {
     public static lazyInstance = new Lazy(() => new ActivityClassQueue_JsonCodec())
     public static get instance(): ActivityClassQueue_JsonCodec {
         return ActivityClassQueue_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ActivityClassQueue_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ActivityClassQueue, writer: BaboonBinWriter): void {
+        if (this !== ActivityClassQueue_UEBACodec.lazyInstance.value) {
+            ActivityClassQueue_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.queued);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.claimable);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.held);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.awaitingReclaim);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.oldestWaitingSince === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.oldestWaitingSince);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI64(writer, value.queued);
+            BinTools.writeI64(writer, value.claimable);
+            BinTools.writeI64(writer, value.held);
+            BinTools.writeI64(writer, value.awaitingReclaim);
+            if (value.oldestWaitingSince === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.oldestWaitingSince);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ActivityClassQueue {
+        if (this !== ActivityClassQueue_UEBACodec .lazyInstance.value) {
+            return ActivityClassQueue_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const queued = BinTools.readI64(reader);
+        const claimable = BinTools.readI64(reader);
+        const held = BinTools.readI64(reader);
+        const awaitingReclaim = BinTools.readI64(reader);
+        const oldestWaitingSince = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        return new ActivityClassQueue(
+            queued,
+            claimable,
+            held,
+            awaitingReclaim,
+            oldestWaitingSince,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ActivityClassQueue_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ActivityClassQueue_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ActivityClassQueue'
+    public baboonTypeIdentifier() {
+        return ActivityClassQueue_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ActivityClassQueue_UEBACodec())
+    public static get instance(): ActivityClassQueue_UEBACodec {
+        return ActivityClassQueue_UEBACodec.lazyInstance.value
     }
 }

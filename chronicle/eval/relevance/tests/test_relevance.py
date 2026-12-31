@@ -105,6 +105,49 @@ class MemoryRead:
 
 
 class BridgeContract(unittest.TestCase):
+    def test_legacy_ingest_budgets_binary_bodies_and_refuses_json_replies(self):
+        from workflow_cases_v3 import ingest_codecs
+        codecs = ingest_codecs()
+        payload = bridge.ingest_payload({'id':'doc','title':'Example','messages':[{'id':'one','text':'Quote " 😀'}]}, 'owned')
+        receipt = {'requestId':payload['requestId'], 'sessionId':'11111111-2222-3333-4444-555555555555',
+                   'revision':1, 'jobId':'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}
+        binary = codecs.encode('IngestReceipt', receipt)
+        media = 'application/x-baboon-ueba'
+        replies = [(media,binary),('application/json',binary),(media,json.dumps(receipt).encode())]
+        observed = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                observed.append((self.path, self.headers['Content-Type'], self.headers['Accept'], raw))
+                kind, reply = replies.pop(0)
+                self.send_response(200); self.send_header('Content-Type', kind); self.end_headers(); self.wfile.write(reply)
+        with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            directory = Path(temporary); token = directory / 'token'; token.write_text('synthetic-ingest-only'); token.chmod(0o600)
+            executable = Path('/proc/self/exe').resolve()
+            manifest = {'origin': f'http://127.0.0.1:{server.server_port}', 'pid': os.getpid(),
+                        'executable':str(executable), 'elfSha256':evaluate.digest(executable), 'ingestTokenFiles':{'reader':str(token)}}
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}); thread.start()
+            try:
+                client = bridge.Bridge(manifest, directory, 'wire', True, ingest_codecs=codecs, search_mode='lexical', related_policy='deny')
+                try:
+                    def submit(): return client.post('/api/ingest', payload, 'reader', 'ingest', {'document':'doc'})
+                    self.assertEqual(submit(), receipt)
+                    path, content_type, accept, raw = observed[0]
+                    self.assertEqual((path, content_type, accept), ('/api/ingest', media, media))
+                    self.assertEqual(codecs.decode('IngestRequest', raw), payload)
+                    self.assertEqual(client.bytes, len(raw) + len(binary))
+                    with self.assertRaises(ValueError): submit()
+                    with self.assertRaises(ValueError): submit()
+                finally:
+                    client.close()
+                trace = directory/'trace.jsonl'
+                self.assertEqual(trace.stat().st_mode & 0o777, 0o444)
+                self.assertNotIn(token.read_text(), trace.read_text())
+                self.assertEqual(len(trace.read_text().splitlines()), len(observed))
+            finally:
+                server.shutdown(); thread.join()
+
     def test_search_tags_decodes_recorded_native_facets_variant_over_owned_http(self):
         """Replay list_facets wire, not a tag RPC; both use generated Result.Facets."""
         fixture = evaluate.load(ROOT / 'tests/data/recorded-native-facets-tool-content.json')

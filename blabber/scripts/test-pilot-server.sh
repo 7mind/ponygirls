@@ -38,7 +38,13 @@ config() { python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); print
 identity() { sed -n '1p;3p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr '\n' ' '; }
 running() { "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" status >/dev/null 2>&1; }
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
-healthy() { python3 -c 'import sys,urllib.request;urllib.request.urlopen("http://127.0.0.1:%s/api/v1/health" % sys.argv[1], timeout=2).read()' "$port" 2>/dev/null; }
+healthy() {
+  python3 -c 'import sys, urllib.request
+media = "application/x-baboon-ueba"
+request = urllib.request.Request("http://127.0.0.1:%s/api/v1/health" % sys.argv[1], headers={"Accept": media})
+with urllib.request.urlopen(request, timeout=2) as response:
+    sys.exit(0 if response.status == 200 and response.headers.get("Content-Type") == media else 1)' "$port" 2>/dev/null
+}
 start_run() {
   "$tool" run "$state" >"$work/run.out" 2>"$work/run.err" &
   runner=$!

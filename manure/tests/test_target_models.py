@@ -15,7 +15,8 @@ import time
 import unittest
 from urllib.parse import urlsplit
 
-from manure import auth as A
+from browser_fixtures import shared_ueba
+from manure import auth as A, current_protocol as cp
 from manure.client import ManureClient
 from target_server import OwnedDatabase,TargetServer
 # The module, not its names: a TestCase imported by name would be collected again from this module.
@@ -64,8 +65,9 @@ class TargetModelsTests(unittest.TestCase):
                     for path in VIEW:
                         connection=http.client.HTTPConnection(origin.hostname,origin.port,timeout=10)
                         try:
-                            connection.request('GET',path,headers={'Accept':'application/json',**credential_headers})
-                            response=connection.getresponse();body=json.loads(response.read(65536))
+                            connection.request('GET',path,headers={'Accept':cp.UEBA_MEDIA_TYPE,**credential_headers})
+                            response=connection.getresponse();self.assertEqual(response.getheader('Content-Type'),cp.UEBA_MEDIA_TYPE)
+                            body=json.loads(shared_ueba('GET',path,response.read(65536),response.status))
                         finally:connection.close()
                         self.assertEqual((response.status,body['result']['Error']['failure']['code']),(401,'Unauthorized'),path)
                 calls=model.snapshot()

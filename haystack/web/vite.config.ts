@@ -30,9 +30,11 @@ function sharedAssets(): Plugin {
   const assets: readonly SharedAsset[] = [
     file(account, "account.js", "account.js", "text/javascript"),
     file(account, "account-client.js", "account-client.js", "text/javascript"),
+    file(account, "account-ueba.js", "account-ueba.js", "text/javascript"),
     file(account, "account.css", "account.css", "text/css"),
     file(models, "models.js", "models.js", "text/javascript"),
     file(models, "models-client.js", "models-client.js", "text/javascript"),
+    file(models, "models-ueba.js", "models-ueba.js", "text/javascript"),
     file(models, "models.css", "models.css", "text/css"),
     file(ui, "tokens.css", "ui/tokens.css", "text/css"),
     file(ui, "components.css", "ui/components.css", "text/css"),
@@ -47,6 +49,8 @@ function sharedAssets(): Plugin {
     name: "shared-assets",
     resolveId(source, importer) {
       if (source === MODELS_CLIENT) return LOADED_MODELS_CLIENT;
+      if (source === "account-web/account-ueba.js") return join(account, "account-ueba.js");
+      if (source === "models-web/models-ueba.js" || (importer === LOADED_MODELS_CLIENT && source === "./models-ueba.js")) return join(models, "models-ueba.js");
       if (source.startsWith("ui-web/")) return join(ui, source.slice("ui-web/".length));
       if (importer && importer.startsWith(ui) && (source === "react" || source.startsWith("react/"))) {
         return this.resolve(source, APP_ENTRY, { skipSelf: true });
@@ -85,5 +89,5 @@ export default defineConfig({
     // identical outputs. Verified by rebuilding in Step 1 gate.
   },
   resolve: { dedupe: ["react", "react-dom"] },
-  server: { port: 5173, fs: { allow: ["..", sharedRoot("UI_WEB_ROOT", "../../shared/ui-web/")] } },
+  server: { port: 5173, fs: { allow: ["..", sharedRoot("UI_WEB_ROOT", "../../shared/ui-web/"), join(sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/"), "account-ueba.js"), join(sharedRoot("MODELS_WEB_ROOT", "../../shared/models-web/"), "models-ueba.js")] } },
 });

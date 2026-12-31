@@ -3,6 +3,10 @@
 No leg skips successfully when a required prerequisite is absent. No historical
 TypeScript server is launched or imported. Fixtures seed the selected JVM/native
 process using the actual generated current codecs and authenticated public API.
+`wire.mjs` decodes captured binary requests and encodes controlled replies and
+live frames with those codecs. Its local JSON projections are not wire data.
+The shared browser codecs come from `ACCOUNT_WEB_ROOT` and `MODELS_WEB_ROOT`
+(or `shared/account-web` and `shared/models-web` in a checkout).
 Browser sign-in uses a synthetic username/password and paired passwordHashFile;
 the API seed token is never installed as a browser cookie. The preview restart
 leg retains its owned private PostgreSQL database to prove session and edited

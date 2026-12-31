@@ -24,7 +24,7 @@ import { startScriptedProvider } from "./fixtures/scripted-provider.mjs";
 import {
   hostProcessExists,
   modelConfigFile,
-  parseResultLine,
+  parseResultFrame,
   requestFrame,
   runSupervisor,
   spawnCollected,
@@ -107,7 +107,7 @@ test("model credential and host secrets never reach the sandbox or the model", a
       env: { RITES_FAKE_FORGE_TOKEN: "synthetic-forge-token" },
     });
     assert.equal(result.code, 0, `stderr: ${result.stderr.toString("utf8")}`);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Completed", JSON.stringify(frame));
 
     // The provider observed every message, including all tool results: the
@@ -150,7 +150,7 @@ test("end-to-end scripted run completes inside the sandbox and writes the worksp
     const { path } = modelConfigFile(provider.url, "synthetic-secret");
     const result = await runSupervisor({ stdin: requestFrame({}), modelConfigPath: path, workspace, timeoutSeconds: 60 });
     assert.equal(result.code, 0, `stderr: ${result.stderr.toString("utf8")}`);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.deepEqual(frame, { protocolVersion: "0.1.0", runId: RUN_ID, outcome: "Completed", failureCode: null });
     assert.equal(readFileSync(join(workspace, "out.txt"), "utf8"), "sandboxed fixture content\n");
   } finally {
@@ -199,7 +199,7 @@ test("sandbox negative controls: host state is invisible, forge env absent, .pi 
       env: { RITES_FAKE_FORGE_TOKEN: "synthetic-forge-token" },
     });
     assert.equal(result.code, 0, `stderr: ${result.stderr.toString("utf8")}`);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Completed", JSON.stringify(frame));
 
     const read = name => readFileSync(join(workspace, name), "utf8");
@@ -248,7 +248,7 @@ test("DNS and TLS are usable inside the sandbox with pinned resolver and CA", as
       timeoutSeconds: 90,
     });
     assert.equal(result.code, 0, `stderr: ${result.stderr.toString("utf8")}`);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Completed", JSON.stringify(frame));
     const report = readFileSync(join(workspace, "dns-tls.txt"), "utf8");
     const status = JSON.parse(report.slice(0, report.lastIndexOf("}") + 1));
@@ -273,7 +273,7 @@ test("hard supervisor deadline synthesizes Cancelled/deadline over a captured Co
   });
   const elapsed = Date.now() - started;
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Cancelled");
   assert.equal(frame.failureCode, "deadline");
   assert.equal(frame.runId, RUN_ID);
@@ -293,7 +293,7 @@ test("lingering sandbox children force Failed/sandbox-children over a captured f
     env: { RITES_WORKER_RUNTIME: stub },
   });
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Failed");
   assert.equal(frame.failureCode, "sandbox-children");
   assert.equal(frame.runId, RUN_ID);
@@ -312,7 +312,7 @@ test("a wrong-runId worker frame is rejected as worker-protocol", async () => {
     env: { RITES_WORKER_RUNTIME: stub },
   });
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Failed");
   assert.equal(frame.failureCode, "worker-protocol");
   assert.equal(frame.runId, RUN_ID);
@@ -330,7 +330,7 @@ test("a crashing worker is reported as worker-protocol", async () => {
     env: { RITES_WORKER_RUNTIME: stub },
   });
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Failed");
   assert.equal(frame.failureCode, "worker-protocol");
 });
@@ -347,7 +347,7 @@ test("multiple worker frames are rejected as worker-protocol", async () => {
     env: { RITES_WORKER_RUNTIME: stub },
   });
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Failed");
   assert.equal(frame.failureCode, "worker-protocol");
 });
@@ -392,7 +392,7 @@ test("a hanging provider is cancelled by the worker watchdog before the hard dea
     });
     const elapsed = Date.now() - started;
     assert.equal(result.code, 0);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Cancelled");
     assert.equal(frame.failureCode, "deadline");
     assert.ok(elapsed < 15_000, `run took ${elapsed}ms`);
@@ -420,7 +420,7 @@ test("SIGTERM to the supervisor cancels the sandbox and reports aborted", async 
       new Promise((_, reject) => setTimeout(() => reject(new Error("supervisor ignored SIGTERM")), 30_000)),
     ]);
     assert.equal(result.code, 0);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Cancelled");
     assert.equal(frame.failureCode, "aborted");
     assert.equal(frame.runId, RUN_ID);
@@ -455,7 +455,7 @@ test("detached grandchildren cannot survive a completed run", async () => {
       timeoutSeconds: 60,
     });
     assert.equal(result.code, 0, `stderr: ${result.stderr.toString("utf8")}`);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Completed", JSON.stringify(frame));
     // Execution proof: the brokered bash tool really ran and its result
     // reached the provider; without it this test would be vacuous.

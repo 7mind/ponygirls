@@ -1,13 +1,13 @@
 package blabber
 
-import blabber.http.Wire
+import blabber.support.ChatHttp
+import ponygirls.wire.Ueba
 import blabber.storage.TransferPostgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import blabber.support.{Credentials, MainChild}
 import io.circe.Json
-import java.net.URI
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.http.HttpClient
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.mongodb.{OwnedMongo, TestDatabase}
@@ -51,11 +51,8 @@ final class MongoMainSuite extends munit.FunSuite {
     } finally child.close()
   }
   private val client = HttpClient.newHttpClient()
-  private def post(port: Int, token: String, op: String, json: Json): HttpResponse[String] = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$op")).timeout(JavaDuration.ofSeconds(30))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(json.noSpaces)).build()
-    client.send(request, HttpResponse.BodyHandlers.ofString())
-  }
+  private def post(port: Int, token: String, op: String, body: Array[Byte]): ChatHttp.Response =
+    ChatHttp.post(client, port, token, op, body, JavaDuration.ofSeconds(30))
 
   fixture.test("check-config does not lay out MongoDB; serve lays it out and the next server reads the message that the first stored") { case (dir, db) =>
     val token = Credentials.token()
@@ -66,19 +63,18 @@ final class MongoMainSuite extends munit.FunSuite {
     val text = "stored on MongoDB"
     serving(dir, path) { child =>
       assert(child.output.linesIterator.contains("blabber: " + Main.ModelsViewAbsent))
-      assertEquals(post(listen, token, "attach", Wire.encode(api.AttachRequest.codecJson,
+      assertEquals(post(listen, token, "attach", Ueba.encode(api.AttachRequest.codecUeba,
         api.AttachRequest(Room, Session, api.AgentInfo("tester", "localhost", "pi", "m1", "", ""), "main", "", api.Accept.Room, None))).statusCode(), 200)
-      assertEquals(post(listen, token, "post", Wire.encode(api.PostRequest.codecJson,
+      assertEquals(post(listen, token, "post", Ueba.encode(api.PostRequest.codecUeba,
         api.PostRequest(Room, Session, Nil, text, None, "request-1"))).statusCode(), 200)
       assertEquals(db.rows("blabber_messages").map(_.getString("body").getValue), Vector(text))
     }
     val migrated = MainChild.run(dir, ExitBound, "migrate", path)
     assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
     serving(dir, path) { _ =>
-      val found = post(listen, token, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+      val found = post(listen, token, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)))
       assertEquals(found.statusCode(), 200)
-      val json = io.circe.parser.parse(found.body()).fold(throw _, identity)
-      assertEquals(Wire.decode(api.HistoryResult.codecJson, json).messages.map(_.body), List(text))
+      assertEquals(ChatHttp.decode(api.HistoryResult.codecUeba, found.body()).messages.map(_.body), List(text))
     }
   }
 
@@ -92,9 +88,9 @@ final class MongoMainSuite extends munit.FunSuite {
       val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
       val text = "moved from PostgreSQL to MongoDB under a clear sky"
       serving(dir, source) { _ =>
-        assertEquals(post(listen, token, "attach", Wire.encode(api.AttachRequest.codecJson,
+        assertEquals(post(listen, token, "attach", Ueba.encode(api.AttachRequest.codecUeba,
           api.AttachRequest(Room, Session, api.AgentInfo("tester", "localhost", "pi", "m1", "", ""), "main", "", api.Accept.Room, None))).statusCode(), 200)
-        assertEquals(post(listen, token, "post", Wire.encode(api.PostRequest.codecJson,
+        assertEquals(post(listen, token, "post", Ueba.encode(api.PostRequest.codecUeba,
           api.PostRequest(Room, Session, Nil, text, None, "transfer-main"))).statusCode(), 200)
       }
       val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
@@ -103,15 +99,13 @@ final class MongoMainSuite extends munit.FunSuite {
       assertEquals(old._1, 1)
       assert(old._2.exists(_.contains("PostgreSQL store is retired")))
       serving(dir, path) { _ =>
-        val found = post(listen, token, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        val found = post(listen, token, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)))
         assertEquals(found.statusCode(), 200)
-        val json = io.circe.parser.parse(found.body()).fold(throw _, identity)
-        assertEquals(Wire.decode(api.HistoryResult.codecJson, json).messages.map(_.body), List(text))
-        val search = post(listen, token, "search", Wire.encode(api.SearchRequest.codecJson,
+        assertEquals(ChatHttp.decode(api.HistoryResult.codecUeba, found.body()).messages.map(_.body), List(text))
+        val search = post(listen, token, "search", Ueba.encode(api.SearchRequest.codecUeba,
           api.SearchRequest("skies", api.SearchMode.Lexical, Some(Room), None, None, false, false, 0, 10)))
         assertEquals(search.statusCode(), 200)
-        val hits = io.circe.parser.parse(search.body()).fold(throw _, identity)
-        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
+        assertEquals(ChatHttp.decode(api.SearchResult.codecUeba, search.body()).hits.map(_.message.body), List(text))
       }
     }}.unsafeToFuture()
   }

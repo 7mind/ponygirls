@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeString
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package haystack.api {
   final case class DocumentPayload(
@@ -25,6 +27,7 @@ package haystack.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[DocumentPayload] = DocumentPayload_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[DocumentPayload] = DocumentPayload_UEBACodec.instance
   }
   
   object DocumentPayload_JsonCodec extends BaboonJsonCodec.BaseGenerated[DocumentPayload, BaboonJsonCodec[DocumentPayload]] {
@@ -60,5 +63,80 @@ package haystack.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[DocumentPayload]] = Lazy(DocumentPayload_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[DocumentPayload]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[DocumentPayload] = LazyInstance.value
+  }
+  
+  
+  object DocumentPayload_UEBACodec extends BaboonBinCodec.BaseGenerated[DocumentPayload, BaboonBinCodec[DocumentPayload]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: DocumentPayload): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // json: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.json)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeString(writer, value.json)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, DocumentPayload] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          DocumentPayload(
+            json = _root_.ponygirls.wire.Ueba.string(wire)
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // json: #str
+      1
+    }
+  
+    def baboonDomainVersion: String = DocumentPayload.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = DocumentPayload.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = DocumentPayload.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[DocumentPayload]] = Lazy(DocumentPayload_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[DocumentPayload]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[DocumentPayload] = LazyInstance.value
   }
 }

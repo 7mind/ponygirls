@@ -23,8 +23,10 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
 import { audit } from "../../web/tests-browser/scenes.ts";
+import type { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
+import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
-import { pageHolds, redacted, signOutThroughPage, storageHolds, UI_BOUND_MS, userButton } from "../lib/browser.ts";
+import { pageHolds, redacted, signInFromTab, signOutThroughPage, storageHolds, UI_BOUND_MS, userButton } from "../lib/browser.ts";
 import { within } from "../lib/deadline.ts";
 import { holdAnswers, type HeldAnswer } from "../lib/held.ts";
 import { requestId, type Device } from "../lib/http.ts";
@@ -47,16 +49,15 @@ const NOT_NEEDED = "the held answer was not what the scenario needs";
 
 /** The held answer, judged before the authority is taken back: a success holding every one of `wanted` (by the
  * function that reads the keys of its rows or hits). A failure names the status and counts only. */
-function judgeHeld(answer: HeldAnswer, keys: (body: unknown) => string[], wanted: string[]): void {
-  let found: string[] = [];
-  try { if (answer.status === 200) found = keys(JSON.parse(answer.body)); } catch { found = []; }
+function judgeHeld<T>(answer: HeldAnswer<T>, keys: (body: T) => string[], wanted: string[]): void {
+  const found = answer.body === undefined ? [] : keys(answer.body);
   const present = wanted.filter((key) => found.includes(key)).length;
   if (answer.status !== 200 || present !== wanted.length) {
     throw new assert.AssertionError({ message: `${NOT_NEEDED} (status ${answer.status}, ${found.length} rows, ${present} of ${wanted.length} seeded)` });
   }
 }
-const historyKeys = (body: unknown): string[] => (body as { messages: Array<{ room: string; seq: number }> }).messages.map((entry) => `${entry.room}#${entry.seq}`);
-const searchKeys = (body: unknown): string[] => (body as { hits: Array<{ message: { room: string; seq: number } }> }).hits.map((hit) => `${hit.message.room}#${hit.message.seq}`);
+const historyKeys = (body: HistoryResult): string[] => body.messages.map((entry) => `${entry.room}#${entry.seq}`);
+const searchKeys = (body: SearchResult): string[] => body.hits.map((hit) => `${hit.message.room}#${hit.message.seq}`);
 
 /** From now on the page itself records whether an element `selector` names was ever in its document (painted). The
  * observer stops at the first match: its own mark is a mutation it would otherwise answer forever. */
@@ -201,7 +202,7 @@ async function runTakingBack(world: World, journal: Journal): Promise<void> {
   await roomMenu(page).getByRole("menuitem", { name: "Search this room" }).click();
   await recordPainted(page, "li[data-hit]");
   let first = true;
-  const heldSearch = await holdAnswers(page, "/api/v1/search", () => { const hold = first; first = false; return hold; });
+  const heldSearch = await holdAnswers(page, "search", () => { const hold = first; first = false; return hold; });
   const field = page.getByRole("searchbox", { name: "Search text" });
   await redacted(() => field.fill(word), "type the query into the room's search");
   await redacted(() => field.press("Enter"), "submit the room's search");
@@ -221,7 +222,7 @@ async function runTakingBack(world: World, journal: Journal): Promise<void> {
   page = await adminTab(world, await signIn(), `#/room/${member}`);
   await message(page, inMember.plain.seq).waitFor();
   await recordPainted(page, 'article[data-others="true"]');
-  const heldPage = await holdAnswers(page, "/api/v1/history", (body) => body.includes('"othersDirect":true'));
+  const heldPage = await holdAnswers(page, "history", (body) => body.othersDirect);
   await switchByMenu(page);
   judgeHeld(await within(heldPage.arrived, ARRIVAL_BOUND_MS, "the page's history request with the switch on did not arrive"), historyKeys,
     inMember.others.map((shown) => `${member}#${shown.seq}`));
@@ -245,10 +246,7 @@ async function runTakingBack(world: World, journal: Journal): Promise<void> {
   const other = await world.browsers.tab(tab.context, tab.errors);
   await world.open(other, "");
   await userButton(other, "gina").waitFor();
-  let status = 0;
-  await redacted(async () => { status = await other.evaluate(async ({ login, password }) => (await fetch("/api/account/v1/login", { method: "POST", credentials: "same-origin",
-    headers: { Accept: "application/json", "Content-Type": "application/json", "X-Account-Request": "1" }, body: JSON.stringify({ login, password }) })).status,
-    { login: "jules", password: jules.password }); }, "sign jules in from the other tab");
+  const status = await signInFromTab(other, "jules", jules.password);
   assert.equal(status, 200, "jules's sign-in in the other tab");
   await other.reload();
   await userButton(other, "jules").waitFor();

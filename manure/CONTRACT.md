@@ -1,3 +1,22 @@
+> **Coordinated UEBA transport amendment:** This supersedes historical JSON HTTP representations below, not
+> stored formats. First-party structured requests and replies use one compact Baboon UEBA value. Require exactly
+> one `Accept: application/x-baboon-ueba` for commands, probes and raw chunk PUTs. A command also requires one
+> `Content-Type: application/x-baboon-ueba`, without parameters. Reject incompatible `Accept` with 406 and a wrong
+> or missing command media type with 415, empty and `no-store`, before reading the body or performing the operation.
+> There is no JSON fallback. `POST /api/current` takes `ClientEnvelope`; `POST /__manure/current` under the
+> artifact root takes `ContentEnvelope`. Both answer `ServerEnvelope`. A raw chunk still carries file bytes:
+> success answers `ChunkReceipt`, failure `ServerEnvelope`, as for errors on downloads. Echo the request id of a
+> decoded command, including an unsupported version; use the nil UUID when none was decoded. Normal forms,
+> navigation, range reads and downloads keep their own request formats. A browser document navigation accepting
+> HTML gets an inert plain-text HTTP reason instead of a binary error download. The status and security headers
+> are unchanged. This does not change API error envelopes. JSON text in editable values, CLI output,
+> MCP, stored hashes, receipts, pending uploads and their replay semantics are unchanged.
+>
+> Account and Models requests on the management host use the same `Accept` and UEBA replies, with the method,
+> path and HTTP status selecting the shared Baboon type. Account POST bodies are UEBA, including an `EmptyRequest`
+> value when an operation has no fields. The provider callback remains a browser navigation, not a structured
+> request. Neither plane is available on an artifact's content host.
+
 > **2026-11-03 unified-port amendment (implementation/acceptance in progress):**
 > The sole coordinated application API is Baboon `manure.api` 1.0.0 in
 > [`docs/current-api.md`](docs/current-api.md). The Scala/distage/cats-effect/http4s

@@ -16,6 +16,11 @@ import { CliError, definiteFailure, SERVER_TEXT_CHARACTERS } from '../src/errors
 import { SessionStore, type Session } from '../src/files.js';
 import { parseJson, isObject } from '../src/json.js';
 import { bothHelp, legacyHelp, sharedHelp } from '../src/archive-reader-help.js';
+import { binaryReply, clientMessage, reply, requestBody, serverMessage } from './fixture-wire.js';
+import { encodeAccountResponse } from '../src/account-ueba.js';
+import { encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { Failure } from '../../generated/typescript/chronicle/api/Failure.js';
+import { VersionInfo } from '../../generated/typescript/chronicle/api/VersionInfo.js';
 const CASE_CONCURRENCY = 16;
 const CLI = fileURLToPath(new URL('../src/main.js', import.meta.url));
 const ID = '11111111-1111-4111-8111-111111111111'; const GENERATION = '22222222-2222-4222-8222-222222222222';
@@ -23,10 +28,9 @@ const USER = { id: 'alice', login: 'alice', displayName: 'Alice', actor: 'owner-
 const VERSION = { current: '1.9.0', minimum: '1.9.0', supported: ['1.9.0'] };
 const COOKIE = 'synthetic-cookie-0123456789012345';
 interface Fixture { origin: string; root: string; requests: { path: string; headers: IncomingMessage['headers']; body: string }[]; close(): Promise<void> }
-function reply(response: ServerResponse, status: number, value: unknown, headers: Record<string, string>): void { response.writeHead(status, { 'Content-Type': 'application/json', ...headers }); response.end(JSON.stringify(value)); }
 async function fixture(handler: (request: IncomingMessage, response: ServerResponse, body: string) => void, wsHandler: ((socket: Duplex, value: unknown) => void) | null): Promise<Fixture> {
   const requests: Fixture['requests'] = []; const root = mkdtempSync(join(tmpdir(), 'chronicle-cli-')); const sockets = new Set<Duplex>();
-  const server = createServer(async (request, response) => { let body = ''; for await (const chunk of request) body += String(chunk); requests.push({ path: request.url!, headers: request.headers, body }); handler(request, response, body); });
+  const server = createServer(async (request, response) => { const body = await requestBody(request); requests.push({ path: request.url!, headers: request.headers, body }); handler(request, response, body); });
   server.on('connection', socket => { socket.on('error', () => {}); sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
   server.on('upgrade', (request, socket) => {
     requests.push({ path: request.url!, headers: request.headers, body: '' });
@@ -34,7 +38,7 @@ async function fixture(handler: (request: IncomingMessage, response: ServerRespo
     const key = request.headers['sec-websocket-key']; assert.equal(typeof key, 'string');
     const accept = createHash('sha1').update(String(key) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    let buffer: Buffer = Buffer.alloc(0);
+    let buffer: Buffer = Buffer.alloc(0), first = true;
     socket.on('data', bytes => { buffer = Buffer.concat([buffer, bytes]); for (;;) {
       if (buffer.length < 2) return; const opcode = buffer[0]! & 15; let length = buffer[1]! & 127; let position = 2;
       if (length === 126) { if (buffer.length < 4) return; length = buffer.readUInt16BE(2); position = 4; }
@@ -43,19 +47,20 @@ async function fixture(handler: (request: IncomingMessage, response: ServerRespo
       const data = Buffer.from(buffer.subarray(position + maskLength, position + maskLength + length)); if (masked) for (let i = 0; i < data.length; i++) data[i] = data[i]! ^ buffer[position + i % 4]!;
       buffer = buffer.subarray(position + maskLength + length);
       if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return; }
-      if (opcode === 1) wsHandler(socket, JSON.parse(data.toString('utf8')) as unknown);
+      assert.equal(opcode, 2);
+      wsHandler(socket, clientMessage(data, first)); first = false;
     } });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); const address = server.address(); assert.ok(address !== null && typeof address !== 'string');
   return { root, origin: `http://127.0.0.1:${address.port}`, requests, async close() { for (const socket of sockets) socket.destroy(); await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error))); rmSync(root, { recursive: true }); } };
 }
 function frameHeader(length: number): Buffer {
-  if (length < 126) return Buffer.from([0x81, length]);
-  if (length < 65536) { const header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(length, 2); return header; }
-  const header = Buffer.alloc(10); header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(length), 2); return header;
+  if (length < 126) return Buffer.from([0x82, length]);
+  if (length < 65536) { const header = Buffer.alloc(4); header[0] = 0x82; header[1] = 126; header.writeUInt16BE(length, 2); return header; }
+  const header = Buffer.alloc(10); header[0] = 0x82; header[1] = 127; header.writeBigUInt64BE(BigInt(length), 2); return header;
 }
 function send(socket: Duplex, requestId: string, result: unknown): void {
-  const data = Buffer.from(JSON.stringify({ requestId, result }));
+  const data = serverMessage({ requestId, result });
   socket.write(Buffer.concat([frameHeader(data.length), data]));
 }
 function ws(operation: (socket: Duplex, id: string, op: Record<string, unknown>) => void): (socket: Duplex, value: unknown) => void {
@@ -391,15 +396,18 @@ for (const [reader, expected] of [['legacy', legacyHelp], ['shared', sharedHelp]
   } finally { await f.close(); }
 });
 test('a targeted Archive help that cannot learn the reader shows both rules, exits 0 and prints nothing the server sent', async () => {
-  const body = (value: unknown, headers: Record<string, string | string[]> = { [READER_HEADER]: 'legacy' }) => (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(200, { 'Content-Type': 'application/json', ...headers }); r.end(typeof value === 'string' ? value : JSON.stringify(value)); };
-  const failure = (status: number) => (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(status, { 'Content-Type': 'application/json', [READER_HEADER]: 'legacy' }); r.end(JSON.stringify({ code: status === 404 ? 'not-found' : 'unavailable', message: 'private-fixture-detail' })); };
+  const body = (value: unknown, headers: Record<string, string | string[]> = { [READER_HEADER]: 'legacy' }) => (_q: IncomingMessage, r: ServerResponse) => reply(r, 200, value, headers);
+  const malformed = (bytes: Uint8Array) => (_q: IncomingMessage, r: ServerResponse) => binaryReply(r, 200, bytes, { [READER_HEADER]: 'legacy' });
+  const failure = (status: number) => (_q: IncomingMessage, r: ServerResponse) => reply(r, status, { code: status === 404 ? 'not-found' : 'unavailable', message: 'private-fixture-detail' }, { [READER_HEADER]: 'legacy' });
   const held: ServerResponse[] = [];
   const cases: [string, (q: IncomingMessage, r: ServerResponse) => void][] = [
     ['another case', body(VERSION, { [READER_HEADER]: 'Legacy' })], ['an unknown word', body(VERSION, { [READER_HEADER]: 'private-fixture-reader' })], ['an empty value', body(VERSION, { [READER_HEADER]: '' })],
     ['a repeated header', body(VERSION, { [READER_HEADER]: ['legacy', 'legacy'] })], ['two words', body(VERSION, { [READER_HEADER]: 'legacy, shared' })],
     ['a 404', failure(404)], ['a 503', failure(503)],
     ['a redirect', (_q, r) => { r.writeHead(307, { Location: 'http://127.0.0.1:1/private-fixture-target', [READER_HEADER]: 'legacy' }); r.end(); }],
-    ['a body that is not versions', body({ private: 'fixture' })], ['a body that is not JSON', body('private-fixture-text')], ['a body of other members', body({ ...VERSION, private: 'fixture' })],
+    ['a body that is not versions', malformed(encodeUeba(Failure.binCodec(), new Failure('private', 'fixture')))],
+    ['a body that is not UEBA', malformed(Buffer.from('private-fixture-text'))],
+    ['a body with trailing data', malformed(Buffer.concat([encodeUeba(VersionInfo.binCodec(), VersionInfo.fromPlain(VERSION)), Buffer.from('private-fixture')]))],
     ['a body beyond the probe bound', body({ ...VERSION, supported: Array.from({ length: 2000 }, () => '1.9.0') })],
     ['no answer', (_q, r) => { held.push(r); }],
   ];
@@ -434,6 +442,20 @@ test('public versions and default human output do not read ambient bearer files'
     const human = await cli(['versions'], f, { CHRONICLE_TOKEN_FILE: '/absent' }, null); assert.equal(human.code, 0, human.stderr); assert.match(human.stdout, /current: 1.9.0/); assert.equal(human.stderr, '');
     for (const args of [['--json', 'versions'], ['versions', '--json']]) { const result = await cli(args, f, {}, null); assert.equal(result.code, 0); assert.deepEqual(JSON.parse(result.stdout), VERSION); assert.equal(result.stderr, ''); }
   } finally { await f.close(); }
+});
+test('old JSON and wrongly labelled responses cannot negotiate the Chronicle protocol', async () => {
+  for (const [type, body] of [['application/json', JSON.stringify(VERSION)], [UEBA_MEDIA_TYPE, JSON.stringify(VERSION)], [`${UEBA_MEDIA_TYPE}; charset=utf-8`, encodeUeba(VersionInfo.binCodec(), VersionInfo.fromPlain(VERSION))]] as const) {
+    const f = await fixture((_q, r) => { r.writeHead(200, { 'Content-Type': type }); r.end(body); }, null);
+    try { const result = await cli(['versions', '--json'], f, {}, null); assert.equal(result.code, 6); assert.match(result.stderr, /protocol-error/); assert.equal(result.stdout, ''); assert.equal(f.requests.length, 1); }
+    finally { await f.close(); }
+  }
+  const f = await fixture((_q, r) => reply(r, 200, VERSION, {}), (socket, value) => {
+    assert.ok(isObject(value));
+    const data = Buffer.from(JSON.stringify({ requestId: value['requestId'], result: { Hello: { versions: VERSION, user: { id: 'alice', login: 'alice', scopes: ['Read'] } } } }));
+    const header = frameHeader(data.length); header[0] = 0x81; socket.write(Buffer.concat([header, data]));
+  });
+  try { state(f); const result = await cli(['whoami', '--json'], f, {}, null); assert.equal(result.code, 6); assert.match(result.stderr, /protocol-error/); assert.equal(result.stdout, ''); assert.equal(f.requests.length, 1); }
+  finally { await f.close(); }
 });
 test('selected bearer ambiguity, unsafe origins, invalid typed rpc and missing confirmation send no requests', async () => {
   const f = await fixture((_q, r) => reply(r, 200, VERSION, {}), null); try {
@@ -490,7 +512,7 @@ for (const variant of ['stored as __Host-chronicle', 'chronicle_session', 'store
 // no valid session.
 test('login refuses no session cookie, two, and a __Host-chronicle cookie without Secure, Path=/ or with a Domain; an unknown stored name is no session', async () => {
   let cookies: string[] = [];
-  const f = await fixture((_q, r) => { r.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': cookies }); r.end(JSON.stringify({ user: USER })); }, null);
+  const f = await fixture((_q, r) => reply(r, 200, { user: USER }, { 'Set-Cookie': cookies }), null);
   try {
     const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
     const prefixed = `__Host-chronicle=${COOKIE}`; const plain = `chronicle_session=${COOKIE}`; const secure = `${SESSION_ATTRIBUTES}; Secure`;
@@ -587,8 +609,8 @@ test('server failure text is shown sanitized and bounded, and retired pins do no
   const message = `remote detail\u001b]52;x\u0007\nnext line ${'x'.repeat(4096)}`;
   const f = await fixture((_q, r) => reply(r, 200, VERSION, {}), ws((socket, id) => send(socket, id, { Error: { failure: { code: 'indexed-view-retired', message } } }))); try { state(f); const result = await cli(['messages', ID, '--revision', '4', '--generation', GENERATION, '--json'], f, {}, null); assert.equal(result.code, 4); assert.equal(result.stdout, ''); assert.match(result.stderr, /^chronicle: indexed-view-retired: The exact indexed generation was retired; choose another view explicitly\. Server indexed-view-retired: remote detail\\u001b\]52;x\\u0007\\u000anext line x+…\n$/); assert.equal(result.stderr.length, 'chronicle: indexed-view-retired: The exact indexed generation was retired; choose another view explicitly. Server '.length + 512 + '…\n'.length); assert.equal(f.requests.length, 1); } finally { await f.close(); }
 });
-// Specified: an answer is bounded by the server's 64 MiB page bound with its worst JSON escaping (U+007F: one byte in the
-// page measure, six on the wire, seven inside MCP text), not by the 8 MiB request bound; an answer announced above it fails at once.
+// The 64 MiB page bound with its former worst JSON escaping is retained for WS; MCP still escapes JSON inside text.
+// This is not the 8 MiB request bound; an answer announced above it fails at once.
 // The text puts surrogate pairs across the slices the output is escaped and written in.
 const WS_ANSWER_BOUND = 6 * 64 * 1024 * 1024 + 1024 * 1024; const MCP_ANSWER_BOUND = 7 * 64 * 1024 * 1024 + 1024 * 1024;
 test('a messages page above 8 MiB is read whole over WS and MCP, and an answer announced above the CLI bound fails at once', async () => {
@@ -656,14 +678,17 @@ test('lost CancelMcpTest acknowledgement refers to original run identity, not a 
   const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, _id, operation) => { if ('CancelMcpTest' in operation) socket.destroy(); })); try { state(f); const result = await cli(['rpc', '--file', '-', '--yes', '--timeout-ms', '1000'], f, {}, JSON.stringify({ CancelMcpTest: { instanceId: ID, runId: GENERATION } })); assert.equal(result.code, 7, result.stderr); assert.match(result.stderr, /ReadMcpTest/); assert.match(result.stderr, new RegExp(ID)); assert.ok(!result.stderr.includes('chronicle receipt')); } finally { await f.close(); }
 });
 test('malformed account success cannot echo a session secret or acknowledge an unconfirmed logout', async () => {
-  const f = await fixture((q, r) => { if (q.method === 'GET') reply(r, 200, { user: USER, tokens: [], scopes: ['Read'], unexpectedSecret: COOKIE }, {}); else reply(r, 200, { ok: false }, {}); }, null);
+  const f = await fixture((q, r) => {
+    if (q.method === 'GET') binaryReply(r, 200, Buffer.concat([encodeAccountResponse(q.method, q.url!, 200, { user: USER, tokens: [], scopes: ['Read'] }), Buffer.from(COOKIE)]));
+    else reply(r, 200, { ok: false }, {});
+  }, null);
   try { state(f); const result = await cli(['settings', '--json'], f, {}, null); assert.equal(result.code, 6); assert.equal(result.stdout, ''); assert.ok(!result.stderr.includes(COOKIE)); const logged = await cli(['logout', '--yes', '--json'], f, {}, null); assert.equal(logged.code, 7); assert.equal(logged.stdout, ''); assert.equal(readdirSync(join(f.root, 'state')).length, 1); } finally { await f.close(); }
 });
 test('HTTP responses are bounded and never follow redirects with cookie or bearer credentials', async () => {
   const downstream = await fixture((_q, r) => reply(r, 200, VERSION, {}), null);
   const f = await fixture((q, r) => { if (q.url === '/api/versions') reply(r, 200, VERSION, {}); else { r.writeHead(307, { Location: `${downstream.origin}/stolen` }); r.end(); } }, null);
   try { state(f); const result = await cli(['settings', '--json'], f, {}, null); assert.equal(result.code, 6); assert.equal(result.stdout, ''); const token = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+/.=-'; const read = await cli(['whoami', '--auth', 'bearer', '--json'], f, { CHRONICLE_TOKEN: token }, null); assert.equal(read.code, 6); assert.equal(downstream.requests.length, 0); } finally { await f.close(); await downstream.close(); }
-  const big = await fixture((_q, r) => { r.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(8 * 1024 * 1024 + 1) }); r.end(); }, null);
+  const big = await fixture((_q, r) => { r.writeHead(200, { 'Content-Type': UEBA_MEDIA_TYPE, 'Content-Length': String(8 * 1024 * 1024 + 1) }); r.end(); }, null);
   try { const result = await cli(['versions', '--json'], big, {}, null); assert.equal(result.code, 6); assert.match(result.stderr, /too-large/); assert.equal(result.stdout, ''); } finally { await big.close(); }
 });
 test('special credential files fail promptly without attempting network', async () => {
@@ -678,6 +703,23 @@ test('lost ingest/progress acknowledgements retain their own recovery identity, 
   const ingest = { requestId: ID, source: { collectorNamespace: 'owned-test', discoveryRootId: 'root', format: 'Pi', producerSessionId: 'producer', subagentId: null }, expectedRevision: 0, digest: 'a'.repeat(64), completion: 'Quiescent', redacted: false, metadata: { title: 'synthetic', project: null, workdir: null, gitRemote: null, gitBranch: null, gitCommit: null, producer: 'pi', model: null, startedAt: null, endedAt: null, tags: [] }, messages: [], files: [] };
   const progress = { collectorId: 'owned-test', sequence: '19', runId: ID, phase: 'Idle', startedAt: '2026-11-16T00:00:00Z', counters: { discovered: 0, scanned: 0, waiting: 0, excluded: 0, unchanged: 0, enqueued: 0, uploaded: 0, uploadFailures: 0, quarantined: 0, pending: 0, stopped: 0, conflicts: 0, scannedBytes: '0' }, totalUploadBytes: '0', uploadedBytes: '0', currentUploadTotalBytes: null, error: null };
   try { for (const [command, document] of [['ingest', ingest], ['report-progress', progress]] as const) { const result = await cli([command, '--file', '-', '--yes', '--json'], f, { CHRONICLE_TOKEN: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+/.=-' }, JSON.stringify(document)); assert.equal(result.code, 7); assert.match(result.stderr, new RegExp(ID)); assert.ok(!result.stderr.includes('account token/session')); assert.equal(result.stdout, ''); } } finally { await f.close(); }
+});
+test('a progress acknowledgement is bound to the exact i64 sequence, not its rounded JSON number', async () => {
+  const sequence = '9007199254740993';
+  const report = { collectorId: 'owned-test', sequence, runId: ID, phase: 'Idle', startedAt: '2026-11-16T00:00:00Z', counters: { discovered: 0, scanned: 0, waiting: 0, excluded: 0, unchanged: 0, enqueued: 0, uploaded: 0, uploadFailures: 0, quarantined: 0, pending: 0, stopped: 0, conflicts: 0, scannedBytes: sequence }, totalUploadBytes: '0', uploadedBytes: '0', currentUploadTotalBytes: null, error: null };
+  for (const echoed of [sequence, String(Number(sequence))]) {
+    const f = await fixture((q, r, body) => {
+      if (q.url === '/api/versions') return reply(r, 200, VERSION, {});
+      assert.deepEqual(JSON.parse(body), report);
+      reply(r, 200, { sequence: echoed, accepted: true }, {});
+    }, null);
+    try {
+      const result = await cli(['report-progress', '--file', '-', '--yes', '--json'], f, { CHRONICLE_TOKEN: TOKEN }, JSON.stringify(report));
+      assert.equal(result.code, echoed === sequence ? 0 : 7, result.stderr);
+      if (echoed === sequence) assert.deepEqual(JSON.parse(result.stdout), { sequence, accepted: true });
+      else { assert.equal(result.stdout, ''); assert.ok(result.stderr.includes(sequence)); }
+    } finally { await f.close(); }
+  }
 });
 test('empty tag pagination cursor is sent exactly, and full tag values survive JSON', async () => {
   const value = 'tag-full-id-hé🙂\u202e';
@@ -711,32 +753,34 @@ for (const [code, expected] of [['invalid', 2], ['conflict', 5], ['not-found', 4
   const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, id) => send(socket, id, { Error: { failure: { code, message: 'private-rejection-canary' } } })));
   try { state(f); const result = await cli(['groups', 'create', 'rejected-fixture', '--yes', '--request-id', GENERATION], f, {}, null); assert.equal(result.code, expected, result.stderr); assert.ok(!result.stderr.includes('chronicle receipt')); assert.ok(result.stderr.includes(`Server ${code}: private-rejection-canary`), result.stderr); assert.equal(result.stdout, ''); } finally { await f.close(); }
 });
+const accountFault = (code: string) => encodeAccountResponse('POST', '/api/account/v1/logout', 400, { error: { code, message: 'private-fault-canary' } });
+const domainFault = (code: string) => encodeUeba(Failure.binCodec(), new Failure(code, 'private-domain-canary'));
 for (const [name, fault] of [
-  ['code-only', { error: { code: 'invalid' } }],
-  ['wrong-family', { code: 'invalid', message: 'private-fault-canary' }],
-  ['outer-extra', { error: { code: 'invalid', message: 'private-fault-canary' }, extra: true }],
-  ['inner-extra', { error: { code: 'invalid', message: 'private-fault-canary', extra: true } }],
-  ['unrecognized', { error: { code: 'unknown-fault', message: 'private-fault-canary' } }],
+  ['truncated', accountFault('invalid').slice(0, -1)],
+  ['wrong-family', domainFault('invalid')],
+  ['trailing-byte', Buffer.concat([accountFault('invalid'), Buffer.of(1)])],
+  ['second-message', Buffer.concat([accountFault('invalid'), accountFault('invalid')])],
+  ['unrecognized', accountFault('unknown-fault')],
 ] as const) test(`post-dispatch account ${name} fault lookalike is not an acknowledged rejection`, async () => {
   let committed = 0;
-  const f = await fixture((_q, r) => { committed++; reply(r, 400, fault, {}); }, null);
-  try { state(f); const result = await cli(['logout', '--yes', '--json'], f, {}, null); assert.equal(result.code, 7, result.stderr); assert.equal(result.stdout, ''); assert.ok(!result.stderr.includes('private-fault-canary')); assert.equal(committed, 1); assert.equal(readdirSync(join(f.root, 'state')).length, 1); } finally { await f.close(); }
+  const f = await fixture((_q, r) => { committed++; binaryReply(r, 400, fault); }, null);
+  try { state(f); const result = await cli(['logout', '--yes', '--json'], f, {}, null); assert.equal(result.code, 7, result.stderr); assert.equal(result.stdout, ''); assert.ok(!result.stderr.includes('private-fault-canary')); assert.ok(!result.stderr.includes('private-domain-canary')); assert.equal(committed, 1); assert.equal(readdirSync(join(f.root, 'state')).length, 1); } finally { await f.close(); }
 });
 for (const [status, code, expected] of [[400, 'invalid', 2], [409, 'conflict', 5], [401, 'unauthorized', 3], [503, 'unavailable', 7], [500, 'invalid', 7]] as const) test(`account current fault ${code}/${status} uses route-specific outcome semantics`, async () => {
   const f = await fixture((_q, r) => reply(r, status, { error: { code, message: 'private-fault-canary' } }, {}), null);
   try { state(f); const result = await cli(['logout', '--yes', '--json'], f, {}, null); assert.equal(result.code, expected, result.stderr); assert.equal(result.stdout, ''); assert.equal(result.stderr.includes(`Server ${code}: private-fault-canary`), expected !== 7, result.stderr); } finally { await f.close(); }
 });
 for (const [name, fault, expected] of [
-  ['code-only', { code: 'invalid' }, 7],
-  ['wrong-family', { error: { code: 'invalid', message: 'private-domain-canary' } }, 7],
-  ['extra-field', { code: 'invalid', message: 'private-domain-canary', extra: true }, 7],
-  ['unrecognized', { code: 'unknown-fault', message: 'private-domain-canary' }, 7],
-  ['current-generated', { code: 'invalid', message: 'private-domain-canary' }, 2],
+  ['truncated', domainFault('invalid').slice(0, -1), 7],
+  ['wrong-family', accountFault('invalid'), 7],
+  ['trailing-byte', Buffer.concat([domainFault('invalid'), Buffer.of(1)]), 7],
+  ['unrecognized', domainFault('unknown-fault'), 7],
+  ['current-generated', domainFault('invalid'), 2],
 ] as const) test(`ordinary HTTP ${name} failure is validated separately from account faults`, async () => {
   let dispatched = 0;
   const report = { collectorId: 'owned-test', sequence: '19', runId: ID, phase: 'Idle', startedAt: '2026-11-16T00:00:00Z', counters: { discovered: 0, scanned: 0, waiting: 0, excluded: 0, unchanged: 0, enqueued: 0, uploaded: 0, uploadFailures: 0, quarantined: 0, pending: 0, stopped: 0, conflicts: 0, scannedBytes: '0' }, totalUploadBytes: '0', uploadedBytes: '0', currentUploadTotalBytes: null, error: null };
-  const f = await fixture((q, r) => { if (q.url === '/api/versions') reply(r, 200, VERSION, {}); else { dispatched++; reply(r, 400, fault, {}); } }, null);
-  try { const result = await cli(['report-progress', '--file', '-', '--yes', '--json'], f, { CHRONICLE_TOKEN: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+/.=-' }, JSON.stringify(report)); assert.equal(result.code, expected, result.stderr); assert.equal(result.stderr.includes('Server invalid: private-domain-canary'), expected !== 7, result.stderr); assert.equal(result.stdout, ''); assert.equal(dispatched, 1); } finally { await f.close(); }
+  const f = await fixture((q, r) => { if (q.url === '/api/versions') reply(r, 200, VERSION, {}); else { dispatched++; binaryReply(r, 400, fault); } }, null);
+  try { const result = await cli(['report-progress', '--file', '-', '--yes', '--json'], f, { CHRONICLE_TOKEN: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+/.=-' }, JSON.stringify(report)); assert.equal(result.code, expected, result.stderr); assert.equal(result.stderr.includes('Server invalid: private-domain-canary'), expected !== 7, result.stderr); assert.ok(!result.stderr.includes('private-fault-canary')); assert.equal(result.stdout, ''); assert.equal(dispatched, 1); } finally { await f.close(); }
 });
 const ACK_REQUEST = '0193e8d5-6f5c-7a1b-8c2d-000000000077';
 const ACK_OTHER = '0193e8d5-6f5c-7a1b-8c2d-000000000078';
@@ -834,9 +878,9 @@ const UUID_DIFFERENT = 'cdef1234-fedc-4abc-8def-123456789abc';
 function uuidSession(generationId: string | null): import('../src/json.js').JsonObject {
   return { id: UUID_SESSION, view: { revision: 4, generationId }, ownerId: 'alice', revision: 4, indexedRevision: 4, metadata: { title: 'UUID fixture', project: null, workdir: null, gitRemote: null, gitBranch: null, gitCommit: null, producer: 'pi', model: null, startedAt: null, endedAt: null, tags: [] }, source: { collectorNamespace: 'NamespaceCase', discoveryRootId: 'RootCase', format: 'Pi', producerSessionId: 'ProducerCase', subagentId: null }, completion: 'Quiescent', redacted: false };
 }
-test('UUID uppercase CLI request ID accepts the canonical server envelope and receipt without rewriting the request', async () => {
+test('UUID uppercase CLI request ID is a binary UUID correlated with the canonical envelope and receipt', async () => {
   let effects = 0;
-  const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, id, operation) => { assert.equal(id, ACK_REQUEST.toUpperCase()); assert.deepEqual(operation, { CreateGroup: { name: 'UUID-case' } }); effects++; send(socket, id.toLowerCase(), { Mutation: { receipt: { requestId: id.toLowerCase(), operation: 'CreateGroup', entityId: UUID_SESSION } } }); }));
+  const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, id, operation) => { assert.equal(id, ACK_REQUEST); assert.deepEqual(operation, { CreateGroup: { name: 'UUID-case' } }); effects++; send(socket, id.toLowerCase(), { Mutation: { receipt: { requestId: id.toLowerCase(), operation: 'CreateGroup', entityId: UUID_SESSION } } }); }));
   try { state(f); const result = await cli(['groups', 'create', 'UUID-case', '--yes', '--request-id', ACK_REQUEST.toUpperCase(), '--json'], f, {}, null); assert.equal(result.code, 0, result.stderr); assert.equal(effects, 1); assert.equal((JSON.parse(result.stdout) as { Mutation: { receipt: { requestId: string } } }).Mutation.receipt.requestId, ACK_REQUEST); } finally { await f.close(); }
 });
 test('UUID bearer read retains uppercase arguments and accepts canonical generation metadata', async () => {
@@ -846,7 +890,7 @@ test('UUID bearer read retains uppercase arguments and accepts canonical generat
 for (const mismatch of ['none', 'instanceId', 'runId']) test(`UUID MCP run representation ${mismatch} retains semantic identity and original poll payload`, async () => {
   let requests = 0;
   const snapshot = (state: string) => ({ McpTestRun: { result: { instanceId: mismatch === 'instanceId' ? UUID_DIFFERENT : UUID_SESSION, runId: mismatch === 'runId' ? UUID_DIFFERENT : UUID_GENERATION, state, observedAt: '2026-11-16T00:00:00Z', events: state === 'Complete' ? [{ sequence: '1', observedAt: '2026-11-16T00:00:00Z', item: { Response: { partIndex: 0, partCount: 1, textPart: 'owned complete' } } }] : [], lastSequence: state === 'Complete' ? '1' : '0', hasMore: false, failure: null } } });
-  const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, id, operation) => { requests++; if ('StartMcpTest' in operation) { assert.deepEqual(operation['StartMcpTest'], { instanceId: UUID_SESSION.toUpperCase(), runId: UUID_GENERATION.toUpperCase(), prompt: 'owned UUID fixture' }); send(socket, id, snapshot(mismatch === 'none' ? 'Running' : 'Complete')); } else { assert.deepEqual(operation, { ReadMcpTest: { instanceId: UUID_SESSION.toUpperCase(), runId: UUID_GENERATION.toUpperCase(), afterSequence: '0', limit: 100 } }); send(socket, id, snapshot('Complete')); } }));
+  const f = await fixture((_q, r) => reply(r, 404, {}, {}), ws((socket, id, operation) => { requests++; if ('StartMcpTest' in operation) { assert.deepEqual(operation['StartMcpTest'], { instanceId: UUID_SESSION, runId: UUID_GENERATION, prompt: 'owned UUID fixture' }); send(socket, id, snapshot(mismatch === 'none' ? 'Running' : 'Complete')); } else { assert.deepEqual(operation, { ReadMcpTest: { instanceId: UUID_SESSION, runId: UUID_GENERATION, afterSequence: '0', limit: 100 } }); send(socket, id, snapshot('Complete')); } }));
   try { state(f); const result = await cli(['rpc', '--file', '-', '--yes', '--json'], f, {}, JSON.stringify({ StartMcpTest: { instanceId: UUID_SESSION.toUpperCase(), runId: UUID_GENERATION.toUpperCase(), prompt: 'owned UUID fixture' } })); assert.equal(result.code, mismatch === 'none' ? 0 : 7, result.stderr); assert.equal(requests, mismatch === 'none' ? 2 : 1); if (mismatch !== 'none') { assert.equal(result.stdout, ''); assert.match(result.stderr, /^chronicle: uncertain: MCP test result incomplete;.* instanceId=ABCDEF12-ABCD-4ABC-8DEF-123456789ABC runId=BA987654-FEDC-4ABC-8DEF-123456789ABC; inspect ReadMcpTest explicitly, never restart blindly\.\n$/); } } finally { await f.close(); }
 });
 for (const same of [true, false]) test(`UUID HTTP ingest receipt ${same ? 'canonicalizes representation' : 'rejects a different identity'} without rewriting source identity`, async () => {
@@ -854,7 +898,7 @@ for (const same of [true, false]) test(`UUID HTTP ingest receipt ${same ? 'canon
   const sha = createHash('sha256').update(raw).digest('hex');
   const request = { requestId: ACK_REQUEST.toUpperCase(), source: { collectorNamespace: 'NamespaceCase', discoveryRootId: 'RootCase', format: 'Pi', producerSessionId: 'ProducerCase', subagentId: null }, expectedRevision: 0, digest: sha, completion: 'Quiescent', redacted: false, metadata: uuidSession(null)['metadata'], messages: [{ id: 'm1', parentId: null, role: 'user', text: 'Case-sensitive source', timestamp: null, recordIndex: 1 }], files: [{ path: 'Case.jsonl', sha256: sha, content: raw }] };
   let posts = 0;
-  const f = await fixture((q, r, body) => { if (q.url === '/api/versions') reply(r, 200, VERSION, {}); else { posts++; assert.deepEqual(JSON.parse(body), request); assert.equal(q.headers.authorization, `Bearer ${ACK_SECRET}`); reply(r, 200, { requestId: same ? ACK_REQUEST : ACK_OTHER, sessionId: UUID_SESSION, revision: 1, jobId: UUID_GENERATION }, {}); } }, null);
+  const f = await fixture((q, r, body) => { if (q.url === '/api/versions') reply(r, 200, VERSION, {}); else { posts++; assert.deepEqual(JSON.parse(body), { ...request, requestId: ACK_REQUEST }); assert.equal(q.headers.authorization, `Bearer ${ACK_SECRET}`); reply(r, 200, { requestId: same ? ACK_REQUEST : ACK_OTHER, sessionId: UUID_SESSION, revision: 1, jobId: UUID_GENERATION }, {}); } }, null);
   try { const result = await cli(['ingest', '--file', '-', '--yes', '--json'], f, { CHRONICLE_TOKEN: ACK_SECRET }, JSON.stringify(request)); assert.equal(result.code, same ? 0 : 7, result.stderr); assert.equal(posts, 1); if (!same) { assert.equal(result.stdout, ''); assert.match(result.stderr, /^chronicle: uncertain: Ingestion acknowledgement lost\. Preserve requestId=0193E8D5-6F5C-7A1B-8C2D-000000000077 and its exact payload\/CAS revision; inspect progress before deliberately resending that identical request\. No automatic retry occurred\.\n$/); } } finally { await f.close(); }
 });
 test('UUID-looking account user IDs remain opaque case-sensitive strings', async () => {

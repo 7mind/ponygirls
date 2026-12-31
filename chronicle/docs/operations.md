@@ -4,6 +4,13 @@
 
 Chronicle is separate from Haystack and Manure. The server is Linux-native; the collector CLI supports Linux/macOS discovery, but the managed collector daemon is currently Linux/systemd-user only. Nothing collects sessions until explicitly enabled.
 
+**Coordinated cutover:** install the UEBA server, dashboard, CLI, collectors and Pi Historian together.
+Old JSON clients cannot negotiate this protocol, even though the domain stays at `1.9.0`. Stop old writers
+before switching, reload the browser, and use the same spool and journal directories on restart. Do not
+regenerate pending request IDs or discard multipart state. Probe `GET /api/versions` with
+`Accept: application/x-baboon-ueba` and check a real client read before resuming uploads. See the
+[rollout and transport guide](../../shared/baboon-runtime/README.md).
+
 PostgreSQL remains the default. For a disposable simulation with a hand-written server configuration, see
 [Selecting a store](../README.md#selecting-a-store). Memory loses all process state on restart and has no Models
 view or one-shot maintenance commands. The NixOS and Home Manager modules do not render `storage`.

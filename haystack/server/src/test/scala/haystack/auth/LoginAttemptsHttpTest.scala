@@ -3,7 +3,8 @@ package haystack.auth
 import cats.effect.IO
 import cats.syntax.all.*
 import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
-import haystack.http.ServerUnderTest
+import haystack.http.{ApiClient,ServerUnderTest}
+import ponygirls.auth.http4s.AccountFrames
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import java.time.{Clock,Duration,Instant,ZoneId,ZoneOffset}
 import org.http4s.{Header,Method,Request,Response,Uri}
@@ -31,8 +32,8 @@ abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends Contrac
     SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(50000).get),secure=false)
   private def signIn(client:String,password:String):Request[IO]=signIn("/api/account/v1/login",client,password)
   private def signIn(path:String,client:String,password:String):Request[IO]=
-    Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(s"""{"login":"alice","password":"$password"}""")
-      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"),
+    Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(AccountFrames.bytes("POST","/api/account/v1/login",s"""{"login":"alice","password":"$password"}"""))
+      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),ApiClient.accept,ApiClient.contentType,
         Header.Raw(CIString("X-Forwarded-For"),s"203.0.113.250, $client")).withAttribute(Request.Keys.ConnectionInfo,Proxied)
   /** With a well-formed session cookie that names no session. */
   private def withStaleSession(request:Request[IO]):Request[IO]=request.putHeaders(Header.Raw(CIString("Cookie"),"__Host-haystack="+Secrets.generate()))
@@ -56,7 +57,7 @@ abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends Contrac
         server<-ServerUnderTest.start(store,auth,()=>auth,runtime,IndexingPolicy.defaults,None)
         http=server.http
         ws<-WebSocketBuilder2[IO]
-        send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.as(response))
+        send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>AccountFrames.result(request,response).as(response))
         wrong<-(1 to 10).toVector.traverse(_=>counted.flatMap(before=>
           send(signIn("198.51.100.7",WrongPassword)).flatMap(response=>counted.map(after=>(response.status.code,after.zip(before).map(_-_).takeRight(3))))))
         // A sign-in is two transactions (owner decision Q266: no password is verified while one is open): the one that

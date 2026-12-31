@@ -13,7 +13,11 @@ package rites.worker {
   }
   
   object BaboonCodecsUeba extends AbstractBaboonUebaCodecs{
-    
+    register("rites.worker/:#RunRequest", Lazy(RunRequest_UEBACodec))
+    register("rites.worker/:#RunResult", Lazy(RunResult_UEBACodec))
+    register("rites.worker/:#VersionInfo", Lazy(VersionInfo_UEBACodec))
+    register("rites.worker/:#ModelSelection", Lazy(ModelSelection_UEBACodec))
+    register("rites.worker/:#RunOutcome", Lazy(RunOutcome_UEBACodec))
   }
   
   object BaboonCodecsJson extends AbstractBaboonJsonCodecs{

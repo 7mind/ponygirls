@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package ontology.api {
   final case class CapsuleLimits(
@@ -25,6 +27,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[CapsuleLimits] = CapsuleLimits_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[CapsuleLimits] = CapsuleLimits_UEBACodec.instance
   }
   
   object CapsuleLimits_JsonCodec extends BaboonJsonCodec.BaseGenerated[CapsuleLimits, BaboonJsonCodec[CapsuleLimits]] {
@@ -62,5 +65,86 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[CapsuleLimits]] = Lazy(CapsuleLimits_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[CapsuleLimits]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[CapsuleLimits] = LazyInstance.value
+  }
+  
+  
+  object CapsuleLimits_UEBACodec extends BaboonBinCodec.BaseGenerated[CapsuleLimits, BaboonBinCodec[CapsuleLimits]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: CapsuleLimits): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // maxRecords: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maxRecords)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxPayloadBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maxPayloadBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeInt(value.maxRecords)
+        writer.writeInt(value.maxPayloadBytes)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, CapsuleLimits] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          CapsuleLimits(
+            maxRecords = wire.readInt(),
+            maxPayloadBytes = wire.readInt()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = CapsuleLimits.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = CapsuleLimits.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = CapsuleLimits.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[CapsuleLimits]] = Lazy(CapsuleLimits_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[CapsuleLimits]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[CapsuleLimits] = LazyInstance.value
   }
 }

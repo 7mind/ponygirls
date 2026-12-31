@@ -46,7 +46,7 @@ object Accounts {
       case Refusal.BrowserSessionRequired | Refusal.CookieNotAccepted | Refusal.DuplicateSessionCookie | Refusal.AmbiguousCredentials |
            Refusal.InvalidCredentials => Fault.unauthorized
       case Refusal.QueryParameters => Fault.invalid("query parameters are not supported")
-      case Refusal.JsonRequired | Refusal.OneContentTypeRequired => Fault.invalid("application/json required")
+      case Refusal.JsonRequired | Refusal.OneContentTypeRequired => Fault.invalid("a UEBA body is required")
       case Refusal.BodyOnGet | Refusal.EmptyObjectRequired => Fault.invalid("invalid body")
       case Refusal.BodyTooLarge => Fault.tooLarge("request too large")
     }

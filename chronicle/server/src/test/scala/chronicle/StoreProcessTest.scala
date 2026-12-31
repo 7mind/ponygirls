@@ -116,8 +116,8 @@ final class StoreProcessTest extends munit.FunSuite {
   private def send(client: HttpClient,config: Config,path: String,body: Option[String],headers: (String,String)*): HttpResponse[String] = {
     val request=HttpRequest.newBuilder(URI.create(config.allowedOrigin+path)).timeout(requestBound).header("Origin",config.allowedOrigin)
     headers.foreach((name,value) => request.header(name,value))
-    body.foreach(value => request.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(value)))
-    client.send(request.build(),HttpResponse.BodyHandlers.ofString())
+    if(body.isDefined) UebaClient.post(request,path,body) else request.header("Accept",UebaClient.media)
+    client.send(request.build(),UebaClient.handler(path,if(body.isDefined) "POST" else "GET"))
   }
   private def signIn(client: HttpClient,config: Config): String = {
     val reply=send(client,config,loginPath,Some(Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces))

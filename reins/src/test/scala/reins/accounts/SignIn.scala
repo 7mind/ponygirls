@@ -8,7 +8,6 @@ import io.circe.Json
 import izumi.distage.config.codec.DIConfigReader
 import org.http4s.{Method, Request, Response, Status, Uri}
 import org.typelevel.ci.CIString
-import ponygirls.auth.AccountJson
 import ponygirls.auth.sso.{IdentityProviders, MemoryHosts, SignInProviders}
 import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 
@@ -90,15 +89,17 @@ private object SignIn {
 
     /** `start` from the page, and then the request of the provider's return for `person`: a navigation that another
       * site started, with the flow cookie and no other. */
-    def returning(person: String): IO[Request[IO]] =
-      c.reply(c.post("/sso/people/start", Json.obj("returnTo" -> Json.fromString("/"))), Status.Ok).flatMap { response =>
-        response.as[String].map { raw =>
-          val location = Uri.unsafeFromString(AccountJson.parse(raw).hcursor.get[String]("location").toOption.get)
+    def returning(person: String): IO[Request[IO]] = {
+      val request = c.post("/sso/people/start", Json.obj("returnTo" -> Json.fromString("/")))
+      c.reply(request, Status.Ok).flatMap { response =>
+        c.decoded(request, response).map { body =>
+          val location = Uri.unsafeFromString(body.hcursor.get[String]("location").toOption.get)
           val flow = response.cookies.find(_.name.endsWith("-sso")).get
           c.request(Method.GET, location.copy(scheme = None, authority = None).withQueryParam("code", person).renderString,
             crossSite, header("Cookie", s"${flow.name}=${flow.content}"))
         }
       }
+    }
     def outcome(response: Response[IO]): Outcome = {
       val location = response.headers.headers.filter(_.name == CIString("Location")).map(_.value)
       assert(location.size == 1 && location.head.startsWith("/#account-sso="), s"no outcome: $location")

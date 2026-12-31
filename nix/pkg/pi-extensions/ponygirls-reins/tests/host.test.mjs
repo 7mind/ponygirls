@@ -17,6 +17,7 @@ import { BADGE_KEY } from "../src/badge.ts";
 import { fromHome } from "../src/node.ts";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { FILENAME, SESSION_SETTING } from "../src/settings.ts";
+import { receipt, wire } from "./wire.ts";
 
 delete process.env.PI_INBOX_POSTGRES_CONFIG;
 const extension = resolve(import.meta.dirname, "../index.ts");
@@ -71,11 +72,14 @@ async function host(t, flags, scenario) {
   server.on("connection", socket => {
     const frames = [];
     const closed = once(socket, "close");
-    socket.on("message", data => frames.push(JSON.parse(data.toString())));
+    socket.on("message", (data, binary) => {
+      assert.ok(binary);
+      frames.push(receipt(data));
+    });
     let next = 0;
     const send = command => {
       const ticket = String(++next);
-      socket.send(JSON.stringify({ Dispatch: { ticket, command } }));
+      socket.send(wire(ticket, command));
       return ticket;
     };
     clients.push({ frames, closed, send, terminate: () => socket.terminate(),

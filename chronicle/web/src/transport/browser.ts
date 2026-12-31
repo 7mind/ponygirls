@@ -27,14 +27,19 @@ export function browserLifecycle(win: Window, doc: Document): Lifecycle {
 }
 export function nativeSocket(url: string): Socket {
   const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
   const socket: Socket = {
     get readyState() { return ws.readyState; }, onopen: null, onmessage: null, onclose: null, onerror: null,
     send: data => ws.send(data), close: (code, reason) => ws.close(code, reason),
   };
   ws.onopen = () => { if (socket.onopen) socket.onopen(); };
   ws.onmessage = event => {
-    if (typeof event.data !== 'string') { ws.close(1003, 'Only text messages are supported'); return; }
-    if (socket.onmessage) socket.onmessage(event.data);
+    // A browser may initiate only 1000 or a private close code, not 1003.
+    if (!(event.data instanceof ArrayBuffer)) {
+      const reason = 'Expected a binary UEBA message';
+      ws.close(4400, reason); socket.onclose?.(4400, reason); return;
+    }
+    socket.onmessage?.(new Uint8Array(event.data));
   };
   ws.onclose = event => { if (socket.onclose) socket.onclose(event.code, event.reason); };
   ws.onerror = () => { if (socket.onerror) socket.onerror(); };

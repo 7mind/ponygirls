@@ -36,7 +36,9 @@ final class WebRootSuite extends ChatSuite {
     write(root, "index.html", "<!doctype html><title>Blabber</title>")
     write(root, Hashed, "export const bundle = 1;")
     write(root, "account.js", "export const account = 1;")
+    write(root, "account-ueba.js", "export const accountCodec = 1;")
     write(root, "models.js", "export const models = 1;")
+    write(root, "models-ueba.js", "export const modelsCodec = 1;")
     write(root, "models-client.js", "export const client = 1;")
     write(root, "models.css", ".models {}")
     write(root, "ui/tokens.css", ":root {}")
@@ -101,9 +103,9 @@ final class WebRootSuite extends ChatSuite {
     _ = assertPageHeaders(weak)
     other <- routes.send(fromService("/" + Hashed).putHeaders(Header.Raw(CIString("If-None-Match"), "\"another\"")))
     _ = assertEquals((other.status, other.body), (200, "export const bundle = 1;"))
-    // The Models view's three files among them: `models-client.js` has a hyphen and is no hashed name.
-    entries <- List("/account.js", "/models.js", "/models-client.js", "/models.css", "/ui/tokens.css").traverse(path => routes.send(fromService(path)))
-    _ = assertEquals(entries.map(_.all("Content-Type")), List.fill(3)(List("application/javascript")) ++ List.fill(2)(List("text/css")))
+    // The codec modules and `models-client.js` have hyphens but no content hash.
+    entries <- List("/account.js", "/account-ueba.js", "/models.js", "/models-ueba.js", "/models-client.js", "/models.css", "/ui/tokens.css").traverse(path => routes.send(fromService(path)))
+    _ = assertEquals(entries.map(_.all("Content-Type")), List.fill(5)(List("application/javascript")) ++ List.fill(2)(List("text/css")))
     _ = entries.foreach { reply =>
       assertEquals(reply.status, 200)
       assertPageHeaders(reply)
@@ -119,7 +121,7 @@ final class WebRootSuite extends ChatSuite {
     _ = replies.foreach { reply =>
       assertPageHeaders(reply)
       assertEquals(reply.headers.headers.map(_.name.toString), List("Content-Length", "Content-Type", "Cache-Control") ++ PageHeaderNames.init)
-      assertEquals((reply.all("Content-Type"), reply.all("Cache-Control")), (List("application/json"), List("no-store")))
+      assertEquals((reply.all("Content-Type"), reply.all("Cache-Control")), (List(ponygirls.wire.Ueba.MediaType), List("no-store")))
     }
     post <- routes.send(Request[IO](Method.POST, Uri.unsafeFromString("/")).putHeaders(Header.Raw(CIString("Host"), Accounts.Host)))
     _ = assertNotFound(post, "unknown operation")

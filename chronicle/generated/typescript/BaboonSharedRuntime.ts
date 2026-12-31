@@ -217,6 +217,7 @@ export class BaboonBinReader {
     }
 
     readBytes(length: number): Uint8Array {
+        if (length < 0 || length > this.remaining()) throw new BaboonDecoderFailure("invalid UEBA byte length");
         const slice = this.buf.slice(this.pos, this.pos + length);
         this.pos += length;
         if (Object.getPrototypeOf(this.buf) === Uint8Array.prototype && this.buf.slice === Uint8Array.prototype.slice) {
@@ -430,7 +431,7 @@ export class BaboonDateTimeOffset {
 const DOTNET_EPOCH_OFFSET_MS = 62135596800000n;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /// 64-bit integer reading from JSON.
 ///
@@ -543,6 +544,7 @@ export class BaboonJsonDecode {
 export class BinTools {
     static consumeIndex(reader: BaboonBinReader, expectedElements: number): number {
         const header = reader.readByte();
+        if (header !== 0) throw new BaboonDecoderFailure("expected compact UEBA");
         if ((header & 1) === 0) return 0;
         let previousEnd = 0;
         for (let i = 0; i < expectedElements; i++) {
@@ -558,6 +560,7 @@ export class BinTools {
     // --- Writers ---
 
     static writeBool(writer: BaboonBinWriter, value: boolean): void {
+        if (typeof value !== "boolean") throw new BaboonEncoderFailure("invalid UEBA Bool");
         writer.writeByte(value ? 1 : 0);
     }
 
@@ -574,10 +577,12 @@ export class BinTools {
     }
 
     static writeI32(writer: BaboonBinWriter, value: number): void {
+        if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new BaboonEncoderFailure("invalid UEBA I32");
         writer.writeI32(value);
     }
 
     static writeI64(writer: BaboonBinWriter, value: bigint): void {
+        if (typeof value !== "bigint" || BigInt.asIntN(64, value) !== value) throw new BaboonEncoderFailure("invalid UEBA I64");
         writer.writeI64(value);
     }
 
@@ -602,6 +607,7 @@ export class BinTools {
     }
 
     static writeF64(writer: BaboonBinWriter, value: number): void {
+        if (!Number.isFinite(value)) throw new BaboonEncoderFailure("invalid UEBA F64");
         writer.writeF64(value);
     }
 
@@ -634,6 +640,7 @@ export class BinTools {
     }
 
     static writeString(writer: BaboonBinWriter, value: string): void {
+        if (typeof value !== "string" || /[\ud800-\udfff]/u.test(value)) throw new BaboonEncoderFailure("invalid UEBA String");
         const bytes = textEncoder.encode(value);
         // VLQ (7-bit variable-length) encoding for length
         let len = bytes.length;
@@ -654,6 +661,7 @@ export class BinTools {
     }
 
     static writeUuid(writer: BaboonBinWriter, value: string): void {
+        if (typeof value !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)) throw new BaboonEncoderFailure("invalid UEBA Uuid");
         // .NET GUID mixed-endian format
         const hex = value.replace(/-/g, "");
         const bytes = new Uint8Array(16);
@@ -693,7 +701,15 @@ export class BinTools {
     // --- Readers ---
 
     static readBool(reader: BaboonBinReader): boolean {
-        return reader.readByte() !== 0;
+        const flag = reader.readByte();
+        if (flag > 1) throw new BaboonDecoderFailure("invalid UEBA flag");
+        return flag === 1;
+    }
+
+    static readCount(reader: BaboonBinReader): number {
+        const length = reader.readI32();
+        if (length < 0 || length > reader.remaining()) throw new BaboonDecoderFailure("invalid UEBA collection length");
+        return length;
     }
 
     static readByte(reader: BaboonBinReader): number {
@@ -737,7 +753,9 @@ export class BinTools {
     }
 
     static readF64(reader: BaboonBinReader): number {
-        return reader.readF64();
+        const value = reader.readF64();
+        if (!Number.isFinite(value)) throw new BaboonDecoderFailure("invalid UEBA F64");
+        return value;
     }
 
     static readDecimal(reader: BaboonBinReader): BaboonDecimal {
@@ -775,6 +793,7 @@ export class BinTools {
         let shift = 0;
         while (true) {
             const byteRead = reader.readByte();
+            if ((shift === 28 && byteRead > 7) || (shift > 0 && byteRead === 0)) throw new BaboonDecoderFailure("invalid UEBA length");
             length |= (byteRead & 0x7F) << shift;
             shift += 7;
             if ((byteRead & 0x80) === 0) break;
@@ -1707,4 +1726,19 @@ export function unmodifiedSinceVersion(meta: BaboonMeta, typeId: string): string
         );
     }
     return versions[0]!;
+}
+// One compact Baboon value per already size-bounded transport frame.
+export const UEBA_MEDIA_TYPE = 'application/x-baboon-ueba';
+
+export function encodeUeba<T>(codec: BaboonBinCodec<T>, value: T): Uint8Array<ArrayBuffer> {
+    const writer = new BaboonBinWriter();
+    codec.encode(BaboonCodecContext.Compact, value, writer);
+    return writer.toBytes() as Uint8Array<ArrayBuffer>;
+}
+
+export function decodeUeba<T>(codec: BaboonBinCodec<T>, bytes: Uint8Array): T {
+    const reader = new BaboonBinReader(bytes);
+    const result = codec.decode(BaboonCodecContext.Compact, reader);
+    if (reader.remaining() !== 0) throw new BaboonDecoderFailure('trailing UEBA bytes');
+    return result;
 }

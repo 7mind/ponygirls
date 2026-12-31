@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -24,8 +25,7 @@ const instrument = () => {
   document.addEventListener("securitypolicyviolation", (event) => state.violations.push(event.violatedDirective));
   window.fetch = async (url, options) => {
     state.urls.push(String(url));
-    let command = null;
-    if (typeof options?.body === "string") { try { command = JSON.parse(options.body).command ?? null; } catch (_) { command = null; } }
+    const { command } = await window.__manureCurrent(url, options);
     if (command?.InitUpload) { state.inits++; state.initCommands.push(command.InitUpload); }
     if (options?.method === "PUT") {
       state.chunkLengths.push(options.body.size);
@@ -36,10 +36,15 @@ const instrument = () => {
     if (command?.FinishUpload && state.loseFinish && !state.lostFinish) { state.lostFinish = true; throw new Error("controlled-offline"); }
     if (command?.InitUpload && state.holdInit) {
       state.holdInit = false;
-      const copy = new Response(await response.text(), { status: response.status, headers: response.headers });
-      const text = copy.text.bind(copy);
-      // The macrotask after the body is read runs after every microtask continuation of the dashboard's request chain.
-      copy.text = async () => { const value = await text(); setTimeout(() => { state.consumedInit = true; }, 0); return value; };
+      const body = new Uint8Array(await response.arrayBuffer());
+      const copy = new Response(new ReadableStream({
+        start(controller) { controller.enqueue(body); },
+        pull(controller) {
+          controller.close();
+          // The macrotask after the body is read runs after every microtask continuation of the request chain.
+          setTimeout(() => { state.consumedInit = true; }, 0);
+        },
+      }, { highWaterMark: 0 }), { status: response.status, headers: response.headers });
       return new Promise((resolve) => { state.releaseInit = () => resolve(copy); });
     }
     return response;
@@ -67,6 +72,7 @@ const check = async (name, run, { clipboard = true, viewport = { width: 1440, he
     const urls = [];
     page.on("request", (request) => urls.push(request.url()));
     page.__urls = urls;
+    await installWire(page);
     await page.addInitScript(instrument);
     if (!clipboard) { await page.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }); }); }
     await page.goto(input.base + "/", { waitUntil: "domcontentloaded" });
@@ -248,9 +254,8 @@ await check("failed chunk and uncertain finish retry the same artifact; a reserv
 
 await check("public multi-chunk binary: chunk sizes, copy link, link readable without credentials", async (page) => {
   const chunk = await page.evaluate(async () => {
-    const response = await fetch("/api/current", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ requestId: "00000000-0000-4000-8000-000000000001", apiVersion: "1.0.0", command: { GetCapabilities: {} } }) });
-    return (await response.json()).result.CapabilityInfo.capabilities.chunkBytes;
+    const current = await import('/current-protocol.js');
+    return (await current.request(fetch, current.capabilities())).chunk_bytes;
   });
   const size = chunk * 2 + 17;
   const bytes = Buffer.alloc(size); for (let i = 0; i < size; i++) { bytes[i] = (i * 31 + 17) % 256; }
@@ -352,10 +357,9 @@ await check("expiry and tags are sent and validated; settings lock while uploadi
   assert.deepEqual(init[0].tags, ["release", "Report 1"]);
   const id = await row(page, "settings.txt").getAttribute("data-artifact-id");
   const stored = await page.evaluate(async (artifact) => {
-    const response = await fetch("/api/current", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ requestId: "00000000-0000-4000-8000-000000000002", apiVersion: "1.0.0", command: { GetArtifact: { artifactId: artifact } } }) });
-    const value = (await response.json()).result.ArtifactInfo.artifact;
-    return { tags: value.tags, expires: value.expiresAt !== null };
+    const current = await import('/current-protocol.js');
+    const value = await current.request(fetch, current.artifact(artifact));
+    return { tags: value.tags, expires: value.expires_at != null };
   }, id);
   assert.deepEqual(stored, { tags: ["release", "Report 1"], expires: true });
 });

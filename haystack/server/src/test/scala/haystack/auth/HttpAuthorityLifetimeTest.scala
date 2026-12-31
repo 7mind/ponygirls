@@ -5,7 +5,8 @@ import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
 import haystack.application.TestItems
-import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
+import haystack.http.{ApiClient,Http,LiveHub,ServerUnderTest,Wire}
+import ponygirls.wire.Ueba
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,FailingStorage,FailurePoint,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,StorageOperation,StoreFailures,StoreUnderTest,TestSupport}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
@@ -29,6 +30,13 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   private def check(name:String)(body: =>Any)(implicit location:munit.Location):Unit=test(name+" ["+adapter.label+"]")(body)
   private val key="authority:private"
   private val secret="synthetic-private-authority-canary"
+  private def bytes(path:String,value:io.circe.Json):Array[Byte]=
+    if(path=="/mcp") value.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8) else ApiClient.bytes(path,value)
+  private def media(path:String,request:Request[IO]):Request[IO]=
+    if(path=="/mcp") request.putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
+    else request.putHeaders(ApiClient.accept,ApiClient.contentType)
+  private def read(path:String,response:Response[IO]):IO[String]=
+    if(path=="/mcp") response.as[String] else ApiClient.text(path,response)
   private def payload(route:String):io.circe.Json=route match{
     case "put"|"cookie-put"=>Wire.encode(api.PutRequest.codecJson,api.PutRequest(key,api.DocumentPayload(TestSupport.doc(secret)),0,java.util.UUID.fromString(TestSupport.requestId())))
     case "get"=>Wire.encode(api.GetRequest.codecJson,api.GetRequest(key,None))
@@ -49,17 +57,16 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
         http=server.http
         ws<-WebSocketBuilder2[IO]
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-        bytes=payload(route).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
-        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(bytes).covary[IO]
         path=if(route=="mcp")"/mcp"else"/api/v1/"+(if(route=="cookie-put")"put"else if(route=="analyze")"query/analyze"else route)
+        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(bytes(path,payload(route))).covary[IO]
         credential=if(route=="cookie-put")Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret)else Header.Raw(CIString("Authorization"),"Bearer "+AliceToken)
-        request=Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
+        request=media(path,Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body)).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential)
         fiber<-http.routes(ws).orNotFound(request).start
         _<-entered.get.timeout(2.seconds)
         _<-IO(current.set(Auth.load(configBefore.copy(users=Vector(configBefore.users(1))))))
         _<-release.complete(())
         response<-fiber.joinWithNever.timeout(5.seconds)
-        text<-response.as[String]
+        text<-read(path,response)
         _=assertEquals(response.status,Status.Unauthorized)
         _=assert(!text.contains(secret));_=assert(response.headers.get(CIString("Set-Cookie")).isEmpty)
         item<-repo.current(domain.QualifiedId.decodeKey(key))
@@ -105,13 +112,14 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
         http=server.routes(TestItems(delayed),server.retrieval)
         ws<-WebSocketBuilder2[IO]
         input=if(transport=="http")Wire.encode(api.GetRequest.codecJson,api.GetRequest(key,None))else io.circe.Json.obj("jsonrpc"->io.circe.Json.fromString("2.0"),"id"->io.circe.Json.fromInt(1),"method"->io.circe.Json.fromString("tools/call"),"params"->io.circe.Json.obj("name"->io.circe.Json.fromString("get"),"arguments"->io.circe.Json.obj("key"->io.circe.Json.fromString(key))))
-        request=Request[IO](Method.POST,Uri.unsafeFromString(if(transport=="http")"/api/v1/get"else"/mcp")).withEntity(input.noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
+        path=if(transport=="http")"/api/v1/get"else"/mcp"
+        request=media(path,Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(bytes(path,input))).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret))
         fiber<-http.routes(ws).orNotFound(request).start
         _<-entered.get.timeout(2.seconds)
         _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
         _<-release.complete(())
         response<-fiber.joinWithNever.timeout(5.seconds)
-        text<-response.as[String]
+        text<-read(path,response)
         _=assertEquals(response.status,Status.Unauthorized)
         _=assert(!text.contains(secret))
       }yield()})
@@ -136,11 +144,12 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
         http=server.http
         ws<-WebSocketBuilder2[IO]
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(input.getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO]
+        path="/api/account/v1/tokens"
+        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(ponygirls.auth.http4s.AccountFrames.bytes("POST",path,input)).covary[IO]
         // The second cookie is the one a plain-HTTP authority of the same host would have set; it is no session.
         cookies="__Host-haystack="+signed.session.secret+(if(change==OtherCookieAndStoreFails)"; haystack-dev="+AliceSession else "")
         storeFails=store.loseSessions
-        request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/tokens")).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),cookies),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),Header.Raw(CIString("Content-Type"),"application/json"))
+        request=Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),cookies),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),ApiClient.accept,ApiClient.contentType)
         fiber<-http.routes(ws).orNotFound(request).start
         _<-entered.get.timeout(2.seconds)
         _<-change match {
@@ -195,9 +204,9 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       _<-if(authorized==Status.Ok)IO.unit else repo.current(domain.QualifiedId.decodeKey(key)).flatMap(item=>
         server.storage.index.unit(_.put(ServerUnderTest.Policy.project(item.get).copy(version="1/not-a-projection-policy"))))
       input=Wire.encode(api.RetrieveRequest.codecJson,api.RetrieveRequest("canary",api.RetrievalMode.Lexical,None,false,0,10))
-      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/retrieve")).withEntity(input.noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret),Header.Raw(CIString("Content-Type"),"application/json"))
+      request=ApiClient.request(Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/retrieve")),Some(input)).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret))
       answered<-http.routes(ws).orNotFound(request)
-      answer<-answered.as[String]
+      answer<-read("/api/v1/retrieve",answered)
       _=assertEquals(answered.status,authorized)
       _=if(authorized==Status.Ok)assert(answer.contains(secret)) else assertEquals(Wire.decode(api.Failure.codecJson,io.circe.parser.parse(answer).fold(throw _,identity)).code,"unavailable")
       // The lexical read waits at the barrier, so the request is held inside its handler, after the body was admitted.
@@ -207,7 +216,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
       _<-IO(release.countDown())
       response<-fiber.joinWithNever.timeout(5.seconds)
-      text<-response.as[String]
+      text<-read("/api/v1/retrieve",response)
       _=assertEquals(response.status,Status.Unauthorized)
       _=assert(!text.contains(secret))
     }yield()}.guarantee(IO(release.countDown())))
@@ -220,7 +229,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   private val Actor=Vector(ponygirls.auth.AccountJson.actor("alice"))
   /** What a refused request says: its status and the code of its failure (`/mcp` answers a JSON-RPC error, whose
     * message is the code). */
-  private def refusal(response:Response[IO]):IO[(Status,String)]=response.as[String].map { text=>
+  private def refusal(path:String,response:Response[IO]):IO[(Status,String)]=read(path,response).map { text=>
     val answer=io.circe.parser.parse(text).fold(throw _,identity).hcursor
     response.status->answer.get[String]("code").orElse(answer.downField("error").get[String]("message")).fold(throw _,identity)
   }
@@ -235,7 +244,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       _<-meanwhile
       _<-release.complete(())
       response<-held.flatMap(_.embedNever).timeout(5.seconds)
-      answer<-refusal(response)
+      answer<-refusal(request.uri.path.renderString,response)
     }yield answer } }
   /** A bearer issued to alice on `server`: its secret, and its revocation. */
   private def issuedBearer(server:ServerUnderTest):IO[(String,IO[Unit])]=for{
@@ -251,12 +260,12 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
     }),server.retrieval)
   }
-  /** `POST path` by `bearer` with a body that says when its reading begins, waits for `release` and then is `text`. */
-  private def heldBody(path:String,bearer:String,text:String,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Request[IO]=
-    Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO])
-      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
-  private def getAbsent(credential:Header.Raw):Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None)).noSpaces)
-    .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,Header.Raw(CIString("Content-Type"),"application/json"))
+  /** `POST path` by `bearer` with a body that says when its reading begins, waits for `release` and then is `data`. */
+  private def heldBody(path:String,bearer:String,data:Array[Byte],entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Request[IO]=
+    media(path,Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(data).covary[IO]))
+      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer))
+  private def getAbsent(credential:Header.Raw):Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Ueba.encode(api.GetRequest.codecUeba,api.GetRequest(Absent,None)))
+    .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,ApiClient.accept,ApiClient.contentType)
   // (whether the bearer is revoked while the request is held, how a case's name says so)
   private val StandsOrRevoked=Vector((false,"the bearer stands"),(true,"the bearer is revoked meanwhile"))
   StandsOrRevoked.foreach { (revoked,meanwhile)=>
@@ -281,13 +290,13 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   }}
   Vector("get"->"/api/v1/get","analyze"->"/api/v1/query/analyze","find-analyze"->"/api/v1/find-analyze","mcp"->"/mcp").foreach { (route,path)=>
     StandsOrRevoked.foreach { (revoked,meanwhile)=>
-      check(s"a body that is no JSON, held before its bytes: bad-envelope while the bearer stands, unauthorized once it is revoked: $route, $meanwhile") { directory { dir=>
+      check(s"a malformed body, held before its bytes: bad-envelope while the bearer stands, unauthorized once it is revoked: $route, $meanwhile") { directory { dir=>
         val auth=Auth.load(passwordConfig(dir))
         run(adapter.store.use { store=>for{
           server<-ServerUnderTest.start(store,auth,imperative)
           (bearer,revoke)<-issuedBearer(server)
           entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-          answer<-heldRefusal(server.http,heldBody(path,bearer,"{",entered,release),entered,release,if(revoked)revoke else IO.unit)
+          answer<-heldRefusal(server.http,heldBody(path,bearer,Array('{'.toByte),entered,release),entered,release,if(revoked)revoke else IO.unit)
         }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.BadRequest->"bad-envelope")})
       }}
     }
@@ -321,7 +330,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
           (server,failures)<-failingServer(store,auth)
           (bearer,revoke)<-issuedBearer(server)
           entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-          answer<-heldRefusal(server.http,heldBody(path,bearer,valid.noSpaces,entered,release),entered,release,
+          answer<-heldRefusal(server.http,heldBody(path,bearer,bytes(path,valid),entered,release),entered,release,
             revoke *> failures.failAfter(StorageOperation.AccountRead,readsBeforeTheFailure,LostConnection,FailurePoint.Refused))
         }yield assertEquals(answer,expected)})
       }}
@@ -345,12 +354,12 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
           (server,failures)<-failingServer(store,auth)
           (bearer,_)<-issuedBearer(server)
           ws<-WebSocketBuilder2[IO]
-          headers=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+bearer),"Content-Type"->"application/json","Accept"->"application/json, text/event-stream")++declared
-          request=headers.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(path)))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
+          headers=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+bearer))++declared
+          request=headers.foldLeft(media(path,Request[IO](Method.POST,Uri.unsafeFromString(path))))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
           // The admission reads the account store once; its next read fails.
           _<-failures.failAfter(StorageOperation.AccountRead,1,LostConnection,FailurePoint.Refused)
           response<-server.http.routes(ws).orNotFound(request).timeout(5.seconds)
-          answer<-refusal(response)
+          answer<-refusal(path,response)
         }yield assertEquals(answer,Status.PayloadTooLarge->"too-large")})
       }}
     }

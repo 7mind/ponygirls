@@ -407,7 +407,7 @@ abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
       val query=jobsQuery(None,ActivityJobScope.All,None,1).copy(sort=ActivityJobSort.Title)
       val first=index.jobs("a",query)
       val continuation=ClientEnvelope(UUID.randomUUID(),Operation.ActivityJobs(query.copy(cursor=first.nextCursor)))
-      assert(Wire.encode(ClientEnvelope.codecJson,continuation).noSpaces.getBytes(UTF_8).length<=Http.socketFrameBytes)
+      assert(UebaClient.frame(continuation).length<=Http.socketFrameBytes)
       val rows=allJobs(index,query)
       assertEquals(rows.map(_.job.id),List(id(1),id(2),id(3)))
       assertEquals(rows.map(_.session.metadata.title),heads.map(_.metadata.title))

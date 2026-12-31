@@ -873,13 +873,15 @@ try {
     rawServer.handle = (request, response) => {
       const url = new URL(request.url, origin), [sessionId, revision, file, ...rest] = url.pathname.split('/').slice(3);
       fixture.rawRequests.push(`${request.method} ${url.pathname}${url.search}`);
-      const failure = (status, code, message) => response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify({ code, message }));
+      const reply = (status, value) => response.writeHead(status, { 'Content-Type': api.UEBA_MEDIA_TYPE, 'Cache-Control': 'no-store' }).end(api.encodeUeba(value.constructor.binCodec(), value));
+      const failure = (status, code, message) => reply(status, new api.Failure(code, message));
+      if (file === undefined) assert.equal(request.headers.accept, api.UEBA_MEDIA_TYPE);
       // The server's browser boundary (R1): no query string, no Authorization, Origin absent or exact, the session cookie.
       if (url.search !== '') return failure(400, 'invalid', 'Query strings are not accepted');
       if (request.headers.authorization !== undefined || (request.headers.origin !== undefined && request.headers.origin !== origin)) return failure(403, 'forbidden', 'Browser requests only');
       if (request.headers.cookie !== 'chronicle_session=synthetic') return failure(401, 'unauthorized', 'Sign in');
       if (sessionId !== fixture.session.id || revision !== String(fixture.view.revision) || rest.length > 0) return failure(404, 'not-found', 'Raw source not found');
-      if (file === undefined) return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify({ sessionId, revision: fixture.view.revision, files: RAW_FILES.map((bytes, index) => ({ index, path: `synthetic/part-${index + 1}.jsonl`, sha256: sha256(bytes), bytes: String(bytes.length) })) }));
+      if (file === undefined) return reply(200, new api.RawManifest(sessionId, fixture.view.revision, RAW_FILES.map((bytes, index) => new api.RawFileInfo(index, `synthetic/part-${index + 1}.jsonl`, sha256(bytes), BigInt(bytes.length)))));
       const bytes = RAW_FILES[Number(file)];
       if (bytes === undefined) return failure(404, 'not-found', 'Raw source not found');
       response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length), 'Content-Disposition': `attachment; filename="chronicle-${sessionId}-r${revision}-f${file}.jsonl"`, ETag: `"sha256:${sha256(bytes)}"`, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).end(bytes);

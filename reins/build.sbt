@@ -11,7 +11,7 @@ lazy val stageServer = taskKey[File]("Package the runnable Reins server and its 
 lazy val contracts = project.in(file("generated/.build")).settings(
   scalaVersion := "2.13.18",
   scalacOptions += "-Xsource:3",
-  Compile / unmanagedSourceDirectories := Seq(baseDirectory.value.getParentFile / "scala", shared / "baboon-runtime/src/main/scala"),
+  Compile / unmanagedSourceDirectories := Seq(baseDirectory.value.getParentFile / "scala", shared / "baboon-runtime/src/main/scala", shared / "account-wire/generated/scala"),
   libraryDependencies ++= Seq("io.circe" %% "circe-core" % circeVersion, "io.circe" %% "circe-parser" % circeVersion)
 )
 

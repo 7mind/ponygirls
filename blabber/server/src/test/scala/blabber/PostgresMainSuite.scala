@@ -1,6 +1,7 @@
 package blabber
 
-import blabber.http.Wire
+import blabber.support.ChatHttp
+import ponygirls.wire.Ueba
 import blabber.support.{ChatSuite, MainChild, ManifestServer, PostgresAdapter}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -103,22 +104,20 @@ final class PostgresMainSuite extends munit.FunSuite {
 
   private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** One request of the configured token of the service account `ci`: the status and the body. */
-  private def post(port: Int, operation: String, body: Json): (Int, Json) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(30))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+  private def post(port: Int, operation: String, body: Array[Byte]): (Int, Array[Byte]) = {
+    val answer = ChatHttp.post(client, port, token, operation, body, JavaDuration.ofSeconds(30))
+    answer.statusCode -> answer.body
   }
   private val Room = "selection"
   private val Session = "pi:m1"
   private val Body = "kestrel over the harbour"
   /** A search of the room for a word of the message, in `mode`: the status and the body as the wire carries them. */
-  private def search(port: Int, mode: api.SearchMode): (Int, Json) =
-    post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", mode, Some(Room), None, None, false, false, 0, 10)))
+  private def search(port: Int, mode: api.SearchMode): (Int, Array[Byte]) =
+    post(port, "search", Ueba.encode(api.SearchRequest.codecUeba, api.SearchRequest("harbour", mode, Some(Room), None, None, false, false, 0, 10)))
   /** The bodies a semantic search of the room finds, and how many messages it counts as not embedded yet. */
   private def found(port: Int): (Int, List[String], Long) = {
     val answer = search(port, api.SearchMode.Semantic)
-    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
+    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = ChatHttp.decode(api.SearchResult.codecUeba, answer._2); (200, result.hits.map(_.message.body), result.pending) }
   }
   private def ready(server: MainChild.Child, deadline: Long): Unit = {
     while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
@@ -127,9 +126,9 @@ final class PostgresMainSuite extends munit.FunSuite {
   /** A session attaches and posts the message, and the worker of the process embeds it by itself: a semantic search
     * finds it and counts nothing as pending. */
   private def embedded(port: Int, deadline: Long): Unit = {
-    assertEquals(post(port, "attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
+    assertEquals(post(port, "attach", Ueba.encode(api.AttachRequest.codecUeba, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
       "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
-    assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
+    assertEquals(post(port, "post", Ueba.encode(api.PostRequest.codecUeba, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
     while (found(port) != (200, List(Body), 0L) && System.nanoTime() < deadline) Thread.sleep(50)
     assertEquals(found(port), (200, List(Body), 0L))
   }
@@ -167,9 +166,9 @@ final class PostgresMainSuite extends munit.FunSuite {
 
   /** A request for `path` as nobody's browser sends it, or with `bearer` as its token: the status and the failure's code. */
   private def refused(port: Int, path: String, bearer: Option[String]): (Int, String) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", "application/json")
-    val answer = client.send(bearer.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", Ueba.MediaType)
+    val answer = client.send(bearer.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+    answer.statusCode -> ChatHttp.modelsFailure(path, answer).code
   }
   /** What the lane's database holds of the models' readings, read while no server runs on it: the writers that
     * wrote, and for each series the sum of what the minutes hold of it. */
@@ -208,7 +207,7 @@ final class PostgresMainSuite extends munit.FunSuite {
 
   /** What the wire carries for a search by meaning whose query could not be embedded, written out: the status, and
     * the body's code and message as the frozen contract has them. */
-  private val QueryEmbeddingFailed = (503, io.circe.parser.parse("""{"code":"unavailable","message":"query embedding failed","reason":null}""").fold(throw _, identity))
+  private val QueryEmbeddingFailed = (503, api.Failure("unavailable", "query embedding failed", None))
 
   test("a serving process whose embedding service starts to report another manifest and to stamp its answers with it holds: through HTTP a semantic and a hybrid search are answered 503 with the code unavailable and the message \"query embedding failed\", no request for a vector reaches the service, and a lexical search is answered as before") {
     val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
@@ -228,16 +227,16 @@ final class PostgresMainSuite extends munit.FunSuite {
         embedded(port, deadline)
         service.serve(other).unsafeRunSync()
         // The first answer under the other manifest is refused by its stamp, and the binding asks its service at once.
-        assertEquals(search(port, api.SearchMode.Semantic), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, api.SearchMode.Semantic)), QueryEmbeddingFailed)
         while (!said(server).contains(changed) && System.nanoTime() < deadline) Thread.sleep(50)
         assert(said(server).contains(changed), "the server did not say that its embedding service reports another manifest: " + said(server).mkString(" | "))
         // The binding's state is `Changed` from that line on: both modes by meaning, and nothing is asked of the service.
         val asked = service.received.unsafeRunSync()
-        assertEquals(search(port, api.SearchMode.Semantic), QueryEmbeddingFailed)
-        assertEquals(search(port, api.SearchMode.Hybrid), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, api.SearchMode.Semantic)), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, api.SearchMode.Hybrid)), QueryEmbeddingFailed)
         assertEquals(service.received.unsafeRunSync(), asked)
         val lexical = search(port, api.SearchMode.Lexical)
-        assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(Body)))
+        assertEquals((lexical._1, ChatHttp.decode(api.SearchResult.codecUeba, lexical._2).hits.map(_.message.body)), (200, List(Body)))
         server.terminate()
         assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List(LexicalDone,"blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
       } finally server.close()

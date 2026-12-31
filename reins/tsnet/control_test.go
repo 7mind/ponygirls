@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -11,46 +11,79 @@ import (
 	"testing"
 )
 
-func exchange(t *testing.T, conn net.Conn, line string) string {
-	t.Helper()
-	defer conn.Close()
-	if _, err := io.WriteString(conn, line); err != nil {
-		t.Fatal(err)
-	}
-	reply, err := io.ReadAll(conn)
-	if err != nil || !strings.HasSuffix(string(reply), "\n") || strings.Count(string(reply), "\n") != 1 {
-		t.Fatalf("expected one complete line, got %q, %v", reply, err)
-	}
-	return strings.TrimSuffix(string(reply), "\n")
+// net.Pipe lacks CloseWrite. Make its read side see EOF after the test frame.
+type requestPipe struct {
+	net.Conn
+	input io.Reader
 }
 
-func wireContract(t *testing.T, dial func() net.Conn) {
+func (p requestPipe) Read(b []byte) (int, error) { return p.input.Read(b) }
+
+func memoryDial(c controller) func(int) net.Conn {
+	return func(n int) net.Conn {
+		client, server := net.Pipe()
+		go handle(c, requestPipe{server, io.LimitReader(server, int64(n))})
+		return client
+	}
+}
+
+func exchange(t *testing.T, dial func(int) net.Conn, data []byte) wireGatewayReply {
 	t.Helper()
-	valid := fmt.Sprintf(`{"operation":"connect","owner":"%s","authKey":"tskey-auth-synthetic_A1"}`, testOwner("a"))
-	change := func(before, after string) string { return strings.Replace(valid, before, after, 1) }
-	for _, bad := range []string{
-		change("connect", "status"), change("connect", "disconnect"), change("connect", "unknown"),
-		change("connect", "CONNECT"), change("owner", "Owner"), change("owner", `extra":1,"owner`),
-		change(`"owner":`, `"owner":"a","owner":`), change("authKey", "authkey"),
-		change(string(testOwner("a")), string(testOwner("A"))), change(string(testOwner("a")), "../a"),
-		change("tskey-auth-", "tskey-client-"), change("synthetic_A1", ""), change("synthetic_A1", strings.Repeat("a", 513)),
-		change("synthetic_A1", "x?baseURL=http://example.invalid"), change("synthetic_A1", "x\xff"),
-		change(`"tskey-auth-synthetic_A1"`, `null`), valid + "{}", strings.Repeat(" ", maxLine-len(valid)) + valid,
-	} {
-		if reply := exchange(t, dial(), bad+"\n"); reply != `{"error":"invalid"}` {
-			t.Fatalf("invalid input: %q, got %q", bad, reply)
+	conn := dial(len(data))
+	defer conn.Close()
+	if _, err := conn.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if unix, ok := conn.(*net.UnixConn); ok {
+		if err := unix.CloseWrite(); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if reply := exchange(t, dial(), valid+"\n"); reply != `{"state":"connecting","url":""}` {
-		t.Fatalf("first enrollment: %s", reply)
+	data, err := io.ReadAll(conn)
+	if err != nil || len(data) > maxReplyBytes {
+		t.Fatalf("expected one bounded reply, got %d bytes, %v", len(data), err)
 	}
-	if reply := exchange(t, dial(), valid+"\n"); reply != `{"error":"conflict"}` {
-		t.Fatalf("duplicate enrollment: %s", reply)
+	r := uebaReader{data: data}
+	result := readGatewayReply(&r)
+	if !r.complete() {
+		t.Fatal("expected one complete UEBA reply")
 	}
-	for _, operation := range []string{"disconnect", "status", "disconnect"} {
-		line := fmt.Sprintf(`{"operation":"%s","owner":"%s","authKey":""}`, operation, testOwner("a"))
-		if reply := exchange(t, dial(), line+"\n"); reply != `{"state":"off","url":""}` {
-			t.Fatalf("%s: %s", operation, reply)
+	return result
+}
+
+func message(id owner, operation wireNetworkRequest) []byte {
+	return wireGatewayRequest{string(id), operation}.appendUEBA(nil)
+}
+
+func wireContract(t *testing.T, dial func(int) net.Conn) {
+	t.Helper()
+	id := testOwner("a")
+	connect := wireNetworkRequestConnect{"tskey-auth-synthetic_A1"}
+	valid := message(id, connect)
+	badKey := func(s string) []byte { return message(id, wireNetworkRequestConnect{s}) }
+	prefix := appendString([]byte{0}, string(id))
+	for _, bad := range [][]byte{
+		bytes.Replace(valid, []byte{1, 0}, []byte{0, 0}, 1), bytes.Replace(valid, []byte{1, 0}, []byte{2, 0}, 1),
+		append(bytes.Clone(prefix), 255, 0), append(bytes.Clone(prefix), 1, 1), append(bytes.Clone(prefix), 1, 0),
+		append([]byte{1}, valid[1:]...), append([]byte{0, 0xc0, 0}, valid[2:]...), []byte{0, 0xff, 0xff, 0xff, 0xff, 7},
+		message(testOwner("A"), connect), message("../a", connect), badKey("tskey-client-synthetic_A1"), badKey("tskey-auth-"),
+		badKey("tskey-auth-" + strings.Repeat("a", 513)), badKey("tskey-auth-x?baseURL=http://example.invalid"), badKey("tskey-auth-x\xff"),
+		valid[:len(valid)-1], append(bytes.Clone(valid), 0), bytes.Repeat(valid, 2), append(bytes.Clone(valid), make([]byte, maxRequestBytes+1-len(valid))...),
+		[]byte(`{"operation":"connect","owner":"` + string(id) + `","authKey":"tskey-auth-synthetic_A1"}` + "\n"),
+	} {
+		if got := exchange(t, dial, bad); got != (wireGatewayReplyInvalid{}) {
+			t.Fatalf("accepted invalid input: %T", got)
+		}
+	}
+	if got := exchange(t, dial, valid); got != (wireGatewayReplyStatus{State: wireNetworkStateConnecting}) {
+		t.Fatalf("first enrollment: %+v", got)
+	}
+	if got := exchange(t, dial, valid); got != (wireGatewayReplyConflict{}) {
+		t.Fatalf("duplicate enrollment: %+v", got)
+	}
+	for _, operation := range []wireNetworkRequest{wireNetworkRequestDisconnect{}, wireNetworkRequestStatus{}, wireNetworkRequestDisconnect{}} {
+		if got := exchange(t, dial, message(id, operation)); got != (wireGatewayReplyStatus{State: wireNetworkStateOff}) {
+			t.Fatalf("%T: %+v", operation, got)
 		}
 	}
 }
@@ -61,11 +94,7 @@ func TestControlInProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.shutdown()
-	wireContract(t, func() net.Conn {
-		client, server := net.Pipe()
-		go handle(m, server)
-		return client
-	})
+	wireContract(t, memoryDial(m))
 }
 
 func TestControlUnix(t *testing.T) {
@@ -95,7 +124,7 @@ func TestControlUnix(t *testing.T) {
 		other.Close()
 		t.Fatal("replaced a live socket")
 	}
-	wireContract(t, func() net.Conn {
+	wireContract(t, func(int) net.Conn {
 		conn, err := net.Dial("unix", path)
 		if err != nil {
 			t.Fatal(err)

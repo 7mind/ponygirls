@@ -50,7 +50,12 @@ final class WorkerFailureServeTest extends munit.FunSuite {
         })
         _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           val versions: IO[List[FiniteDuration]] = EmberClientBuilder.default[IO].build.use { client =>
-            client.expect[String](Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).timed.timeout(answerBound).map(_._1).replicateA(5)
+            // expect[Array[Byte]] adds its decoder's wildcard Accept, not the negotiated media type.
+            val request=Request[IO](Method.GET,Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).putHeaders(UebaClient.accept)
+            client.run(request).use { response =>
+              assertEquals(response.status,Status.Ok)
+              UebaClient.read(request,response)
+            }.timed.timeout(answerBound).map(_._1).replicateA(5)
           }
           for {
             _ <- Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production)

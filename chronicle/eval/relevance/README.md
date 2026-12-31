@@ -1,8 +1,9 @@
 # Controlled relevance evaluation
 
 Controlled versioned content with separate plumbing and real-provider workflows.
-The Python standard-library CLI supplies ingestion, publication checks, explicitly
-assigned lexical/semantic/hybrid baselines and scoring. Scripted providers establish plumbing only. Genuine agent trials
+The Python CLI supplies ingestion, publication checks, explicitly assigned
+lexical/semantic/hybrid baselines and scoring. Ingestion also needs Node 24 and
+Chronicle's generated TypeScript codecs. Scripted providers establish plumbing only. Genuine agent trials
 can use the existing server MCP tester; no provider SDK or second tool-loop
 implementation is required. Never discover or mutate a production daemon.
 
@@ -14,7 +15,7 @@ unmet frozen answer/execution targets and document the limits of this corpus.
 
 ```bash
 python3 -m unittest discover -s chronicle/eval/relevance/tests -v
-python3 chronicle/eval/relevance/bridge.py ingest --mode lexical --related-policy deny --principal reader --manifest OWNED.json --fixture chronicle/eval/relevance/fixtures.json --out FRESH_INGEST
+python3 chronicle/eval/relevance/bridge.py ingest --node "$(realpath "$(command -v node)")" --codec-project "$(realpath chronicle)" --mode lexical --related-policy deny --principal reader --manifest OWNED.json --fixture chronicle/eval/relevance/fixtures.json --out FRESH_INGEST
 python3 chronicle/eval/relevance/bridge.py preflight --mode lexical --related-policy deny --principal reader --manifest OWNED.json --fixture chronicle/eval/relevance/fixtures.json --catalog FRESH_INGEST/receipts.json --out FRESH_PREFLIGHT
 python3 chronicle/eval/relevance/bridge.py baseline --mode lexical --related-policy deny --principal reader --manifest OWNED.json --fixture chronicle/eval/relevance/fixtures.json --catalog FRESH_PREFLIGHT/catalog.json --task copper-port --out FRESH_ATTEMPT
 python3 chronicle/eval/relevance/evaluate.py --principal reader --fact-format named-facts-v1 --fixture chronicle/eval/relevance/fixtures.json --catalog FRESH_PREFLIGHT/catalog.json --answer ANSWER.json --trace FRESH_ATTEMPT/trace.jsonl --k 5 --out FRESH_SCORE.json
@@ -26,7 +27,12 @@ loopback `origin`, owned `pid`, exact `executable`, `elfSha256`, sanitized `prof
 `profileSha256`, `modelCatalogSha256`, `tokenFiles` (Read-only), `ingestTokenFiles`
 (Ingest-only), each token mapping `reader`/`restricted` to mode-0600 runtime files.
 MCP whoami verifies exact Read scope. Native ELF/hash and listener ownership are
-checked before every call. No DNS, proxies, redirects, credentials in traces, or
+checked before every call. The ingest phase records the selected absolute Node
+and codec-project paths and hashes. The request and receipt JSON files are local
+projections; `/api/ingest` exchanges compact Baboon `IngestRequest`/`IngestReceipt`
+with `Accept` and `Content-Type` set to `application/x-baboon-ueba`. Byte budgets
+count the bodies on the wire. The read-only `/mcp` calls keep their JSON-RPC protocol.
+No DNS, proxies, redirects, credentials in traces, or
 silent fallback. Each CLI phase has 64 calls, 64KiB/call, 1MiB aggregate request
 and response bytes, 60 seconds; failures retain partial exclusive-create attempts.
 Preflight fails unless every receipt has a published generation and exact paged
@@ -45,7 +51,14 @@ baseline emits retrieval/reads only; it does not produce or claim correct answer
 
 ## Genuine tools-only agent leg
 
-Use a fresh isolated server and the browser MCP tester: negotiate `Hello`, read
+Use a fresh isolated server and the browser MCP tester. The run phase sets the
+owned server's `CHRONICLE_WEB_ROOT` to a new private directory containing only
+an inert `probe.html` (see `run_real.probe_web_root`). Playwright loads that
+same-origin page, never a binary API response or dashboard. A real loopback
+document lets Chromium open the socket without a local-network permission
+grant. The probe logs in with UEBA and sends
+`Hello` in a binary `ArchiveHelpOffer` with `wantArchiveReader=false`. Subsequent
+messages are binary `ClientEnvelope` requests and `ServerEnvelope` replies. Read
 `McpTestTools`, persist a fresh instance/run ID, send `StartMcpTest` exactly once,
 then drain `ReadMcpTest` pages. Keep the originating socket alive and answer
 Ping/Pong; disconnect erases its runs. Advance the cursor only to the last event
@@ -122,8 +135,10 @@ controlled real-server acceptance leg, which is with the live leg above (not run
 
 ## Portable real-provider workflow (Linux)
 
-`run_real.py` uses the existing server `McpTestRuns`, generated Hello 1.7 codecs,
-Node and Playwright. It is not another model SDK or tool loop. Linux `/proc`,
+`run_real.py` uses the existing server `McpTestRuns`, the explicitly bound
+executor's UEBA codecs and domain version, Node and Playwright. Supply the
+required `workflow` binding described in [runner integration](RUNNER_INTEGRATION_V3.md)
+alongside the file bindings below. It is not another model SDK or tool loop. Linux `/proc`,
 `pidfd`, `prctl` subreaping and a non-root PostgreSQL operator are required.
 No service discovery, provider launch/stop, production connection, GPU launch,
 or dependency installation occurs. The embedding and annotation services are
@@ -135,7 +150,9 @@ Nix-store, home-directory, model, endpoint or browser-layout defaults exist.
 Bindings require actual native/PostgreSQL ELF hashes, every PostgreSQL tool,
 Python/Node/Chromium/Playwright, the runtime dependency closure, generated codecs,
 fixture, config template, profiles, real-embedding proof, output directory and
-modes. For a PostgreSQL wrapper, bind `tools.postgres` to the launcher,
+modes. Choose a short private output path: Chromium creates a Unix-domain socket
+below the run's `tmp` directory, and long paths can prevent launch. For a
+PostgreSQL wrapper, bind `tools.postgres` to the launcher,
 `postgres.executable` to the actual child ELF, and `postgres.launcher` to its
 `{path,sha256}`; otherwise launcher is explicitly `null`.
 
@@ -183,16 +200,20 @@ HTTPS. `authPolicy:token-free` requires a numeric HTTP loopback endpoint and an
 exactly empty credential file. There is no credential fallback. Never include
 credential bytes in bindings, frozen inputs, command arguments or logs.
 
-`generatedFiles` lists every `generated/typescript/**/*.ts` source with its
-relative path/hash; these are copied into the isolated codec project.
+`generatedFiles` lists every publisher `generated/typescript/**/*.ts` source with
+its relative path/hash. The runner snapshots `workflow.executorCodecs` into the
+isolated codec project; fresh prepare requires both file sets and hashes to agree.
 `runtimeFiles` binds the operator-selected dependency closure (including
 Playwright package internals and browser/font/TLS inputs). `frozenInputs` must
-include these seven workflow files, plus fixture, config template, both uniquely
-named profiles and embedding proof:
+include the following workflow files, plus fixture, config template, both uniquely
+named profiles, embedding proof, rubric, master schedule (run), `runtimeFiles`
+and Playwright entry:
 
 ```text
-run_real.py runtime.py bridge.py evaluate.py
-agent_probe.mjs live_protocol.mjs resolve-live-generated.mjs
+run_real.py runtime.py bridge.py evaluate.py ingest_ueba.py
+runner_integration_v3.py workflow_v3.py assessment_v3.py source_observations_v3.py text_presentation_v1.py
+agent_probe.mjs live_protocol.mjs resolve-live-generated.mjs ingest_ueba.mjs
+probe_transport.mjs agent_protocol_v3.mjs probe_policy_v3.mjs text_presentation_v1.mjs
 ```
 
 Extra frozen evidence, such as full model-file verification, is permitted.
@@ -280,5 +301,12 @@ python3 -m unittest discover -s chronicle/eval/relevance/tests -v
 node --test chronicle/eval/relevance/tests/*.test.mjs
 ```
 
-Controlled real-server acceptance and live-provider cases are on demand: run them
-before claiming native behavior or semantic quality.
+For controlled transport acceptance run both ingest policies against the owned
+server with scripted providers. Check original trusted UEBA body hashes, wait
+for all jobs to publish, run preflight and a lexical baseline, then use the
+frozen probe with a scripted read-only tool round and final reply. Confirm the
+Start is not replayed, the subsequent Read drains the original run, the trace
+retains that tool exchange, and the browser and owned daemons shut down. Check
+that old JSON requests fail negotiation and a text WebSocket request closes the
+socket with a protocol error. Keep these results separate from the real-provider
+matrix: a scripted JVM check proves neither native behavior nor semantic quality.

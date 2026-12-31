@@ -9,10 +9,15 @@ let
     ];
   }).config;
   failure=pkgs.writeText "haystack-proxy-failure.json" (import ../lib/haystack-proxy.nix {}).unavailableJson;
+  fixture = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [ ../../scripts/ueba_fixture.py ../../scripts/ueba_fixture.mjs ../../haystack/generated/typescript ];
+  };
   sources=pkgs.callPackage ../pkg/chronicle/source.nix {};
   dependencies=pkgs.callPackage ../pkg/haystack/test-dependencies.nix {};
 in pkgs.runCommand "haystack-rendered-proxy-current-codec" {
-  nativeBuildInputs=[pkgs.python3 pkgs.nodejs];
+  nativeBuildInputs=[pkgs.python3 pkgs.nodejs_24];
+  PYTHONPATH = "${fixture}/scripts";
   NGINX="${pkgs.nginx}/bin/nginx";
 } ''
   python3 ${./haystack-proxy-test.py} ${cfg.lib.ponygirls.agenticServices.proxyConfig} ${failure} ${haystackPackage}/share/haystack/web

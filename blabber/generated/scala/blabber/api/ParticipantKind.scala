@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package blabber.api {
   sealed trait ParticipantKind
@@ -55,5 +55,49 @@ package blabber.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ParticipantKind]] = Lazy(ParticipantKind_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ParticipantKind]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ParticipantKind] = LazyInstance.value
+  }
+  
+  
+  object ParticipantKind_UEBACodec extends BaboonBinCodec.Base[ParticipantKind, BaboonBinCodec[ParticipantKind]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ParticipantKind): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ParticipantKind.Agent => writer.writeByte(0)
+        case ParticipantKind.Human => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ParticipantKind] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ParticipantKind.Agent)
+        case 1 => Right(ParticipantKind.Human)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ParticipantKind: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.2.0"
+    
+    def baboonDomainIdentifier: String = "blabber.api"
+    
+    def baboonTypeIdentifier: String = "blabber.api/:#ParticipantKind"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ParticipantKind]] = Lazy(ParticipantKind_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ParticipantKind]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ParticipantKind] = LazyInstance.value
   }
 }

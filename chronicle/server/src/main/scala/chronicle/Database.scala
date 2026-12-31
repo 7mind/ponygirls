@@ -1,5 +1,5 @@
 package chronicle
-import java.sql.{Connection, PreparedStatement, ResultSet}
+import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import scala.concurrent.duration.{Deadline, DurationInt, FiniteDuration}
 import scala.util.Using
 import java.util.UUID
@@ -241,8 +241,9 @@ object Database {
   }
 }
 object Sql {
-  type Param = String | Int | Long | Boolean | UUID
+  type Param = String | Int | Long | Boolean | UUID | Null
   def bind(p: PreparedStatement, args: Seq[Param]): Unit = args.zipWithIndex.foreach { case (a,i) => a match {
+    case null => p.setNull(i+1,Types.NULL)
     case s: String => p.setString(i+1,s); case n: Int => p.setInt(i+1,n); case n: Long => p.setLong(i+1,n); case b: Boolean => p.setBoolean(i+1,b); case u: UUID => p.setObject(i+1,u)
   }}
   def exec(c: Connection, sql: String, args: Param*): Int = Using.resource(c.prepareStatement(sql)) { p => bind(p,args); if (sql.startsWith("SELECT")) { Using.resource(p.executeQuery())(_ => 0) } else p.executeUpdate() }

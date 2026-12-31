@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {ProjectionInstance, ProjectionInstance_JsonCodec} from './ProjectionInstance.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ProjectionInstance, ProjectionInstance_JsonCodec, ProjectionInstance_UEBACodec} from './ProjectionInstance.js'
 
 export class ProjectionCheckpoint implements BaboonGeneratedLatest {
     private readonly _instance: ProjectionInstance;
@@ -82,6 +82,9 @@ export class ProjectionCheckpoint implements BaboonGeneratedLatest {
     public static jsonCodec(): ProjectionCheckpoint_JsonCodec {
         return ProjectionCheckpoint_JsonCodec.instance
     }
+    public static binCodec(): ProjectionCheckpoint_UEBACodec {
+        return ProjectionCheckpoint_UEBACodec.instance
+    }
 }
 
 export class ProjectionCheckpoint_JsonCodec {
@@ -127,5 +130,104 @@ export class ProjectionCheckpoint_JsonCodec {
     public static lazyInstance = new Lazy(() => new ProjectionCheckpoint_JsonCodec())
     public static get instance(): ProjectionCheckpoint_JsonCodec {
         return ProjectionCheckpoint_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ProjectionCheckpoint_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ProjectionCheckpoint, writer: BaboonBinWriter): void {
+        if (this !== ProjectionCheckpoint_UEBACodec.lazyInstance.value) {
+            ProjectionCheckpoint_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                ProjectionInstance_UEBACodec.instance.encode(ctx, value.instance, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.scope);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.generation);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.digest);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            ProjectionInstance_UEBACodec.instance.encode(ctx, value.instance, writer);
+            BinTools.writeString(writer, value.scope);
+            BinTools.writeI64(writer, value.generation);
+            BinTools.writeString(writer, value.digest);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ProjectionCheckpoint {
+        if (this !== ProjectionCheckpoint_UEBACodec .lazyInstance.value) {
+            return ProjectionCheckpoint_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const instance = ProjectionInstance_UEBACodec.instance.decode(ctx, reader);
+        const scope = BinTools.readString(reader);
+        const generation = BinTools.readI64(reader);
+        const digest = BinTools.readString(reader);
+        return new ProjectionCheckpoint(
+            instance,
+            scope,
+            generation,
+            digest,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ProjectionCheckpoint_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return ProjectionCheckpoint_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#ProjectionCheckpoint'
+    public baboonTypeIdentifier() {
+        return ProjectionCheckpoint_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ProjectionCheckpoint_UEBACodec())
+    public static get instance(): ProjectionCheckpoint_UEBACodec {
+        return ProjectionCheckpoint_UEBACodec.lazyInstance.value
     }
 }

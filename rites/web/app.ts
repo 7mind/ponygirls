@@ -16,7 +16,7 @@
 // explicit "New run" choice, clears the intent. Nothing is retried
 // automatically.
 
-import { BaboonCodecContext } from '../generated/typescript/BaboonSharedRuntime.js';
+import { type BaboonBinCodec, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
 import {
   Ack,
   CredentialInfo,
@@ -233,116 +233,67 @@ class Application {
   // echoes the actual user. A mismatch (the browser cookie was switched by
   // another page) is detected BEFORE the body is consumed, and discards all
   // private state instead of silently switching accounts.
-  private async requestWithIdentity(method: string, path: string, body: unknown | undefined): Promise<{ json: unknown; actualUser: string | null }> {
+  private async requestWithIdentity<T>(method: string, path: string, codec: BaboonBinCodec<T>, body?: Uint8Array<ArrayBuffer>): Promise<{ value: T; actualUser: string | null }> {
     const generation = this.generation;
     const expectedUser = this.me === null ? null : this.me.id;
-    const headers: Record<string, string> = {};
-    if (method !== 'GET' && method !== 'HEAD') {
-      headers['Content-Type'] = 'application/json';
-    }
-    if (expectedUser !== null) {
-      headers['X-Rites-User'] = expectedUser;
-    }
+    const headers: Record<string, string> = { Accept: UEBA_MEDIA_TYPE };
+    if (body !== undefined) headers['Content-Type'] = UEBA_MEDIA_TYPE;
+    if (expectedUser !== null) headers['X-Rites-User'] = expectedUser;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), FETCH_DEADLINE_MS);
-    const settle = (): void => {
-      window.clearTimeout(timer);
-    };
-    let response: Response;
     try {
-      response = await this.transport.fetch(path, {
-        method,
-        credentials: 'same-origin',
-        headers: Object.keys(headers).length === 0 ? undefined : headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: controller.signal,
+      const response = await this.transport.fetch(path, {
+        method, credentials: 'same-origin', headers, body, signal: controller.signal,
       });
-    } catch {
-      settle();
-      if (this.generation !== generation) throw new StaleResponseError();
-      throw new ApiError(0, controller.signal.aborted ? 'timeout' : 'network');
-    }
-    if (expectedUser !== null) {
       const actualUser = response.headers.get('X-Rites-User');
-      if ((actualUser !== null && actualUser !== expectedUser) || (response.ok && actualUser === null)) {
-        // The session now belongs to someone else: refuse to consume the body.
-        settle();
+      if (expectedUser !== null && ((actualUser !== null && actualUser !== expectedUser) || (response.ok && actualUser === null))) {
+        controller.abort();
         throw new IdentityMismatchError();
       }
-    }
-    if (!response.ok) {
-      let code = `http-${response.status}`;
-      try {
-        const failure = Failure.jsonCodec().decode(BaboonCodecContext.Default, await this.readBoundedJson(response, controller));
-        code = failure.code;
-      } catch {
-        // The error body was unusable, oversized, or truncated: the HTTP
-        // status alone is still a definitive, settled failure.
+      // A proxy response is not a Rites receipt, even on an error status.
+      if (response.headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE) {
+        controller.abort();
+        throw new ApiError(0, 'unsupported-response');
       }
-      settle();
+      const frame = await this.readBounded(response, controller);
       if (this.generation !== generation) throw new StaleResponseError();
-      throw new ApiError(response.status, code);
-    }
-    let json: unknown;
-    try {
-      json = await this.readBoundedJson(response, controller);
+      if (!response.ok) throw new ApiError(response.status, decodeUeba(Failure.binCodec(), frame).code);
+      return { value: decodeUeba(codec, frame), actualUser };
     } catch (error) {
-      settle();
       if (this.generation !== generation) throw new StaleResponseError();
-      if (error instanceof ApiError) throw error;
+      if (error instanceof ApiError || error instanceof IdentityMismatchError) throw error;
       throw new ApiError(0, controller.signal.aborted ? 'timeout' : 'network');
+    } finally {
+      window.clearTimeout(timer);
     }
-    settle();
-    if (this.generation !== generation) throw new StaleResponseError();
-    return { json, actualUser: response.headers.get('X-Rites-User') };
   }
 
-  private async request(method: string, path: string, body: unknown | undefined): Promise<unknown> {
-    const envelope = await this.requestWithIdentity(method, path, body);
-    return envelope.json;
+  private async request<T>(method: string, path: string, codec: BaboonBinCodec<T>, body?: Uint8Array<ArrayBuffer>): Promise<T> {
+    return (await this.requestWithIdentity(method, path, codec, body)).value;
   }
 
-  // Reads a JSON response body under the armed request deadline, with a hard
-  // byte cap so a broken or hostile server cannot force unbounded allocation.
-  private async readBoundedJson(response: Response, controller: AbortController): Promise<unknown> {
-    let text: string;
-    const stream = response.body;
-    if (stream === null) {
-      text = await response.text();
-      if (text.length > MAX_RESPONSE_BYTES) {
+  private async readBounded(response: Response, controller: AbortController): Promise<Uint8Array> {
+    if (response.body === null) throw new ApiError(0, 'empty-response');
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      received += chunk.value.byteLength;
+      if (received > MAX_RESPONSE_BYTES) {
         controller.abort();
         throw new ApiError(0, 'response-too-large');
       }
-    } else {
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        const value = chunk.value;
-        if (value === undefined) continue;
-        received += value.byteLength;
-        if (received > MAX_RESPONSE_BYTES) {
-          controller.abort();
-          throw new ApiError(0, 'response-too-large');
-        }
-        chunks.push(value);
-      }
-      const total = chunks.reduce((sum, part) => sum + part.byteLength, 0);
-      const merged = new Uint8Array(total);
-      let offset = 0;
-      for (const part of chunks) {
-        merged.set(part, offset);
-        offset += part.byteLength;
-      }
-      text = new TextDecoder().decode(merged);
+      chunks.push(chunk.value);
     }
-    return JSON.parse(text) as unknown;
-  }
-
-  private static encode<T>(codec: { encode(ctx: BaboonCodecContext, value: T): unknown }, value: T): unknown {
-    return codec.encode(BaboonCodecContext.Default, value);
+    const merged = new Uint8Array(received);
+    let offset = 0;
+    for (const part of chunks) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    return merged;
   }
 
   // Classify a caught error for refresh-style handlers: null means "already
@@ -363,12 +314,12 @@ class Application {
   // ----- API wrappers -------------------------------------------------------
 
   private async getVersion(): Promise<VersionInfo> {
-    return VersionInfo.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/version', undefined));
+    return this.request('GET', '/api/version', VersionInfo.binCodec());
   }
   private async postLogin(login: string, password: string): Promise<LoginResponse> {
-    const body = Application.encode(LoginRequest.jsonCodec(), new LoginRequest(login, password));
-    const envelope = await this.requestWithIdentity('POST', '/api/login', body);
-    const response = LoginResponse.jsonCodec().decode(BaboonCodecContext.Default, envelope.json);
+    const body = encodeUeba(LoginRequest.binCodec(), new LoginRequest(login, password));
+    const envelope = await this.requestWithIdentity('POST', '/api/login', LoginResponse.binCodec(), body);
+    const response = envelope.value;
     // Login binds the identity the UI will expect on every later request.
     if (envelope.actualUser !== null && envelope.actualUser !== response.user.id) {
       throw new IdentityMismatchError();
@@ -376,77 +327,77 @@ class Application {
     return response;
   }
   private async getMe(): Promise<UserInfo> {
-    const envelope = await this.requestWithIdentity('GET', '/api/me', undefined);
-    const user = UserInfo.jsonCodec().decode(BaboonCodecContext.Default, envelope.json);
+    const envelope = await this.requestWithIdentity('GET', '/api/me', UserInfo.binCodec());
+    const user = envelope.value;
     if (envelope.actualUser !== null && envelope.actualUser !== user.id) {
       throw new IdentityMismatchError();
     }
     return user;
   }
   private async postLogout(): Promise<Ack> {
-    return Ack.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/logout', undefined));
+    return this.request('POST', '/api/logout', Ack.binCodec());
   }
   private async listCredentials(): Promise<CredentialsResult> {
-    return CredentialsResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/credentials', undefined));
+    return this.request('GET', '/api/credentials', CredentialsResult.binCodec());
   }
   private async saveCredential(value: SaveCredentialRequest): Promise<CredentialResult> {
-    const body = Application.encode(SaveCredentialRequest.jsonCodec(), value);
-    return CredentialResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('PUT', '/api/credentials', body));
+    const body = encodeUeba(SaveCredentialRequest.binCodec(), value);
+    return this.request('PUT', '/api/credentials', CredentialResult.binCodec(), body);
   }
   private async deleteCredential(id: string, expectedRevision: number): Promise<Ack> {
-    const body = Application.encode(DeleteCredentialRequest.jsonCodec(), new DeleteCredentialRequest(id, expectedRevision));
-    return Ack.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/credentials/delete', body));
+    const body = encodeUeba(DeleteCredentialRequest.binCodec(), new DeleteCredentialRequest(id, expectedRevision));
+    return this.request('POST', '/api/credentials/delete', Ack.binCodec(), body);
   }
   private async listRepositories(): Promise<RepositoriesResult> {
-    return RepositoriesResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/repositories', undefined));
+    return this.request('GET', '/api/repositories', RepositoriesResult.binCodec());
   }
   private async saveRepository(value: SaveRepositoryRequest): Promise<RepositoryResult> {
-    const body = Application.encode(SaveRepositoryRequest.jsonCodec(), value);
-    return RepositoryResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('PUT', '/api/repositories', body));
+    const body = encodeUeba(SaveRepositoryRequest.binCodec(), value);
+    return this.request('PUT', '/api/repositories', RepositoryResult.binCodec(), body);
   }
   private async deleteRepository(id: string, expectedRevision: number): Promise<Ack> {
-    const body = Application.encode(DeleteRepositoryRequest.jsonCodec(), new DeleteRepositoryRequest(id, expectedRevision));
-    return Ack.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/repositories/delete', body));
+    const body = encodeUeba(DeleteRepositoryRequest.binCodec(), new DeleteRepositoryRequest(id, expectedRevision));
+    return this.request('POST', '/api/repositories/delete', Ack.binCodec(), body);
   }
   private async setGrant(value: SetGrantRequest): Promise<RepositoryResult> {
-    const body = Application.encode(SetGrantRequest.jsonCodec(), value);
-    return RepositoryResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/grants', body));
+    const body = encodeUeba(SetGrantRequest.binCodec(), value);
+    return this.request('POST', '/api/grants', RepositoryResult.binCodec(), body);
   }
   private async listRites(repositoryId: string): Promise<RitesResult> {
     const path = `/api/repositories/${encodeURIComponent(repositoryId)}/rites`;
-    return RitesResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', path, undefined));
+    return this.request('GET', path, RitesResult.binCodec());
   }
   private async saveRite(value: SaveRiteRequest): Promise<RiteResult> {
-    const body = Application.encode(SaveRiteRequest.jsonCodec(), value);
-    return RiteResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('PUT', '/api/rites', body));
+    const body = encodeUeba(SaveRiteRequest.binCodec(), value);
+    return this.request('PUT', '/api/rites', RiteResult.binCodec(), body);
   }
   private async deleteRite(repositoryId: string, id: string, expectedRevision: number): Promise<Ack> {
-    const body = Application.encode(DeleteRiteRequest.jsonCodec(), new DeleteRiteRequest(repositoryId, id, expectedRevision));
-    return Ack.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/rites/delete', body));
+    const body = encodeUeba(DeleteRiteRequest.binCodec(), new DeleteRiteRequest(repositoryId, id, expectedRevision));
+    return this.request('POST', '/api/rites/delete', Ack.binCodec(), body);
   }
   private async listModels(): Promise<ModelsResult> {
-    return ModelsResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/models', undefined));
+    return this.request('GET', '/api/models', ModelsResult.binCodec());
   }
   private async listOAuthClients(): Promise<OAuthClientsResult> {
-    return OAuthClientsResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/oauth-clients', undefined));
+    return this.request('GET', '/api/oauth-clients', OAuthClientsResult.binCodec());
   }
   private async listUsers(): Promise<UsersResult> {
-    return UsersResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/users', undefined));
+    return this.request('GET', '/api/users', UsersResult.binCodec());
   }
   private async getStatus(): Promise<StatusInfo> {
-    return StatusInfo.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', '/api/status', undefined));
+    return this.request('GET', '/api/status', StatusInfo.binCodec());
   }
   private async startRun(value: ManualRunRequest): Promise<RunResult> {
-    const body = Application.encode(ManualRunRequest.jsonCodec(), value);
-    return RunResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('POST', '/api/runs', body));
+    const body = encodeUeba(ManualRunRequest.binCodec(), value);
+    return this.request('POST', '/api/runs', RunResult.binCodec(), body);
   }
   private async getRun(id: string): Promise<RunResult> {
     const path = `/api/runs/${encodeURIComponent(id)}`;
-    return RunResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', path, undefined));
+    return this.request('GET', path, RunResult.binCodec());
   }
   private async listRuns(repositoryId: string, riteId: string): Promise<RunsResult> {
     const path = `/api/repositories/${encodeURIComponent(repositoryId)}/rites/${encodeURIComponent(riteId)}/runs`;
-    return RunsResult.jsonCodec().decode(BaboonCodecContext.Default, await this.request('GET', path, undefined));
+    return this.request('GET', path, RunsResult.binCodec());
   }
 
   // ----- Session state transitions ------------------------------------------

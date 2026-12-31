@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeList
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package ontology.api {
   final case class PresentationManifest(
@@ -26,6 +28,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[PresentationManifest] = PresentationManifest_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[PresentationManifest] = PresentationManifest_UEBACodec.instance
   }
   
   object PresentationManifest_JsonCodec extends BaboonJsonCodec.BaseGenerated[PresentationManifest, BaboonJsonCodec[PresentationManifest]] {
@@ -63,5 +66,110 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[PresentationManifest]] = Lazy(PresentationManifest_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[PresentationManifest]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[PresentationManifest] = LazyInstance.value
+  }
+  
+  
+  object PresentationManifest_UEBACodec extends BaboonBinCodec.BaseGenerated[PresentationManifest, BaboonBinCodec[PresentationManifest]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: PresentationManifest): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // choices: #lst[ontology.api/:#PresentedSelection]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.choices.size)
+              value.choices.foreach {
+                i =>
+                  PresentedSelection_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // adoptionTargets: #lst[ontology.api/:#Ref]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.adoptionTargets.size)
+              value.adoptionTargets.foreach {
+                i =>
+                  Ref_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeInt(value.choices.size)
+        value.choices.foreach {
+          i =>
+            PresentedSelection_UEBACodec.instance.encode(ctx, writer, i)
+        }
+        writer.writeInt(value.adoptionTargets.size)
+        value.adoptionTargets.foreach {
+          i =>
+            Ref_UEBACodec.instance.encode(ctx, writer, i)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, PresentationManifest] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          PresentationManifest(
+            choices = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => PresentedSelection_UEBACodec.instance.decode(ctx, wire).toTry.get).toList,
+            adoptionTargets = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => Ref_UEBACodec.instance.decode(ctx, wire).toTry.get).toList
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // choices: #lst[ontology.api/:#PresentedSelection]
+      // adoptionTargets: #lst[ontology.api/:#Ref]
+      2
+    }
+  
+    def baboonDomainVersion: String = PresentationManifest.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = PresentationManifest.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = PresentationManifest.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[PresentationManifest]] = Lazy(PresentationManifest_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[PresentationManifest]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[PresentationManifest] = LazyInstance.value
   }
 }

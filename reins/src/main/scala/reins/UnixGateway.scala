@@ -1,13 +1,12 @@
 package reins
 
-import io.circe.{Json, parser}
 import izumi.functional.bio.{BlockingIO2, Error2, F}
-import reins.api.{NetworkFailure, NetworkRequest, NetworkState, NetworkStatus}
+import ponygirls.wire.Ueba
+import reins.api.{GatewayReply, GatewayRequest, NetworkFailure, NetworkRequest, NetworkState, NetworkStatus}
 
 import java.net.{StandardProtocolFamily, UnixDomainSocketAddress}
 import java.nio.ByteBuffer
 import java.nio.channels.{SelectionKey, Selector, SocketChannel}
-import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import scala.concurrent.duration.*
@@ -20,23 +19,18 @@ final case class GatewayConfig(socket: String)
 final class UnixGateway[F[+_, +_]: Error2](config: GatewayConfig, blocking: BlockingIO2[F]) extends Gateway[F] {
   private val path = Path.of(config.socket)
   private val deadline = 5.seconds
+  private val maxRequestBytes = 8192
   private val maxReplyBytes = 4096
 
   def exchange(owner: Owner, request: NetworkRequest): F[NetworkError, NetworkStatus] = {
-    val (operation, key) = request match {
-      case NetworkRequest.Status() => ("status", "")
-      case NetworkRequest.Connect(authKey) => ("connect", authKey)
-      case NetworkRequest.Disconnect() => ("disconnect", "")
-    }
-    val line = Json.obj("operation" -> Json.fromString(operation), "owner" -> Json.fromString(owner.actor), "authKey" -> Json.fromString(key)).noSpaces
     val lost = if (request == NetworkRequest.Status()) NetworkError.Unavailable else NetworkError.Uncertain
-    blocking.syncBlocking(call(line + "\n")).leftMap(_ => lost).flatMap { reply =>
+    blocking.syncBlocking(call(Ueba.encode(GatewayRequest.codecUeba, GatewayRequest(owner.actor, request)))).leftMap(_ => lost).flatMap { reply =>
       F.fromEither(reply.flatMap(UnixGateway.decode).getOrElse(Left(lost)))
     }
   }
 
-  private def call(request: String): Option[String] = {
-    if (!path.isAbsolute || !Files.isDirectory(path.getParent, LinkOption.NOFOLLOW_LINKS) ||
+  private def call(request: Array[Byte]): Option[Array[Byte]] = {
+    if (request.length > maxRequestBytes || !path.isAbsolute || !Files.isDirectory(path.getParent, LinkOption.NOFOLLOW_LINKS) ||
       Files.getPosixFilePermissions(path.getParent) != PosixFilePermissions.fromString("rwx------") ||
       Files.isSymbolicLink(path) || Files.getOwner(path) != Files.getOwner(path.getParent)) None
     else Using.resource(SocketChannel.open(StandardProtocolFamily.UNIX)) { socket =>
@@ -51,17 +45,16 @@ final class UnixGateway[F[+_, +_]: Error2](config: GatewayConfig, blocking: Bloc
           left > 0 && selector.select(math.max(1L, left.nanos.toMillis)) > 0
         }
         val connected = socket.connect(UnixDomainSocketAddress.of(path)) || (ready(SelectionKey.OP_CONNECT) && socket.finishConnect())
-        val output = UTF_8.encode(request)
+        val output = ByteBuffer.wrap(request)
         while (connected && output.hasRemaining && ready(SelectionKey.OP_WRITE)) socket.write(output)
         if (output.hasRemaining) None
         else {
-          val reply = ByteBuffer.allocate(maxReplyBytes)
+          // EOF delimits each direction; never accept a reply prefix on timeout or overflow.
+          socket.shutdownOutput()
+          val reply = ByteBuffer.allocate(maxReplyBytes + 1)
           var end = false
-          while (reply.hasRemaining && !end && ready(SelectionKey.OP_READ)) {
-            val count = socket.read(reply)
-            end = count < 0 || (count > 0 && reply.get(reply.position() - 1) == '\n'.toByte)
-          }
-          Option.when(end && reply.position() > 0 && reply.get(reply.position() - 1) == '\n'.toByte)(UTF_8.newDecoder().decode(reply.flip()).toString)
+          while (reply.hasRemaining && !end && ready(SelectionKey.OP_READ)) end = socket.read(reply) < 0
+          Option.when(end)(java.util.Arrays.copyOf(reply.array(), reply.position()))
         }
       }
     }
@@ -78,30 +71,16 @@ object UnixGateway {
   )
   private val detailShape = "[ -~]{1,200}"
 
-  /** One reply line. None: not a reply this server accepts. A reason it does not know, as from a newer
-    * gateway, leaves the failure unexplained; the status itself stands. */
-  private[reins] def decode(line: String): Option[Either[NetworkError, NetworkStatus]] = parser.parse(line).toOption.flatMap { json =>
-    val cursor = json.hcursor
-    cursor.get[String]("error").toOption match {
-      case Some("invalid") => Some(Left(NetworkError.Invalid))
-      case Some("conflict") => Some(Left(NetworkError.Conflict))
-      case Some("unavailable") => Some(Left(NetworkError.Unavailable))
-      case Some(_) => None
-      case None => for {
-        state <- cursor.get[String]("state").toOption.flatMap {
-          case "off" => Some(NetworkState.Off)
-          case "connecting" => Some(NetworkState.Connecting)
-          case "online" => Some(NetworkState.Online)
-          case "failed" => Some(NetworkState.Failed)
-          case _ => None
-        }
-        url <- cursor.get[String]("url").toOption
-        if (if (state == NetworkState.Online) url.matches("https://[a-zA-Z0-9.-]+") else url.isEmpty)
-        failure = if (state == NetworkState.Failed) cursor.get[String]("reason").toOption.flatMap(failures.get) else None
-        words = cursor.downField("detail")
-        detail <- (if (!failure.contains(NetworkFailure.Refused) || words.failed) Some(None)
-          else words.as[String].toOption.filter(_.matches(detailShape)).map(Some(_))): Option[Option[String]]
-      } yield Right(NetworkStatus(state, url, failure, detail))
+  /** Unknown reason codes leave the failure unexplained, not the status itself. */
+  private[reins] def decode(bytes: Array[Byte]): Option[Either[NetworkError, NetworkStatus]] =
+    Ueba.decode(GatewayReply.codecUeba, bytes).toOption.flatMap {
+      case GatewayReply.Invalid() => Some(Left(NetworkError.Invalid))
+      case GatewayReply.Conflict() => Some(Left(NetworkError.Conflict))
+      case GatewayReply.Unavailable() => Some(Left(NetworkError.Unavailable))
+      case GatewayReply.Status(state, url, reason, words) =>
+        val validUrl = if (state == NetworkState.Online) url.matches("https://[a-zA-Z0-9.-]+") else url.isEmpty
+        val failure = if (state == NetworkState.Failed) reason.flatMap(failures.get) else None
+        val detail = if (failure.contains(NetworkFailure.Refused)) words else None
+        Option.when(validUrl && detail.forall(_.matches(detailShape)))(Right(NetworkStatus(state, url, failure, detail)))
     }
-  }
 }

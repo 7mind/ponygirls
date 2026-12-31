@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package chronicle.api {
   sealed trait ActivityClaimOrder
@@ -55,5 +55,49 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ActivityClaimOrder]] = Lazy(ActivityClaimOrder_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ActivityClaimOrder]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ActivityClaimOrder] = LazyInstance.value
+  }
+  
+  
+  object ActivityClaimOrder_UEBACodec extends BaboonBinCodec.Base[ActivityClaimOrder, BaboonBinCodec[ActivityClaimOrder]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ActivityClaimOrder): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ActivityClaimOrder.SourceId => writer.writeByte(0)
+        case ActivityClaimOrder.Waiting => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ActivityClaimOrder] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ActivityClaimOrder.SourceId)
+        case 1 => Right(ActivityClaimOrder.Waiting)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ActivityClaimOrder: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.9.0"
+    
+    def baboonDomainIdentifier: String = "chronicle.api"
+    
+    def baboonTypeIdentifier: String = "chronicle.api/:#ActivityClaimOrder"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ActivityClaimOrder]] = Lazy(ActivityClaimOrder_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ActivityClaimOrder]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ActivityClaimOrder] = LazyInstance.value
   }
 }

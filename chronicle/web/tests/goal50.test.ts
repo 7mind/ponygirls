@@ -6,6 +6,7 @@ import { validateMutationResult } from '../src/mutations.ts';
 import { RequestFailure } from '../src/transport/types.ts';
 import { validatePassages, validatePassageSpans } from '../src/passages.ts';
 import { appendMcpPage, traceItems } from '../src/mcp-trace.ts';
+import { encodeUeba, Failure, Result_McpTestRun, ServerEnvelope } from '../src/api.ts';
 import { validateModelUsage } from '../src/model-usage.ts';
 const ID = '00000000-0000-4000-8000-000000000001', OTHER = '00000000-0000-4000-8000-000000000002', NOW = '2026-10-26T12:00:00Z';
 const limits = new McpTestLimits(4, 8, 16384, 65536, 131072, 524288, 1048576, 256, 49152, 900, 600);
@@ -109,8 +110,32 @@ test('BA specified: completed-call usage retains bigints, unknown versus zero ve
 });
 
 test('BA regression: MCP exact encoded page budgets and malformed scalar parts fail closed', () => {
-  const item = event(1, new McpTestItem_Response(0, 1, 'literal'));
-  assert.throws(() => appendMcpPage([], snapshot([item], false, McpTestState.Complete).with({ lastSequence: 1n }), ID, OTHER, limits.with({ pageBytes: 1 })), /page.*limit/i);
+  const item = event(1, new McpTestItem_Response(0, 1, 'literal 猫🦄\n'));
+  const page = snapshot([item], false, McpTestState.Complete).with({ lastSequence: 1n });
+  const bytes = encodeUeba(ServerEnvelope.binCodec(), new ServerEnvelope(ID, new Result_McpTestRun(page))).byteLength;
+  assert.deepEqual(appendMcpPage([], page, ID, OTHER, limits.with({ pageBytes: bytes })), [item]);
+  for (const pageBytes of [1, bytes - 1]) assert.throws(() => appendMcpPage([], page, ID, OTHER, limits.with({ pageBytes })), /page.*limit/i);
+});
+test('BG regression: a paged MCP trace costs its one-event capture frames, not escaped JSON or later page metadata', () => {
+  const text = JSON.stringify({ result: '"\\猫'.repeat(1000) });
+  const call = event(1, new McpTestItem_ToolCall('call', 'read', 0, 1, '{}'));
+  const capturedAt = '2026-10-26T12:00:01.123456789Z';
+  const result = [text.slice(0, 2000), text.slice(2000)].map((part, index) =>
+    new McpTestEvent(BigInt(index + 2), capturedAt, new McpTestItem_ToolResult('call', index, 2, part)));
+  // Capture frames have no failure and carry the time of the capture, not of a later read.
+  const captureBytes = [call, ...result].map(item => {
+    const captured = new McpTestSnapshot(ID, OTHER, McpTestState.Running, item.observedAt, [item], item.sequence - 1n, false, undefined);
+    return encodeUeba(ServerEnvelope.binCodec(), new ServerEnvelope(ID, new Result_McpTestRun(captured))).byteLength;
+  });
+  const maximumTraceBytes = captureBytes.reduce((a, b) => a + b, 0), exact = limits.with({ maximumTraceBytes });
+  const previous = appendMcpPage([], snapshot([call], true, McpTestState.Running).with({ lastSequence: 3n }), ID, OTHER, exact);
+  const terminal = snapshot(result, false, McpTestState.Failed).with({ observedAt: '2026-10-26T12:00:02Z', lastSequence: 3n, failure: new Failure('failed', 'after capture') });
+  const full = appendMcpPage(previous, terminal, ID, OTHER, exact);
+  assert.equal(traceItems(full)[1]!.text, text);
+  assert.throws(() => appendMcpPage(previous, terminal, ID, OTHER, exact.with({ maximumTraceBytes: maximumTraceBytes - 1 })), /trace.*limit/i);
+  assert.throws(() => appendMcpPage(previous, terminal, ID, OTHER, exact.with({ maximumEvents: full.length - 1 })), /trace.*limit/i);
+  // A later poll with no new events does not consume any trace budget.
+  assert.deepEqual(appendMcpPage(full, terminal.with({ events: [] }), ID, OTHER, exact), full);
 });
 test('BA regression: MCP part text cannot hide unpaired scalars behind JSON escaping', () => {
   assert.throws(() => appendMcpPage([], snapshot([event(1, new McpTestItem_Response(0, 1, '\ud800'))], false, McpTestState.Complete), ID, OTHER, limits), /surrogate/);

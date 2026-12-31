@@ -225,7 +225,7 @@ function Inspector({ client, scope, trail, inspect, back, close }: { client: Api
   const load = useCallback((cursor?: string, generation?: bigint) => {
     if (targetId === undefined || targetRevision === undefined) return;
     return result.run(async signal => {
-      const value = await client.post('read', new C.ReadRequest(scope, C.ReadView.History, [new C.Ref(targetId, targetRevision)], cursor, 1), C.ReadRequest.jsonCodec(), C.ReadResult.jsonCodec(), signal);
+      const value = await client.post('read', new C.ReadRequest(scope, C.ReadView.History, [new C.Ref(targetId, targetRevision)], cursor, 1), C.ReadRequest, C.ReadResult, signal);
       if (value.scope !== scope) throw new Error('The inspection response belongs to another scope.');
       if (generation !== undefined && value.generation !== generation) throw new Error('The graph generation changed between inspection pages. Reload this exact reference; pages have not been combined.');
       return value;
@@ -254,11 +254,11 @@ function Browser({ client, scope, mode, search, selection, locked, canReview, in
       let next: Page;
       const pageLimit = await client.pageLimit(24, signal);
       if (mode === 'search') {
-        const value = await client.post('find', new C.FindRequest(scope, search.kind, search.query, cursor, pageLimit), C.FindRequest.jsonCodec(), C.FindResult.jsonCodec(), signal);
+        const value = await client.post('find', new C.FindRequest(scope, search.kind, search.query, cursor, pageLimit), C.FindRequest, C.FindResult, signal);
         if (value.scope !== scope) throw new Error('Search response scope mismatch.');
         next = { generation: value.generation, records: [], hits: value.items, cursor: value.cursor };
       } else {
-        const value = await client.post('read', new C.ReadRequest(scope, mode === 'history' ? C.ReadView.History : C.ReadView.Current, [], cursor, pageLimit), C.ReadRequest.jsonCodec(), C.ReadResult.jsonCodec(), signal);
+        const value = await client.post('read', new C.ReadRequest(scope, mode === 'history' ? C.ReadView.History : C.ReadView.Current, [], cursor, pageLimit), C.ReadRequest, C.ReadResult, signal);
         if (value.scope !== scope) throw new Error('Record response scope mismatch.');
         next = { generation: value.generation, records: value.records, hits: [], cursor: value.cursor };
       }
@@ -343,7 +343,7 @@ function SourcesPane({ client, scope, inspect }: { client: ApiClient; scope: str
   const sources = useLoad<C.SourceResult>();
   const [pageNumber, setPageNumber] = useState(1);
   const load = (after: bigint, frontier: bigint | undefined, number: number) => sources.run(async signal => {
-    const value = await client.post('sources', new C.SourceRequest(scope, after, 24), C.SourceRequest.jsonCodec(), C.SourceResult.jsonCodec(), signal);
+    const value = await client.post('sources', new C.SourceRequest(scope, after, 24), C.SourceRequest, C.SourceResult, signal);
     if (value.scope !== scope) throw new Error('Captured-source response scope mismatch.');
     if (frontier !== undefined && value.frontier !== frontier) throw new Error('The captured-source frontier changed between pages. Reload the first source page; results have not been combined.');
     return value;
@@ -371,7 +371,7 @@ function JudgmentsPane({ client, scope }: { client: ApiClient; scope: string }) 
   const judgments = useLoad<C.JudgmentsResult>();
   return <section className='panel' aria-labelledby='judgments-heading'>
     <div className='toolbar spread'><h2 id='judgments-heading'>Recorded Human judgments</h2><button type='button' disabled={judgments.pending} onClick={() => void judgments.run(async signal => {
-      const result = await client.post('judgments', new C.ScopeRequest(scope), C.ScopeRequest.jsonCodec(), C.JudgmentsResult.jsonCodec(), signal);
+      const result = await client.post('judgments', new C.ScopeRequest(scope), C.ScopeRequest, C.JudgmentsResult, signal);
       if (result.items.some(item => item.scope !== scope)) throw new Error('Judgment history scope mismatch.');
       return result;
     }, undefined, true)}>Load / refresh judgments</button></div>
@@ -418,7 +418,7 @@ function Workspace({ client, identity, scope, newRequestId, onDirty }: AppProps 
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
   const refreshStatus = useCallback(() => status.run(async signal => {
-    const value = await client.post('status', new C.ScopeRequest(scope), C.ScopeRequest.jsonCodec(), C.CurationStatus.jsonCodec(), signal);
+    const value = await client.post('status', new C.ScopeRequest(scope), C.ScopeRequest, C.CurationStatus, signal);
     if (value.scope !== scope) throw new Error('The status response did not match the selected scope.');
     return value;
   }, () => setStatusObservedAt(new Date().toISOString()), true), [client, scope, status.run]);
@@ -448,7 +448,7 @@ function Workspace({ client, identity, scope, newRequestId, onDirty }: AppProps 
     pinnedPresent.current = request;
     presenting.current = true;
     void presented.run(async signal => {
-      const value = await client.post('present', request, C.PresentRequest.jsonCodec(), C.Presentation.jsonCodec(), signal);
+      const value = await client.post('present', request, C.PresentRequest, C.Presentation, signal);
       if (value.payload.scope !== request.scope || value.payload.generation !== request.expectedGeneration || !sameRefs(value.payload.targets, request.targets) || value.owner.id !== identity.actor.id || value.owner.kind !== identity.actor.kind) throw new Error('The presentation did not match the pinned scope, generation, and exact targets. It cannot be judged.');
       return value;
     }, undefined, true).finally(() => { presenting.current = false; });
@@ -473,7 +473,7 @@ function Workspace({ client, identity, scope, newRequestId, onDirty }: AppProps 
     submitting.current = true;
     setDraftError(null);
     void judged.run(async signal => {
-      const value = await client.post('judge', immutableRequest, C.JudgmentRequest.jsonCodec(), C.Judgment.jsonCodec(), signal);
+      const value = await client.post('judge', immutableRequest, C.JudgmentRequest, C.Judgment, signal);
       if (value.scope !== immutableRequest.scope || value.requestId !== immutableRequest.requestId || value.presentationId !== immutableRequest.presentationId || refKey(value.presentationSource) !== refKey(retainedPresentation.reservedSourceRef) || actionKey(value.action) !== actionKey(immutableRequest.action) || value.rationale !== immutableRequest.rationale || value.actor.id !== identity.actor.id || value.actor.kind !== C.ActorKind.Human) throw new Error('The judgment acknowledgement did not match this request and authenticated Human. Keep the pinned request and retry it; do not create a replacement act.');
       return value;
     }, undefined, true).finally(() => { submitting.current = false; });
@@ -591,7 +591,7 @@ export default function App({ client, newRequestId }: AppProps) {
     setIdentity(value);
     setScope('');
   }, [client]);
-  const checkIdentity = useCallback(() => authentication.run(signal => client.get('whoami', C.Identity.jsonCodec(), signal), establish, false), [client, authentication.run, establish]);
+  const checkIdentity = useCallback(() => authentication.run(signal => client.get('whoami', C.Identity, signal), establish, false), [client, authentication.run, establish]);
   useEffect(() => {
     client.setActor(null);
     void checkIdentity();
@@ -599,7 +599,7 @@ export default function App({ client, newRequestId }: AppProps) {
   }, [client, checkIdentity, authentication.cancel]);
   useEffect(() => {
     if (!identity) return;
-    void scopes.run(signal => client.get('scopes', C.ScopesResult.jsonCodec(), signal), undefined, false);
+    void scopes.run(signal => client.get('scopes', C.ScopesResult, signal), undefined, false);
     return scopes.cancel;
   }, [client, identity, scopes.run, scopes.cancel]);
   const authenticate = (task: (signal: AbortSignal) => Promise<C.Identity>) => {
@@ -621,7 +621,7 @@ export default function App({ client, newRequestId }: AppProps) {
     setToken('');
     scopes.clear();
     void logout.run(async signal => {
-      const acknowledgement = await client.post('logout', new C.Ack(true), C.Ack.jsonCodec(), C.Ack.jsonCodec(), signal);
+      const acknowledgement = await client.post('logout', new C.Ack(true), C.Ack, C.Ack, signal);
       if (!acknowledgement.ok) throw new Error('Sign-out was not acknowledged. Retry sign-out.');
       return acknowledgement;
     }, () => {
@@ -641,9 +641,9 @@ export default function App({ client, newRequestId }: AppProps) {
     <main id='main' tabIndex={-1}>
       <RequestState job={authentication} label='Checking authenticated identity' />
       <RequestState job={logout} label='Signing out' />
-      {(!identity || restoring) && !logout.pending && <section className='panel login-panel' aria-labelledby='login-heading'><h2 id='login-heading'>{identity === null ? 'Connect your identity' : 'Restore original identity'}</h2><p>The server authenticates the actual actor. Enter a host-issued token, not a graph actor name.</p>{identity !== null && <p className='notice warning'>The review identity and any uncertain request are retained. The current session must be verified as {identity.actor.id}; no review is discarded or resubmitted by signing in.</p>}<form onSubmit={event => { event.preventDefault(); if (authentication.pending || !token) return; const submittedToken = token; setToken(''); logout.clear(); authenticate(async signal => (await client.post('login', new C.LoginRequest(submittedToken), C.LoginRequest.jsonCodec(), C.LoginResult.jsonCodec(), signal)).identity); }}><label>Host-issued token<input type='password' autoComplete='off' spellCheck={false} value={token} onChange={event => setToken(event.target.value)} required disabled={authentication.pending} /></label><div className='toolbar'><button type='submit' className='primary' disabled={authentication.pending || !token}>Sign in</button><button type='button' disabled={authentication.pending} onClick={() => authenticate(signal => client.get('whoami', C.Identity.jsonCodec(), signal))}>Check existing session</button></div></form><p className='fine-print'>The token is cleared from the form on submission. This client does not persist it.</p></section>}
+      {(!identity || restoring) && !logout.pending && <section className='panel login-panel' aria-labelledby='login-heading'><h2 id='login-heading'>{identity === null ? 'Connect your identity' : 'Restore original identity'}</h2><p>The server authenticates the actual actor. Enter a host-issued token, not a graph actor name.</p>{identity !== null && <p className='notice warning'>The review identity and any uncertain request are retained. The current session must be verified as {identity.actor.id}; no review is discarded or resubmitted by signing in.</p>}<form onSubmit={event => { event.preventDefault(); if (authentication.pending || !token) return; const submittedToken = token; setToken(''); logout.clear(); authenticate(async signal => (await client.post('login', new C.LoginRequest(submittedToken), C.LoginRequest, C.LoginResult, signal)).identity); }}><label>Host-issued token<input type='password' autoComplete='off' spellCheck={false} value={token} onChange={event => setToken(event.target.value)} required disabled={authentication.pending} /></label><div className='toolbar'><button type='submit' className='primary' disabled={authentication.pending || !token}>Sign in</button><button type='button' disabled={authentication.pending} onClick={() => authenticate(signal => client.get('whoami', C.Identity, signal))}>Check existing session</button></div></form><p className='fine-print'>The token is cleared from the form on submission. This client does not persist it.</p></section>}
       {identity && !logout.pending && <>
-        <section className='panel scope-picker' aria-labelledby='scope-heading'><div><h2 id='scope-heading'>Access namespace</h2><label>Authorized scope<select value={scope} disabled={dirty || scopes.pending} onChange={event => setScope(event.target.value)}><option value=''>Choose a scope</option>{scopes.data?.items.map(value => <option key={value.scope} value={value.scope}>{value.scope}</option>)}</select></label></div><button type='button' disabled={dirty || scopes.pending} onClick={() => void scopes.run(signal => client.get('scopes', C.ScopesResult.jsonCodec(), signal), undefined, true)}>Refresh scope list</button><RequestState job={scopes} label='Loading authorized scopes' />{dirty && <p className='fine-print'>Scope is locked to protect the selected review. Source inspection is still available.</p>}{scopes.data && !scopes.data.items.length && <p className='empty'>No accessible scopes were returned.</p>}</section>
+        <section className='panel scope-picker' aria-labelledby='scope-heading'><div><h2 id='scope-heading'>Access namespace</h2><label>Authorized scope<select value={scope} disabled={dirty || scopes.pending} onChange={event => setScope(event.target.value)}><option value=''>Choose a scope</option>{scopes.data?.items.map(value => <option key={value.scope} value={value.scope}>{value.scope}</option>)}</select></label></div><button type='button' disabled={dirty || scopes.pending} onClick={() => void scopes.run(signal => client.get('scopes', C.ScopesResult, signal), undefined, true)}>Refresh scope list</button><RequestState job={scopes} label='Loading authorized scopes' />{dirty && <p className='fine-print'>Scope is locked to protect the selected review. Source inspection is still available.</p>}{scopes.data && !scopes.data.items.length && <p className='empty'>No accessible scopes were returned.</p>}</section>
         {scope ? <Workspace key={`${identity.actor.id}:${scope}`} client={client} identity={identity} scope={scope} newRequestId={newRequestId} onDirty={setDirty} /> : <p className='empty'>Choose a scope to inspect records and prepare a review.</p>}
       </>}
     </main>

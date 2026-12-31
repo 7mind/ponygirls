@@ -106,7 +106,8 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
   }))
 
-  private final case class Reply(status: Int,body: String,headers: Vector[(String,String)]) {
+  private final case class Reply(status: Int,bytes: Array[Byte],headers: Vector[(String,String)],method: String,path: String) {
+    def body: String=UebaClient.project(path,method,status,bytes)
     def setCookies: Vector[String]=headers.collect { case (name,value) if name.equalsIgnoreCase("Set-Cookie") => value }
     def cookie: String=setCookies.head.takeWhile(_!=';')
     def secret: String=cookie.drop(cookie.indexOf('=')+1)
@@ -122,14 +123,25 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   }
   private final case class Fixture(config: Config,services: PostgresTestServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
     val authority: String=java.net.URI.create(config.allowedOrigin).getRawAuthority
-    /** Exactly `headers` beside the entity's length: no other `Content-Type`. */
+    private def run(request: Request[IO]): IO[Reply] = client.run(request).use(r => r.body.compile.to(Array).map(bytes =>
+      Reply(r.status.code,bytes,r.headers.headers.map(h => h.name.toString -> h.value).toVector,request.method.name,request.uri.path.renderString))).timeout(10.seconds)
+    /** Exactly `headers` beside the entity's length and UEBA Accept: no other `Content-Type`. */
     def send(method: Method,path: String,body: String,headers: List[(String,String)]): IO[Reply] = {
-      val entity=Request[IO](method,Uri.unsafeFromString(base+path)).withEntity(body)
-      val request=entity.withHeaders(Headers(entity.headers.headers.filterNot(_.name==CIString("Content-Type"))++headers.map((k,v) => Header.Raw(CIString(k),v))))
-      client.run(request).use(r => r.as[String].map(text => Reply(r.status.code,text,r.headers.headers.map(h => h.name.toString -> h.value).toVector))).timeout(10.seconds)
+      val bare=Request[IO](method,Uri.unsafeFromString(base+path))
+      val supplied=headers.map((k,v) => Header.Raw(CIString(k),v))
+      val request=if(UebaClient.domain(path)) {
+        val req=bare.withHeaders(Headers(supplied))
+        if(path=="/api/jobs/v1" || path=="/api/collector/progress") req.withEntity(Array.emptyByteArray).putHeaders(UebaClient.accept,UebaClient.content)
+        else UebaClient.request(req,body)
+      } else if(path.startsWith(root)) UebaClient.account(bare,body,headers)
+      else {
+        val entity=bare.withEntity(body)
+        entity.withHeaders(Headers(entity.headers.headers.filterNot(_.name==CIString("Content-Type"))++supplied))
+      }
+      run(request)
     }
     def browser(cookie: Option[String]): List[(String,String)] =
-      List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map("Cookie"->_)
+      List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->UebaClient.media)++cookie.map("Cookie"->_)
     def get(path: String,cookie: Option[String]): IO[Reply]=send(Method.GET,root+path,"",browser(cookie))
     def post(path: String,cookie: Option[String],actor: Option[String],body: String): IO[Reply] =
       send(Method.POST,root+path,body,browser(cookie)++actor.map(id => "X-Account-Actor"->AccountJson.actor(id)))
@@ -143,7 +155,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     def streamed(path: String,bytes: Array[Byte],headers: List[(String,String)]): IO[Reply] = {
       val request=Request[IO](Method.GET,Uri.unsafeFromString(base+root+path)).withBodyStream(fs2.Stream.emits(bytes.toSeq).covary[IO])
         .withHeaders(Headers((headers:+("Transfer-Encoding"->"chunked")).map((k,v) => Header.Raw(CIString(k),v))))
-      client.run(request).use(r => r.as[String].map(text => Reply(r.status.code,text,r.headers.headers.map(h => h.name.toString -> h.value).toVector))).timeout(10.seconds)
+      run(request.putHeaders(UebaClient.accept))
     }
     /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
     def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
@@ -212,10 +224,21 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   // ---- expectations, literally ----
   private def failureBody(code: String): String = s"""{"error":{"code":"$code","message":"${code.replace('-',' ')}"}}"""
   private def user(id: String): String = s"""{"id":"$id","login":"$id","displayName":"$id","actor":"${AccountJson.actor(id)}"}"""
-  private def length(body: String): String=body.getBytes(StandardCharsets.UTF_8).length.toString
-  /** The headers of an account answer in their order on the wire, each occurrence, without the server's `Date`. */
-  private def jsonHeaders(body: String,more: (String,String)*): Vector[(String,String)] =
-    Vector("Connection"->"keep-alive","Content-Length"->length(body),"Content-Type"->"application/json","Cache-Control"->"no-store")++more
+  private type ExpectedHeaders = Reply => Vector[(String,String)]
+  /** Assert the exact bytes of the fixture's JSON projection and all headers without the server's `Date`.
+    * Account cookies and retry delays are attached to the local answer before UEBA delivery. */
+  private def jsonHeaders(body: String,more: (String,String)*): ExpectedHeaders = reply => {
+    if(reply.path=="/mcp") Vector("Connection"->"keep-alive","Content-Length"->body.getBytes(StandardCharsets.UTF_8).length.toString,"Content-Type"->"application/json","Cache-Control"->"no-store")++more
+    else {
+      val bytes=ponygirls.auth.http4s.AccountWire.encodeResponse(reply.method,reply.path,reply.status,Wire.parse(body))
+      assert(reply.bytes.sameElements(bytes),"the account response bytes differ")
+      Vector("Connection"->"keep-alive","Content-Length"->bytes.length.toString,"Cache-Control"->"no-store")++more++Vector("Content-Type"->UebaClient.media)
+    }
+  }
+  private def binaryHeaders(bytes: Array[Byte],more: (String,String)*): ExpectedHeaders = reply => {
+    assert(reply.bytes.sameElements(bytes),"the domain response bytes differ")
+    Vector("Connection"->"keep-alive","Content-Length"->bytes.length.toString,"Content-Type"->UebaClient.media,"Cache-Control"->"no-store")++more
+  }
   /** 400 days in seconds, written out: the persistent cookie's lifetime. */
   private def setCookie(secret: String,secure: Boolean): String =
     s"${cookieName(secure)}=$secret; Max-Age=34560000; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
@@ -263,12 +286,14 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,?,?,'written by hand',now(),?::text[])",UUID.randomUUID().toString,owner,Wire.hash(secret),scopes.mkString("{",",","}"))
     secret
   }
-  private def exactly(reply: Reply,status: Int,body: String,headers: Vector[(String,String)],what: String): Unit = {
+  private def exactly(reply: Reply,status: Int,body: String,headers: ExpectedHeaders,what: String): Unit = {
     assert(reply.status==status,s"$what: the status differs")
-    assert(reply.body==body,s"$what: the body differs")
+    if(reply.path.startsWith(root) && status!=415) assert(Wire.parse(reply.body)==Wire.parse(body),s"$what: the decoded body differs")
+    else assert(reply.body==body,s"$what: the body differs")
     // Ember's server writes one `Date` first, the time of the answer.
     assert(reply.headers.headOption.exists(_._1=="Date") && reply.headers.count(_._1.equalsIgnoreCase("Date"))==1,s"$what: not exactly one Date, first")
-    assert(reply.headers.tail==headers,s"$what: the headers differ in name, value, order or number")
+    val expected=headers(reply)
+    assert(reply.headers.tail==expected,s"$what: the headers differ in name, value, order or number: ${reply.headers.tail.map(_._1)} vs ${expected.map(_._1)}")
   }
   private def lines(seen: Vector[Recorded],start: String): Vector[Recorded.Logged] =
     seen.collect { case line: Recorded.Logged if line.text.startsWith(start) => line }
@@ -325,7 +350,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         aRead <- f.get("",Some(a.cookie))
         bRead <- f.get("",Some(b.cookie))
         out <- f.post("/logout",Some(a.cookie),Some("a"),"{}")
-        legacy <- f.send(Method.POST,"/api/logout","{}",f.browser(Some(b.cookie)))
+        legacy <- f.send(Method.POST,"/api/logout","",f.browser(Some(b.cookie)))
         _ <- IO {
           val aBody=s"""{"user":${user("a")}}"""
           exactly(a,200,aBody,jsonHeaders(aBody,"Set-Cookie"->setCookie(a.secret,secure)),"account sign-in without the dispatcher")
@@ -333,7 +358,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
           exactly(aRead,200,accountRead("a"),jsonHeaders(accountRead("a"),"Set-Cookie"->setCookie(a.secret,secure)),"a's cookie")
           exactly(bRead,200,accountRead("b"),jsonHeaders(accountRead("b"),"Set-Cookie"->setCookie(b.secret,secure)),"b's cookie")
           exactly(out,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}""","Set-Cookie"->clearedCookie(secure)),"account sign-out")
-          exactly(legacy,200,"{}",jsonHeaders("{}","Set-Cookie"->clearedCookie(secure)),"legacy sign-out")
+          exactly(legacy,200,"{}",binaryHeaders(ponygirls.wire.Ueba.encode(api.LogoutAck.codecUeba,api.LogoutAck()),"Set-Cookie"->clearedCookie(secure)),"legacy sign-out")
         }
       } yield () }.unsafeRunSync()
     }
@@ -472,7 +497,9 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         working <- bearer("/mcp",whoami,beside)
         _ <- IO {
           val refusal="""{"code":"invalid","message":"invalid payload"}"""
-          (mcp++jobs++progress).foreach(reply => exactly(reply,400,refusal,jsonHeaders(refusal),"the resolution of a token with a scope that is none of Chronicle's"))
+          mcp.foreach(reply => exactly(reply,400,refusal,jsonHeaders(refusal),"the resolution of a token with a scope that is none of Chronicle's"))
+          val bytes=ponygirls.wire.Ueba.encode(api.Failure.codecUeba,Wire.decode(api.Failure.codecJson,Wire.parse(refusal)))
+          (jobs++progress).foreach(reply => exactly(reply,400,refusal,binaryHeaders(bytes),"an unrecognised token scope"))
           assertEquals(working.status,200,"the token beside them")
         }
       } yield ()
@@ -595,23 +622,55 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         ("a bearer beside the cookie",read("/profile",browser:+("Authorization"->"Bearer synthetic")),403,"forbidden"),
         ("a bearer alone",read("/profile",without("Cookie"):+("Authorization"->"Bearer synthetic")),403,"forbidden"),
         ("an indexing read with a bearer",read("/indexing",without("Cookie"):+("Authorization"->"Bearer synthetic")),403,"forbidden"),
-        ("a sign-in with a bearer",f.send(Method.POST,root+"/login","""{"login":"a","password":"synthetic"}""",List("Host"->f.authority,"Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Authorization"->"Bearer synthetic")),403,"forbidden"),
+        ("a sign-in with a bearer",f.send(Method.POST,root+"/login","""{"login":"a","password":"synthetic"}""",List("Host"->f.authority,"Origin"->f.config.allowedOrigin,"Content-Type"->UebaClient.media,"Authorization"->"Bearer synthetic")),403,"forbidden"),
         ("another port",read("/profile",without("Host"):+("Host"->"127.0.0.1:1")),403,"forbidden"),
         ("a Host with user information",read("/profile",without("Host"):+("Host"->s"user@${f.authority}")),403,"forbidden"),
         ("a write without Origin",change(without("Origin"):+actor),403,"forbidden"),
         ("a write from another origin",change(without("Origin"):+("Origin"->"http://127.0.0.1:1"):+actor),403,"forbidden"),
         ("a write without Content-Type",change(without("Content-Type"):+actor),400,"invalid"),
-        ("a write of another Content-Type",change(without("Content-Type"):+("Content-Type"->"text/plain"):+actor),400,"invalid"),
-        ("a write with two Content-Type headers",change(browser:+("Content-Type"->"application/json"):+actor),400,"invalid"),
+        ("a write of another Content-Type",change(without("Content-Type"):+("Content-Type"->"text/plain"):+actor),415,""),
+        ("a write with two Content-Type headers",change(browser:+("Content-Type"->UebaClient.media):+actor),400,"invalid"),
         ("a write beyond the account body bound",change(browser:+actor," "*(AccountJson.maxBodyBytes+1)),413,"too-large"),
         ("a write that is not JSON",change(browser:+actor,"{not json}"),400,"invalid"),
         ("a write without X-Account-Actor",change(browser),400,"invalid"),
         ("a write naming another actor",change(browser:+("X-Account-Actor"->AccountJson.actor("b"))),409,"conflict"),
         ("a read without a session",read("/profile",without("Cookie")),401,"unauthorized")
       ).traverse((what,reply,status,code) => reply.map(r => (what,r,status,code))).map { refusals =>
-        refusals.foreach((what,reply,status,code) => exactly(reply,status,failureBody(code),jsonHeaders(failureBody(code)),what))
+        refusals.foreach { (what,reply,status,code) =>
+          // With no entity Ember appends Content-Length: 0 after the refusal's own headers.
+          if(status==415) exactly(reply,status,"",_ => Vector("Connection"->"keep-alive","Cache-Control"->"no-store","Content-Length"->"0"),what)
+          else exactly(reply,status,failureBody(code),jsonHeaders(failureBody(code)),what)
+        }
       }
     } }.unsafeRunSync()
+  }
+
+  test("disabled account features report typed absence before authorization, including dashboard discovery and callback navigation") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f => for {
+      signedIn <- f.login("a","synthetic")
+      missing <- List(
+        f.get("/profile",Some(signedIn.cookie)),
+        f.get("/policy",None),
+        f.get("/admin/users",Some(signedIn.cookie)),
+        f.get("/admin/sign-in",None),
+        f.post("/signup",None,None,"{}"),
+        f.send(Method.GET,root+"/sso/disabled/callback?error=denied", "",List("Host"->f.authority))
+      ).traverse(f.observed)
+      stillSignedIn <- f.get("",Some(signedIn.cookie))
+      _ <- IO {
+        missing.foreach { (reply,seen) =>
+          assertEquals(reply.status,404,reply.path)
+          assertEquals(reply.headers.filter(_._1=="Content-Type").map(_._2),Vector(UebaClient.media),reply.path)
+          assertEquals(reply.headers.filter(_._1=="Cache-Control").map(_._2),Vector("no-store"),reply.path)
+          assertEquals(Wire.parse(reply.body),AccountJson.failure("not-found"),reply.path)
+          assertEquals(reply.setCookies,Vector.empty[String],reply.path)
+          assertEquals(work(seen),(0,0),reply.path)
+          security(seen,Vector.empty,reply.path)
+        }
+        assert(missing.last._1.headers.contains("Referrer-Policy"->"no-referrer"))
+        assertEquals(stillSignedIn.status,200)
+      }
+    } yield () }.unsafeRunSync()
   }
 
   test("cookie selection: a duplicate session cookie is refused on the account routes only, elsewhere the first is taken") {
@@ -640,7 +699,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     } yield () }.unsafeRunSync()
   }
 
-  test("the body rule per dispatched route: indexing reads refuse a body, other reads ignore it, writes need their JSON object") {
+  test("the body rule per dispatched route: indexing reads refuse a body, other reads ignore it, writes need their compact account DTO") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
       a <- f.login("a","synthetic")
       browser=f.browser(Some(a.cookie))
@@ -716,13 +775,8 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     val inbox=new LinkedBlockingQueue[Result]()
     val client=java.net.http.HttpClient.newHttpClient()
     try {
-      val listener=new java.net.http.WebSocket.Listener {
-        private val text=new java.lang.StringBuilder()
-        override def onText(ws: java.net.http.WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-          text.append(part)
-          if(last) { inbox.offer(Wire.decode(ServerEnvelope.codecJson,Wire.parse(text.toString)).result); text.setLength(0) }
-          ws.request(1); CompletableFuture.completedFuture(null)
-        }
+      val listener=new UebaClient.Listener {
+        def message(ws: java.net.http.WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(value.result); () }
         override def onClose(ws: java.net.http.WebSocket,code: Int,reason: String): CompletionStage[?] = {
           inbox.offer(Result.Error(chronicle.api.Failure("transport-closed",""))); CompletableFuture.completedFuture(null)
         }
@@ -730,7 +784,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       val ws=client.newWebSocketBuilder().header("Origin",f.config.allowedOrigin).header("Cookie",cookie)
         .buildAsync(java.net.URI.create(f.base.replace("http://","ws://")+"/api/ws"),listener).get(10,TimeUnit.SECONDS)
       try {
-        ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Hello(List(Wire.versions.current)))).noSpaces,true).get(10,TimeUnit.SECONDS)
+        UebaClient.send(ws,ClientEnvelope(UUID.randomUUID(),Operation.Hello(List(Wire.versions.current)))).get(10,TimeUnit.SECONDS)
         val answer=inbox.poll(10,TimeUnit.SECONDS)
         assert(answer!=null,"the WebSocket did not answer the Hello")
         answer

@@ -1,6 +1,6 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Ref, Ref_JsonCodec} from './Ref.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Ref, Ref_JsonCodec, Ref_UEBACodec} from './Ref.js'
 
 export type InheritanceAnchor = InheritanceAnchor_ReportedEpoch | InheritanceAnchor_ReportedParent
 
@@ -14,6 +14,9 @@ export const InheritanceAnchor = {
     BaboonAdtTypeIdentifier: 'ontology.api/:#InheritanceAnchor',
     jsonCodec(): InheritanceAnchor_JsonCodec {
         return InheritanceAnchor_JsonCodec.instance
+    },
+    binCodec(): InheritanceAnchor_UEBACodec {
+        return InheritanceAnchor_UEBACodec.instance
     }
 } as const
 
@@ -87,6 +90,9 @@ export class InheritanceAnchor_ReportedEpoch implements BaboonAdtMemberMeta, Bab
     public static jsonCodec(): InheritanceAnchor_ReportedEpoch_JsonCodec {
         return InheritanceAnchor_ReportedEpoch_JsonCodec.instance
     }
+    public static binCodec(): InheritanceAnchor_ReportedEpoch_UEBACodec {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.instance
+    }
 }
 
 export class InheritanceAnchor_ReportedEpoch_JsonCodec {
@@ -132,6 +138,79 @@ export class InheritanceAnchor_ReportedEpoch_JsonCodec {
     public static lazyInstance = new Lazy(() => new InheritanceAnchor_ReportedEpoch_JsonCodec())
     public static get instance(): InheritanceAnchor_ReportedEpoch_JsonCodec {
         return InheritanceAnchor_ReportedEpoch_JsonCodec.lazyInstance.value
+    }
+}
+
+export class InheritanceAnchor_ReportedEpoch_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: InheritanceAnchor_ReportedEpoch, writer: BaboonBinWriter): void {
+        if (this !== InheritanceAnchor_ReportedEpoch_UEBACodec.lazyInstance.value) {
+            InheritanceAnchor_ReportedEpoch_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.source, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.epoch);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.source, writer);
+            BinTools.writeUuid(writer, value.epoch);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): InheritanceAnchor_ReportedEpoch {
+        if (this !== InheritanceAnchor_ReportedEpoch_UEBACodec .lazyInstance.value) {
+            return InheritanceAnchor_ReportedEpoch_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const source = Ref_UEBACodec.instance.decode(ctx, reader);
+        const epoch = BinTools.readUuid(reader);
+        return new InheritanceAnchor_ReportedEpoch(
+            source,
+            epoch,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#InheritanceAnchor]#ReportedEpoch'
+    public baboonTypeIdentifier() {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#InheritanceAnchor'
+    public baboonAdtTypeIdentifier() {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new InheritanceAnchor_ReportedEpoch_UEBACodec())
+    public static get instance(): InheritanceAnchor_ReportedEpoch_UEBACodec {
+        return InheritanceAnchor_ReportedEpoch_UEBACodec.lazyInstance.value
     }
 }
 
@@ -205,6 +284,9 @@ export class InheritanceAnchor_ReportedParent implements BaboonAdtMemberMeta, Ba
     public static jsonCodec(): InheritanceAnchor_ReportedParent_JsonCodec {
         return InheritanceAnchor_ReportedParent_JsonCodec.instance
     }
+    public static binCodec(): InheritanceAnchor_ReportedParent_UEBACodec {
+        return InheritanceAnchor_ReportedParent_UEBACodec.instance
+    }
 }
 
 export class InheritanceAnchor_ReportedParent_JsonCodec {
@@ -250,6 +332,79 @@ export class InheritanceAnchor_ReportedParent_JsonCodec {
     public static lazyInstance = new Lazy(() => new InheritanceAnchor_ReportedParent_JsonCodec())
     public static get instance(): InheritanceAnchor_ReportedParent_JsonCodec {
         return InheritanceAnchor_ReportedParent_JsonCodec.lazyInstance.value
+    }
+}
+
+export class InheritanceAnchor_ReportedParent_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: InheritanceAnchor_ReportedParent, writer: BaboonBinWriter): void {
+        if (this !== InheritanceAnchor_ReportedParent_UEBACodec.lazyInstance.value) {
+            InheritanceAnchor_ReportedParent_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.source, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.epoch);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.source, writer);
+            BinTools.writeUuid(writer, value.epoch);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): InheritanceAnchor_ReportedParent {
+        if (this !== InheritanceAnchor_ReportedParent_UEBACodec .lazyInstance.value) {
+            return InheritanceAnchor_ReportedParent_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const source = Ref_UEBACodec.instance.decode(ctx, reader);
+        const epoch = BinTools.readUuid(reader);
+        return new InheritanceAnchor_ReportedParent(
+            source,
+            epoch,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return InheritanceAnchor_ReportedParent_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return InheritanceAnchor_ReportedParent_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#InheritanceAnchor]#ReportedParent'
+    public baboonTypeIdentifier() {
+        return InheritanceAnchor_ReportedParent_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#InheritanceAnchor'
+    public baboonAdtTypeIdentifier() {
+        return InheritanceAnchor_ReportedParent_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new InheritanceAnchor_ReportedParent_UEBACodec())
+    public static get instance(): InheritanceAnchor_ReportedParent_UEBACodec {
+        return InheritanceAnchor_ReportedParent_UEBACodec.lazyInstance.value
     }
 }
 
@@ -302,5 +457,60 @@ export class InheritanceAnchor_JsonCodec {
     public static lazyInstance = new Lazy(() => new InheritanceAnchor_JsonCodec())
     public static get instance(): InheritanceAnchor_JsonCodec {
         return InheritanceAnchor_JsonCodec.lazyInstance.value
+    }
+}
+
+export class InheritanceAnchor_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: InheritanceAnchor, writer: BaboonBinWriter): void {
+        if (this !== InheritanceAnchor_UEBACodec.lazyInstance.value) {
+            InheritanceAnchor_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof InheritanceAnchor_ReportedEpoch) {
+                BinTools.writeByte(writer, 0);
+                InheritanceAnchor_ReportedEpoch_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof InheritanceAnchor_ReportedParent) {
+                BinTools.writeByte(writer, 1);
+                InheritanceAnchor_ReportedParent_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): InheritanceAnchor {
+        if (this !== InheritanceAnchor_UEBACodec .lazyInstance.value) {
+            return InheritanceAnchor_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return InheritanceAnchor_ReportedEpoch_UEBACodec.instance.decode(ctx, reader)
+                case 1: return InheritanceAnchor_ReportedParent_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return InheritanceAnchor_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return InheritanceAnchor_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#InheritanceAnchor'
+    public baboonTypeIdentifier() {
+        return InheritanceAnchor_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#InheritanceAnchor'
+    public baboonAdtTypeIdentifier() {
+        return InheritanceAnchor_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new InheritanceAnchor_UEBACodec())
+    public static get instance(): InheritanceAnchor_UEBACodec {
+        return InheritanceAnchor_UEBACodec.lazyInstance.value
     }
 }

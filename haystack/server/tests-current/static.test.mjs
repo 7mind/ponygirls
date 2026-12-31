@@ -13,7 +13,7 @@ it("fixed account and models assets serve same-size timestamp-preserving updates
     await mkdir(config.webRoot);
   });
   try {
-    for (const name of ["account.js", "account-client.js", "account.css", "models.js", "models-client.js", "models.css"]) {
+    for (const name of ["account.js", "account-client.js", "account-ueba.js", "account.css", "models.js", "models-client.js", "models-ueba.js", "models.css"]) {
       const file = path.join(f.config.webRoot, name);
       await writeFile(file, "/* account v1 */\n");
       await utimes(file, timestamp, timestamp);

@@ -1,4 +1,12 @@
+import { BaboonCodecContext, decodeUeba, encodeUeba, type BaboonBinCodec, type BaboonJsonCodec } from '../../generated/typescript/BaboonSharedRuntime.js';
 import type { WireNode, WirePlan } from './wire-plan.js';
+
+// Pass the generated DTO class so the binary codec and the local validation
+// projection always refer to the same type.
+export interface Message<T> {
+  binCodec(): BaboonBinCodec<T>;
+  jsonCodec(): BaboonJsonCodec<T> & WireCodecIdentity;
+}
 
 export interface WireCodecIdentity {
   baboonTypeIdentifier(): string;
@@ -33,6 +41,19 @@ export class WireValidation {
     this.components = new Map(plan.registry.map(entry => [entry.typeId, entry.component]));
     required(this.components.size === plan.registry.length);
     for (const entry of plan.registry) required(entry.domain === plan.domain && entry.version === plan.version && Object.hasOwn(plan.nodes, entry.component));
+  }
+  project<T>(message: Message<T>, value: T): unknown {
+    const codec = message.jsonCodec();
+    return this.normalize(codec, codec.encode(BaboonCodecContext.Default, value));
+  }
+  encode<T>(message: Message<T>, value: T): Uint8Array<ArrayBuffer> {
+    this.project(message, value);
+    return encodeUeba(message.binCodec(), value);
+  }
+  decode<T>(message: Message<T>, bytes: Uint8Array): T {
+    const value = decodeUeba(message.binCodec(), bytes);
+    this.project(message, value);
+    return value;
   }
   normalize(codec: WireCodecIdentity, value: unknown): unknown {
     required(codec.baboonDomainIdentifier() === this.plan.domain && codec.baboonDomainVersion() === this.plan.version);
@@ -72,7 +93,7 @@ export class WireValidation {
         return Object.fromEntries([[tag, this.walk({ kind: 'ref', component }, input[tag], depth + 1, new Set())]]);
       }
       case 'enum': required(typeof value === 'string' && node.values.includes(value)); return value;
-      case 'string': required(typeof value === 'string'); return value;
+      case 'string': required(typeof value === 'string' && !value.includes('\0')); return value;
       case 'boolean': required(typeof value === 'boolean'); return value;
       case 'uuid': required(typeof value === 'string' && UUID_TEXT.test(value)); return value;
       case 'i32': required(typeof value === 'number' && Number.isInteger(value) && value >= MIN_I32 && value <= MAX_I32); return value;

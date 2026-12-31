@@ -11,7 +11,8 @@ import { isDeepStrictEqual } from "node:util";
 import { test } from "node:test";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { Api } from "../src/api.ts";
-import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
+import { decodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
 import { LIVE_TIMING } from "../src/live.ts";
 import { Workspace, WORKSPACE_TIMING, type WorkspaceEnd, type WorkspaceSnapshot } from "../src/workspace.ts";
@@ -452,7 +453,7 @@ test("a privileged page answered after the switch went off is not applied; the o
     await until(opened.changes, () => ordinary(opened).length === 3, "the room");
     for (const way of ["held before it is sent", "answered and held"] as const) {
       // Only the reads made with the switch are held.
-      if (way === "held before it is sent") gate.holdWhere("/api/v1/history", (body) => (JSON.parse(body) as { othersDirect: boolean }).othersDirect);
+      if (way === "held before it is sent") gate.holdWhere("/api/v1/history", (body) => decodeUeba(HistoryRequest.binCodec(), body).othersDirect);
       else gate.holdAnswers("/api/v1/history");
       opened.workspace.setOthersDirect(true);
       await gate.arrived("/api/v1/history");

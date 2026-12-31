@@ -111,10 +111,9 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
   private val client = HttpClient.newHttpClient()
   private def ask(port: Int, method: String, path: String, body: Option[Json], headers: (String, String)*): (Int, String, String) = {
     val builder = HttpRequest.newBuilder(java.net.URI.create(s"http://127.0.0.1:$port$path")).header("Origin", s"http://127.0.0.1:$port")
-      .header("Content-Type", "application/json")
     headers.foreach((key, value) => builder.header(key, value))
-    val request = builder.method(method, body.fold(HttpRequest.BodyPublishers.noBody())(j => HttpRequest.BodyPublishers.ofString(j.noSpaces))).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString(UTF_8))
+    val request = if(method=="POST") chronicle.UebaClient.post(builder,path,body.map(_.noSpaces)).build() else builder.GET().build()
+    val answer = client.send(request, chronicle.UebaClient.handler(path,method))
     (answer.statusCode, answer.body, answer.headers.firstValue("Set-Cookie").orElse("").takeWhile(_ != ';'))
   }
   private def login(port: Int): String = {

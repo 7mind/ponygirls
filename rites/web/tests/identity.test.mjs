@@ -121,7 +121,7 @@ export async function run(env, counts) {
     }
   });
 
-  await check(counts, 'every UI mutation carries X-Rites-User and Content-Type application/json', async () => {
+  await check(counts, 'all UI requests opt into UEBA and mutations pin the user and declare body types', async () => {
     fixture.reset(); // single-user flow: no earlier checks' mismatches
     const { page, close } = await scene(browser, origin, { user: 'alice' });
     try {
@@ -151,11 +151,15 @@ export async function run(env, counts) {
       await page.getByRole('button', { name: 'Sign out', exact: true }).click();
       await page.getByRole('heading', { name: 'Sign in to Rites', exact: true }).waitFor();
 
+      for (const call of fixture.db.calls) {
+        assert.equal(call.accept, 'application/x-baboon-ueba', `${call.method} ${call.path} must opt into UEBA`);
+        const expectedType = call.method === 'GET' || call.path === '/api/logout' ? null : 'application/x-baboon-ueba';
+        assert.equal(call.contentType, expectedType, `${call.method} ${call.path} body media mismatch`);
+      }
       const mutations = fixture.db.calls.filter(c => c.method !== 'GET' && c.path !== '/api/login');
       assert.ok(mutations.length >= 3, 'expected credential save, manual run and logout mutations');
       for (const call of mutations) {
         assert.equal(call.xRitesUser, 'user-alice', `${call.method} ${call.path} must pin the signed-in user`);
-        assert.equal(call.contentType, 'application/json', `${call.method} ${call.path} must declare application/json`);
       }
       assert.deepEqual(fixture.db.contractViolations, [], 'no UI-side contract breaches');
       assert.deepEqual(fixture.db.identityMismatches, [], 'no identity mismatches in a single-user flow');

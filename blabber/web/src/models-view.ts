@@ -10,6 +10,7 @@
  * not "no such operation". Without it a server that takes the request and never answers would leave the page without
  * the entry and the outlet for as long as it stays open.
  */
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import type { Clock } from "./workspace.ts";
 
@@ -20,7 +21,7 @@ export async function readModelsView(fetcher: typeof fetch, clock: Clock): Promi
   const deadline = new AbortController();
   const timer = clock.setTimeout(() => deadline.abort(), MODELS_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetcher(MODELS_PATH, { headers: { Accept: "application/json" }, credentials: "same-origin", cache: "no-store", signal: deadline.signal });
+    const response = await fetcher(MODELS_PATH, { headers: { Accept: UEBA_MEDIA_TYPE }, credentials: "same-origin", cache: "no-store", signal: deadline.signal });
     return response.status !== NO_SUCH_OPERATION;
   } catch { return true; } finally { clock.clearTimeout(timer); }
 }

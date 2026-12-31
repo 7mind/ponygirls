@@ -10,9 +10,11 @@ import { HttpIngester, endpointURL, UploadError, encodeSnapshot, sourceIdentity,
 import { loadConfig } from '../src/config.ts';
 import { parseTranscript } from '../src/parsers.ts';
 import { privacyPolicy } from '../src/privacy.ts';
-import { IngestReceipt, IngestReceipt_JsonCodec } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
-import { IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { HttpUploader } from '../src/uploads.ts';
+import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
+import { IngestRequest, IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { UploadLimits } from '../../generated/typescript/chronicle/api/UploadLimits.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 import { hash } from '../src/domain.ts';
 
 async function harness(handler: (req: IncomingMessage, res: ServerResponse) => void) {
@@ -23,20 +25,30 @@ async function harness(handler: (req: IncomingMessage, res: ServerResponse) => v
   return { config, tokenFile, close: async () => { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error))); rmSync(directory, { recursive: true }); } };
 }
 
-test('GoodCommunication generated JSON boundary, UTF8/file digests and runtime token rotation', async () => {
-  const requestId = randomUUID(); const received: string[] = []; const tokens: (string | undefined)[] = [];
-  const h = await harness((req, res) => {
-    tokens.push(req.headers.authorization); let body = ''; req.setEncoding('utf8'); req.on('data', (part: string) => { body += part; });
-    req.on('end', () => { received.push(body); const receipt = new IngestReceipt(requestId, randomUUID(), 1, randomUUID()); res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(IngestReceipt_JsonCodec.instance.encode(BaboonCodecContext.Default, receipt))); });
+function fixture() {
+  const requestId = randomUUID();
+  const transcript = parseTranscript('pi', Buffer.from('{"type":"session","version":3,"id":"synthetic"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"你好 🦄"}}\n'), '/synthetic/s.jsonl', privacyPolicy({ fieldNames: [], textPatterns: [] }));
+  const payload = encodeSnapshot(requestId, sourceIdentity('namespace', 'fixture', 'pi', transcript, '/synthetic/s.jsonl'), 0, transcript, 's.jsonl');
+  return { requestId, transcript, payload };
+}
+
+test('GoodCommunication generated UEBA boundary, UTF8/file digests and runtime token rotation', async () => {
+  const { requestId, transcript, payload } = fixture(); const received: Buffer[] = []; const tokens: (string | undefined)[] = [];
+  const h = await harness(async (req, res) => {
+    tokens.push(req.headers.authorization);
+    assert.equal(req.headers.accept, UEBA_MEDIA_TYPE); assert.equal(req.headers['content-type'], UEBA_MEDIA_TYPE);
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
+    const wire = Buffer.concat(chunks); received.push(wire); assert.equal(Number(req.headers['content-length']), wire.byteLength);
+    const receipt = new IngestReceipt(requestId, randomUUID(), 1, randomUUID());
+    res.setHeader('Content-Type', UEBA_MEDIA_TYPE); res.end(encodeUeba(IngestReceipt.binCodec(), receipt));
   });
   try {
-    const transcript = parseTranscript('pi', Buffer.from('{"type":"session","version":3,"id":"synthetic"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"你好 🦄"}}\n'), '/synthetic/s.jsonl', privacyPolicy({ fieldNames: [], textPatterns: [] }));
-    const payload = encodeSnapshot(requestId, sourceIdentity('namespace', 'fixture', 'pi', transcript, '/synthetic/s.jsonl'), 0, transcript, 's.jsonl');
     const adapter = new HttpIngester(h.config);
     assert.equal((await adapter.send(payload)).requestId, requestId);
     writeFileSync(h.tokenFile, 'rotated-synthetic-token'); await adapter.send(payload);
-    assert.deepEqual(received, [payload, payload]); assert.deepEqual(tokens, ['Bearer synthetic-token', 'Bearer rotated-synthetic-token']);
-    const decoded = IngestRequest_JsonCodec.instance.decode(BaboonCodecContext.Default, JSON.parse(payload) as unknown);
+    const decoded = decodeUeba(IngestRequest.binCodec(), received[0]!);
+    assert.equal(JSON.stringify(IngestRequest.jsonCodec().encode(BaboonCodecContext.Default, decoded)), payload);
+    assert.deepEqual(received, [received[0], received[0]]); assert.deepEqual(tokens, ['Bearer synthetic-token', 'Bearer rotated-synthetic-token']);
     assert.equal(decoded.digest, hash(transcript.raw)); assert.equal(decoded.files[0]!.sha256, decoded.digest);
     assert.equal(decoded.messages[0]!.text, '你好 🦄'); assert.equal(decoded.completion, 'Quiescent');
   } finally { await h.close(); }
@@ -45,20 +57,59 @@ test('GoodCommunication generated JSON boundary, UTF8/file digests and runtime t
 for (const [status, code, retryable, conflict] of [[409, 'cas-conflict', false, true], [401, 'unauthorized', false, false], [429, 'http-429', true, false], [503, 'http-503', true, false], [413, 'server-payload-too-large', false, false], [302, 'protocol-rejected', false, false]] as const) {
   test(`GoodCommunication HTTP ${status} has observable safe ${code} policy`, async () => {
     const h = await harness((_req, res) => { res.writeHead(status, { Location: 'http://example.invalid/forbidden' }); res.end('SYNTHETIC_PRIVATE_ERROR'); });
-    try { await assert.rejects(new HttpIngester(h.config).send('{}'), e => e instanceof UploadError && e.code === code && e.retryable === retryable && e.conflict === conflict && !e.message.includes('PRIVATE')); }
+    try { await assert.rejects(new HttpIngester(h.config).send(fixture().payload), e => e instanceof UploadError && e.code === code && e.retryable === retryable && e.conflict === conflict && !e.message.includes('PRIVATE')); }
     finally { await h.close(); }
   });
 }
 
 test('GoodCommunication blackholed upload and oversized/malformed acknowledgements are bounded', async () => {
-  for (const variant of ['blackhole', 'oversized', 'malformed']) {
+  for (const variant of ['blackhole', 'oversized', 'malformed', 'legacy', 'wrong-media', 'trailing', 'nil-uuid']) {
+    const { requestId, payload } = fixture();
+    const receipt = new IngestReceipt(requestId, variant === 'nil-uuid' ? '00000000-0000-0000-0000-000000000000' : randomUUID(), 1, randomUUID());
+    const bytes = encodeUeba(IngestReceipt.binCodec(), receipt);
     const h = await harness((_req, res) => {
       if (variant === 'blackhole') return;
-      res.setHeader('Content-Type', 'application/json'); res.end(variant === 'oversized' ? 'x'.repeat(65_537) : '{"requestId":"not-uuid"}');
+      res.setHeader('Content-Type', variant === 'legacy' || variant === 'wrong-media' ? 'application/json' : UEBA_MEDIA_TYPE);
+      if (variant === 'legacy') res.end(JSON.stringify(receipt));
+      else if (variant === 'malformed') res.end('{"requestId":"not-uuid"}');
+      else if (variant === 'oversized') res.end(Buffer.alloc(65_537));
+      else res.end(variant === 'trailing' ? Buffer.concat([bytes, Buffer.of(0)]) : bytes);
     });
-    try { await assert.rejects(new HttpIngester(h.config).send('{}'), e => e instanceof UploadError && e.code === (variant === 'blackhole' ? 'network-failed' : variant === 'oversized' ? 'receipt-too-large' : 'invalid-receipt')); }
+    try { await assert.rejects(new HttpIngester(h.config).send(payload), e => e instanceof UploadError && e.code === (variant === 'blackhole' ? 'network-failed' : variant === 'oversized' ? 'receipt-too-large' : 'invalid-receipt'), variant); }
     finally { await h.close(); }
   }
+});
+
+test('GoodCommunication a JSON server cannot announce upload limits or turn a proxy error into a missing attempt', async () => {
+  const limits = new UploadLimits(100n, 200n, 150n, 500n, 20);
+  const h = await harness((req, res) => {
+    assert.equal(req.headers.accept, UEBA_MEDIA_TYPE); assert.equal(req.headers['content-type'], undefined);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/ingest/uploads') res.end(JSON.stringify(UploadLimits.jsonCodec().encode(BaboonCodecContext.Default, limits)));
+    else { res.statusCode = 404; res.end(JSON.stringify({ code: 'not-found', message: 'synthetic' })); }
+  });
+  try {
+    const uploader = new HttpUploader(h.config);
+    await assert.rejects(uploader.probe(), /invalid-upload-response/);
+    await assert.rejects(uploader.status(randomUUID()), /server-upload-unsupported/);
+  } finally { await h.close(); }
+});
+
+test('GoodCommunication only a valid stored DTO fitting the actual byte limit can reach the server', async () => {
+  const { requestId, payload } = fixture();
+  const bytes = encodeUeba(IngestRequest.binCodec(), IngestRequest.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(payload)));
+  let requests = 0;
+  const h = await harness((_req, res) => {
+    requests++; res.setHeader('Content-Type', UEBA_MEDIA_TYPE);
+    res.end(encodeUeba(IngestReceipt.binCodec(), new IngestReceipt(requestId, randomUUID(), 1, randomUUID())));
+  });
+  try {
+    const adapter = new HttpIngester({ ...h.config, maxPayloadBytes: bytes.length });
+    await assert.rejects(adapter.send(payload.replace(requestId, 'invalid')), /protocol-rejected/);
+    await assert.rejects(new HttpIngester({ ...h.config, maxPayloadBytes: bytes.length - 1 }).send(payload), /payload-too-large/);
+    assert.equal(requests, 0);
+    assert.equal((await adapter.send(payload)).requestId, requestId); assert.equal(requests, 1);
+  } finally { await h.close(); }
 });
 
 test('BA Pi subagent metadata tags follow trusted source identity, preserving raw digests and existing provenance tags', () => {

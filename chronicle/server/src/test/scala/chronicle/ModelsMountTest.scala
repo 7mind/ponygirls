@@ -59,8 +59,12 @@ object ModelsMountCases extends munit.Assertions {
   }
   def get(port: Int,path: String,headers: (String,String)*): Answer = asked(port,path,"GET",headers)
   def asked(port: Int,path: String,method: String,headers: Seq[(String,String)]): Answer = {
-    val request=headers.foldLeft(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).method(method,HttpRequest.BodyPublishers.noBody()))((builder,header) => builder.header(header._1,header._2)).build()
-    val response=Using.resource(HttpClient.newHttpClient())(_.send(request,HttpResponse.BodyHandlers.ofString()))
+    val builder=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).method(method,HttpRequest.BodyPublishers.noBody())
+    val structured=path=="/api/versions" || path.startsWith("/api/models/")
+    if(structured) builder.header("Accept",UebaClient.media)
+    val request=headers.foldLeft(builder)((builder,header) => builder.header(header._1,header._2)).build()
+    val handler=if(structured) UebaClient.handler(path,method) else HttpResponse.BodyHandlers.ofString()
+    val response=Using.resource(HttpClient.newHttpClient())(_.send(request,handler))
     Answer(response.statusCode,response.headers,response.body)
   }
   /** A port that was free a moment ago, for a server whose configured origin must name the port it listens on. */
@@ -77,28 +81,19 @@ object ModelsMountCases extends munit.Assertions {
   /** A browser's socket of the session `secret` on the server at `port`, as the dashboard opens it: a request is
     * answered by the envelope of its id, and the server's pings are answered. */
   final class BrowserSocket(port: Int,config: Config,secret: String) extends AutoCloseable {
-    private val inbox=new LinkedBlockingQueue[String]()
+    private val inbox=new LinkedBlockingQueue[ServerEnvelope]()
     private val client=HttpClient.newHttpClient()
-    private def send(socket: WebSocket,envelope: ClientEnvelope): Unit = synchronized { socket.sendText(Wire.encode(ClientEnvelope.codecJson,envelope).noSpaces,true).get(30,TimeUnit.SECONDS); () }
-    private val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"${config.sessionCookieName}=$secret").buildAsync(URI.create(s"ws://127.0.0.1:$port/api/ws"),new WebSocket.Listener {
-      private val text=new java.lang.StringBuilder()
-      override def onText(socket: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-        text.append(part)
-        if(last) {
-          val raw=text.toString; text.setLength(0)
-          val envelope=Wire.decode(ServerEnvelope.codecJson,Wire.parse(raw))
-          envelope.result match {
-            case Result.Ping(nonce) => send(socket,ClientEnvelope(envelope.requestId,Operation.Pong(nonce)))
-            case _ => inbox.offer(raw)
-          }
-        }
-        socket.request(1); CompletableFuture.completedFuture(null)
+    private def send(socket: WebSocket,envelope: ClientEnvelope): Unit = synchronized { UebaClient.send(socket,envelope).get(30,TimeUnit.SECONDS); () }
+    private val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"${config.sessionCookieName}=$secret").buildAsync(URI.create(s"ws://127.0.0.1:$port/api/ws"),new UebaClient.Listener {
+      def message(socket: WebSocket,envelope: ServerEnvelope,bytes: Array[Byte]): Unit = envelope.result match {
+        case Result.Ping(nonce) => send(socket,ClientEnvelope(envelope.requestId,Operation.Pong(nonce)))
+        case _ => inbox.offer(envelope)
       }
     }).get(30,TimeUnit.SECONDS)
     def request(operation: Operation): Result = {
       val id=UUID.randomUUID()
       send(socket,ClientEnvelope(id,operation))
-      val answer=Option(inbox.poll(IdentityCases.bound.toSeconds,TimeUnit.SECONDS)).map(text => Wire.decode(ServerEnvelope.codecJson,Wire.parse(text))).getOrElse(fail("the socket answers a request"))
+      val answer=Option(inbox.poll(IdentityCases.bound.toSeconds,TimeUnit.SECONDS)).getOrElse(fail("the socket answers a request"))
       assertEquals(answer.requestId,id)
       answer.result
     }
@@ -233,6 +228,9 @@ final class ModelsMountTest extends munit.FunSuite {
       val cookie=session(store,config)
       val token="Authorization" -> s"Bearer ${IdentityCases.readToken(store.db,config,"a")}"
       def ask(path: String,headers: (String,String)*): Answer = get(running.port,path,headers*)
+      val old=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:${running.port}$summaryPath")).header(cookie._1,cookie._2).GET().build()
+      val legacy=Using.resource(HttpClient.newHttpClient())(_.send(old,HttpResponse.BodyHandlers.ofByteArray()))
+      assertEquals((legacy.statusCode(),legacy.body().length,legacy.headers().firstValue("Cache-Control").orElse("")),(406,0,"no-store"))
       def answered(answer: Answer,status: Int,code: String): Unit = {
         assertEquals((answer.status,answer.code),(status,code),answer.body)
         assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control")),(Nil,List("no-store")),answer.body)
@@ -240,7 +238,7 @@ final class ModelsMountTest extends munit.FunSuite {
       (summaryPath::List("1h","24h","7d","30d").map(history)).foreach { path =>
         val answer=ask(path,cookie)
         assertEquals((answer.status,answer.json.hcursor.get[Int]("version").toOption),(200,Some(1)),path)
-        assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List("application/json")),path)
+        assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List(UebaClient.media)),path)
       }
       // Refused before anything of the readings is read: each answer comes while no reader gets at their tables,
       // and the store is not asked for it. A read of a held table waits for it until its statement's time has run

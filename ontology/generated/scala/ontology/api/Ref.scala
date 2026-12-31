@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeUUID
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package ontology.api {
@@ -27,6 +29,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[Ref] = Ref_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[Ref] = Ref_UEBACodec.instance
   }
   
   object Ref_JsonCodec extends BaboonJsonCodec.BaseGenerated[Ref, BaboonJsonCodec[Ref]] {
@@ -64,5 +67,86 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Ref]] = Lazy(Ref_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Ref]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Ref] = LazyInstance.value
+  }
+  
+  
+  object Ref_UEBACodec extends BaboonBinCodec.BaseGenerated[Ref, BaboonBinCodec[Ref]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Ref): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // id: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.id)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // revision: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.revision)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeUid(writer, value.id)
+        writer.writeInt(value.revision)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Ref] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          Ref(
+            id = BaboonBinTools.readUid(wire),
+            revision = wire.readInt()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = Ref.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = Ref.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = Ref.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Ref]] = Lazy(Ref_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Ref]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Ref] = LazyInstance.value
   }
 }

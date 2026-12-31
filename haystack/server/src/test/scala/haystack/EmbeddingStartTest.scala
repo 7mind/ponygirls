@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import haystack.application.{TestItems, TestQueries}
 import haystack.auth.{AccountService, Auth}
 import haystack.domain.Fault
-import haystack.http.{Http, LiveHub, Wire}
+import haystack.http.{ApiClient, Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.{ComponentSpec, HaystackStorage, ImportSource, ImportState, StorageAdapter, StoreUnderTest, TransferRefusal, TransferRefused}
 import haystack.storage.TestSupport.*
@@ -190,14 +190,16 @@ abstract class EmbeddingStartContract(choice: Store.AxisChoiceDef) extends Compo
 
   /** The production routes over a server, asked as the configured agent's token asks them. */
   private final class Surface(http: Http) {
-    private def request(method: Method, path: String, body: Json): Request[IO] =
-      List(Header.Raw(CIString("Host"), "ts.test:8445"), Header.Raw(CIString("Accept"), "application/json, text/event-stream"), Header.Raw(CIString("Content-Type"), "application/json"),
-        Header.Raw(CIString("Authorization"), "Bearer " + BotToken)).foldLeft(Request[IO](method, Uri.unsafeFromString(path)).withEntity(body.noSpaces))((request, header) => request.putHeaders(header))
+    private def request(method: Method, path: String, body: Json): Request[IO] = {
+      val plain = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"), "ts.test:8445"), Header.Raw(CIString("Authorization"), "Bearer " + BotToken))
+      if (path == "/mcp") plain.withEntity(body.noSpaces).putHeaders(Header.Raw(CIString("Accept"), "application/json, text/event-stream"), Header.Raw(CIString("Content-Type"), "application/json"))
+      else ApiClient.request(plain, Some(body))
+    }
     private def call(path: String, body: Json): IO[(Status, Json)] = for {
       ws <- WebSocketBuilder2[IO]
       response <- http.routes(ws).orNotFound(request(Method.POST, path, body))
-      text <- response.as[String]
-    } yield (response.status, io.circe.parser.parse(text).fold(throw _, identity))
+      result <- if (path == "/mcp") response.as[String].map(text => io.circe.parser.parse(text).fold(throw _, identity)) else ApiClient.read(path, response)
+    } yield (response.status, result)
     /** `/api/v1/retrieve`: the status, and the keys of a page or the message of a failure. */
     def retrieve(mode: api.RetrievalMode): IO[(Status, Either[String, Set[String]])] =
       call("/api/v1/retrieve", Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("harbour", mode, Some("p"), false, 0, 20))).map { (status, body) =>

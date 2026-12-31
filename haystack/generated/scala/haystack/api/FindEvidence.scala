@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeBoolean, decodeList, decodeString}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package haystack.api {
   final case class FindEvidence(
@@ -32,6 +34,7 @@ package haystack.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[FindEvidence] = FindEvidence_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[FindEvidence] = FindEvidence_UEBACodec.instance
   }
   
   object FindEvidence_JsonCodec extends BaboonJsonCodec.BaseGenerated[FindEvidence, BaboonJsonCodec[FindEvidence]] {
@@ -81,5 +84,170 @@ package haystack.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[FindEvidence]] = Lazy(FindEvidence_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[FindEvidence]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[FindEvidence] = LazyInstance.value
+  }
+  
+  
+  object FindEvidence_UEBACodec extends BaboonBinCodec.BaseGenerated[FindEvidence, BaboonBinCodec[FindEvidence]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: FindEvidence): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // kind: haystack.api/:#FindEvidenceKind
+              val before = writeMemoryStream.size()
+              FindEvidenceKind_UEBACodec.instance.encode(ctx, fakeWriter, value.kind)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // field: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.field)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // pointer: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.pointer)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // revision: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.revision)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // excerpt: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.excerpt)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // cutBefore: #bit
+              val before = writeMemoryStream.size()
+              fakeWriter.writeBoolean(value.cutBefore)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // cutAfter: #bit
+              val before = writeMemoryStream.size()
+              fakeWriter.writeBoolean(value.cutAfter)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // marks: #lst[haystack.api/:#FindMark]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.marks.size)
+              value.marks.foreach {
+                i =>
+                  FindMark_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        FindEvidenceKind_UEBACodec.instance.encode(ctx, writer, value.kind)
+        BaboonBinTools.writeString(writer, value.field)
+        BaboonBinTools.writeString(writer, value.pointer)
+        writer.writeInt(value.revision)
+        BaboonBinTools.writeString(writer, value.excerpt)
+        writer.writeBoolean(value.cutBefore)
+        writer.writeBoolean(value.cutAfter)
+        writer.writeInt(value.marks.size)
+        value.marks.foreach {
+          i =>
+            FindMark_UEBACodec.instance.encode(ctx, writer, i)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, FindEvidence] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          FindEvidence(
+            kind = FindEvidenceKind_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            field = _root_.ponygirls.wire.Ueba.string(wire),
+            pointer = _root_.ponygirls.wire.Ueba.string(wire),
+            revision = wire.readInt(),
+            excerpt = _root_.ponygirls.wire.Ueba.string(wire),
+            cutBefore = _root_.ponygirls.wire.Ueba.flag(wire),
+            cutAfter = _root_.ponygirls.wire.Ueba.flag(wire),
+            marks = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => FindMark_UEBACodec.instance.decode(ctx, wire).toTry.get).toList
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // field: #str
+      // pointer: #str
+      // excerpt: #str
+      // marks: #lst[haystack.api/:#FindMark]
+      4
+    }
+  
+    def baboonDomainVersion: String = FindEvidence.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = FindEvidence.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = FindEvidence.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[FindEvidence]] = Lazy(FindEvidence_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[FindEvidence]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[FindEvidence] = LazyInstance.value
   }
 }

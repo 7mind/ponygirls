@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {ModelInfo, ModelInfo_JsonCodec} from './ModelInfo.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ModelInfo, ModelInfo_JsonCodec, ModelInfo_UEBACodec} from './ModelInfo.js'
 
 export class ModelsResult implements BaboonGeneratedLatest {
     private readonly _items: Array<ModelInfo>;
@@ -58,6 +58,9 @@ export class ModelsResult implements BaboonGeneratedLatest {
     public static jsonCodec(): ModelsResult_JsonCodec {
         return ModelsResult_JsonCodec.instance
     }
+    public static binCodec(): ModelsResult_UEBACodec {
+        return ModelsResult_UEBACodec.instance
+    }
 }
 
 export class ModelsResult_JsonCodec {
@@ -97,5 +100,70 @@ export class ModelsResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new ModelsResult_JsonCodec())
     public static get instance(): ModelsResult_JsonCodec {
         return ModelsResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ModelsResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ModelsResult, writer: BaboonBinWriter): void {
+        if (this !== ModelsResult_UEBACodec.lazyInstance.value) {
+            ModelsResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.items).length);
+            for (const item of value.items) {
+                ModelInfo_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.items).length);
+            for (const item of value.items) {
+                ModelInfo_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ModelsResult {
+        if (this !== ModelsResult_UEBACodec .lazyInstance.value) {
+            return ModelsResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const items = Array.from({ length: BinTools.readCount(reader) }, () => ModelInfo_UEBACodec.instance.decode(ctx, reader));
+        return new ModelsResult(
+            items,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return ModelsResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'rites.api'
+    public baboonDomainIdentifier() {
+        return ModelsResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'rites.api/:#ModelsResult'
+    public baboonTypeIdentifier() {
+        return ModelsResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ModelsResult_UEBACodec())
+    public static get instance(): ModelsResult_UEBACodec {
+        return ModelsResult_UEBACodec.lazyInstance.value
     }
 }

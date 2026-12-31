@@ -12,23 +12,23 @@ from workflow_v3 import (BoundFile, WorkflowManifest, IngestLimits, SetupFailure
     prepare_ingest, source_fingerprints, validate_candidate_stats, validate_coverage, fixed_with_bridge,
     provision_with_client, verify_with_bridge, fingerprint, provenance, FINGERPRINT_TABLES, literal, models)
 from workflow_cases_v3 import (Case, MemoryIngest, MemoryOpener, MemoryPublication, MemoryReadBridge, MemoryFingerprint, bound_file, sha,
-    current_model_catalog, legacy_fingerprint_tables, SOURCE_POLICY_IDENTITY)
+    current_model_catalog, legacy_fingerprint_tables, SOURCE_POLICY_IDENTITY, ingest_codecs)
 
 
 class TrustedWorkflowContract(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.case=Case(Path(self.temp.name)); self.owner_checks=[]
+        self.case=Case(Path(self.temp.name)); self.owner_checks=[]; self.codecs=ingest_codecs()
 
     def prepared(self):
-        return prepare_ingest(self.case.fixture['documents'][0],'synthetic-run',self.case.limits,self.case.receipts['a']['requestId'])
+        return prepare_ingest(self.case.fixture['documents'][0],'synthetic-run',self.case.limits,self.case.receipts['a']['requestId'], self.codecs)
 
     def verify(self,store,bridge,output):
         return verify_with_bridge(store,self.case.manifest,self.case.fixture,self.case.manifest.fixture_sha256,
                                   self.case.receipts,output,self.case.rubric,bridge)
 
     def test_payload_roles_raw_fidelity_and_native_projection_fingerprints(self):
-        prepared=self.prepared(); value=json.loads(prepared.body)
+        prepared=self.prepared(); value=self.codecs.decode('IngestRequest',prepared.body)
         self.assertEqual([m['role'] for m in value['messages']],['system','assistant'])
         self.assertEqual([m['recordIndex'] for m in value['messages']],[0,1])
         self.assertTrue(all(m['parentId'] is None and m['timestamp'] is None for m in value['messages']))
@@ -41,18 +41,18 @@ class TrustedWorkflowContract(unittest.TestCase):
         archived=value['messages'][1]['text'].replace(chr(0),'\\u0000').encode()
         self.assertEqual((fp.bytes,fp.sha256,fp.role),(len(archived),sha(archived),'assistant'))
 
-    def test_body_and_file_boundaries_are_exact_utf8_bytes(self):
-        prepared=self.prepared(); raw=json.loads(prepared.body)['files'][0]['content'].encode()
+    def test_body_and_file_boundaries_are_exact_ueba_and_utf8_bytes(self):
+        prepared=self.prepared(); raw=self.codecs.decode('IngestRequest',prepared.body)['files'][0]['content'].encode()
         self.assertEqual(self.prepared().body,prepare_ingest(self.case.fixture['documents'][0],'synthetic-run',
-            IngestLimits(len(prepared.body),len(raw),1,2),prepared.request_id).body)
+            IngestLimits(len(prepared.body),len(raw),1,2),prepared.request_id,self.codecs).body)
         for limits in [IngestLimits(len(prepared.body)-1,4194304,1,10000),IngestLimits(8388608,len(raw)-1,1,10000),IngestLimits(8388608,4194304,1,1)]:
             with self.subTest(limits=limits), self.assertRaises(SetupFailure):
-                prepare_ingest(self.case.fixture['documents'][0],'synthetic-run',limits,prepared.request_id)
+                prepare_ingest(self.case.fixture['documents'][0],'synthetic-run',limits,prepared.request_id,self.codecs)
 
     def test_giant_payload_is_separate_from_unchanged_small_bridge_guard(self):
         import bridge
         doc=copy.deepcopy(self.case.fixture['documents'][0]); doc['messages'][1]['text']='x'*2359296
-        prepared=prepare_ingest(doc,'synthetic-run',self.case.limits,self.case.receipts['a']['requestId'])
+        prepared=prepare_ingest(doc,'synthetic-run',self.case.limits,self.case.receipts['a']['requestId'],self.codecs)
         self.assertGreater(len(prepared.body),bridge.TOTAL_BYTES)
         self.assertEqual((bridge.CALL_BYTES,bridge.TOTAL_BYTES,bridge.CALL_LIMIT,bridge.TOTAL_SECONDS),(65536,1048576,64,60))
 
@@ -73,15 +73,19 @@ class TrustedWorkflowContract(unittest.TestCase):
         self.assertEqual(client.requests,[])
 
     def test_provision_records_exact_request_and_receipt_hashes_without_credentials(self):
-        opener=MemoryOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:self.owner_checks.append(owned['pid']))
+        opener=MemoryOpener()
         one=copy.deepcopy(self.case.fixture); one['documents']=one['documents'][:1]
         manifest=replace(self.case.manifest,fixture=bound_file(self.case.root,'one-fixture.json',one))
-        client=TrustedIngestClient(manifest,self.case.limits,opener,lambda owned:self.owner_checks.append(owned['pid']))
+        client=TrustedIngestClient(manifest,self.case.limits,opener,lambda owned:self.owner_checks.append(owned['pid']),self.codecs)
         output=self.case.output('ingest'); result=provision_with_client(client,manifest,one,output,self.case.limits)
         proof=json.loads((output/'a.proof.json').read_text())
         self.assertEqual(proof['requestSha256'],sha(opener.requests[0][1]))
         self.assertEqual(proof['receiptSha256'],sha(opener.last_raw))
-        self.assertEqual((output/'a.receipt.json').read_bytes(),opener.last_raw)
+        self.assertEqual((output/'a.receipt.ueba').read_bytes(),opener.last_raw)
+        self.assertEqual((output/'a.request.ueba').read_bytes(),opener.requests[0][1])
+        self.assertEqual(proof['bodyBytes'],len(opener.requests[0][1]))
+        self.assertEqual(json.loads((output/'a.request.json').read_bytes()),self.codecs.decode('IngestRequest',opener.requests[0][1]))
+        self.assertEqual(json.loads((output/'a.receipt.json').read_bytes()),result['a'])
         self.assertEqual(self.owner_checks,[123,123])
         self.assertEqual(result['a']['revision'],1)
         for path in output.iterdir():
@@ -89,7 +93,7 @@ class TrustedWorkflowContract(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777,0o600)
 
     def test_bound_config_change_and_scope_error_fail_before_http(self):
-        opener=MemoryOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:None)
+        opener=MemoryOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:None,self.codecs)
         original=self.case.manifest.native_config.path.read_bytes()
         self.case.manifest.native_config.path.write_bytes(original+b' ')
         with self.assertRaises(SetupFailure): client.submit(self.prepared())
@@ -98,18 +102,29 @@ class TrustedWorkflowContract(unittest.TestCase):
         config=copy.deepcopy(self.case.config)
         next(t for t in config['staticTokens'] if t['userId']=='reader' and t['scopes']==['Ingest'])['scopes']=['Read','Ingest']
         manifest=replace(self.case.manifest,native_config=bound_file(self.case.root,'wrong-scope.json',config))
-        client=TrustedIngestClient(manifest,self.case.limits,opener,lambda owned:None)
+        client=TrustedIngestClient(manifest,self.case.limits,opener,lambda owned:None,self.codecs)
         with self.assertRaises(SetupFailure): client.submit(self.prepared())
         self.assertEqual(opener.requests,[])
 
     def test_ownership_failure_prevents_http_and_postcheck_runs_for_bad_receipt(self):
         opener=MemoryOpener()
         def no_owner(owned): raise SetupFailure('ownership-lost')
-        with self.assertRaises(SetupFailure): TrustedIngestClient(self.case.manifest,self.case.limits,opener,no_owner).submit(self.prepared())
+        with self.assertRaises(SetupFailure): TrustedIngestClient(self.case.manifest,self.case.limits,opener,no_owner,self.codecs).submit(self.prepared())
         self.assertEqual(opener.requests,[])
         opener.raw_reply=b'x'*4097
-        with self.assertRaises(SetupFailure): TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:self.owner_checks.append(1)).submit(self.prepared())
+        with self.assertRaises(SetupFailure): TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:self.owner_checks.append(1),self.codecs).submit(self.prepared())
         self.assertEqual(self.owner_checks,[1,1])
+
+    def test_ingest_rejects_non_ueba_ambiguous_malformed_or_wrong_receipts(self):
+        prepared=self.prepared(); receipt=self.case.receipts['a']
+        raw=self.codecs.encode('IngestReceipt',receipt); media='application/x-baboon-ueba'
+        opener=MemoryOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:None,self.codecs)
+        for types,body in [([],raw),(['application/json'],raw),([media,media],raw),([media+'; charset=utf-8'],raw),
+                           ([media],json.dumps(receipt).encode()),([media],raw[:-1]),([media],raw+b'!'),
+                           ([media],self.codecs.encode('IngestReceipt',self.case.receipts['b'])),
+                           ([media],self.codecs.encode('IngestReceipt',dict(receipt,revision=2)))]:
+            opener.media=types; opener.raw_reply=body
+            with self.subTest(types=types,size=len(body)), self.assertRaises(SetupFailure): client.submit(prepared)
 
     def test_publication_source_coverage_candidate_counts_and_small_probes(self):
         store=MemoryPublication(self.case); bridge=MemoryReadBridge(self.case,store); output=self.case.output('preflight')
@@ -254,7 +269,7 @@ class TrustedWorkflowContract(unittest.TestCase):
         binding=bound_file(self.case.root,'invalid-fixture.json',fixture)
         manifest=replace(self.case.manifest,fixture=binding)
         output=self.case.output('prerequisite-failure')
-        with self.assertRaises(SetupFailure): provision_documents(manifest,fixture,output,self.case.limits)
+        with self.assertRaises(SetupFailure): provision_documents(manifest,fixture,output,self.case.limits,self.codecs)
         self.assertTrue((output/'setup-failure.json').exists())
         self.assertTrue((output/'attempt.json').exists())
 
@@ -297,7 +312,7 @@ class TrustedWorkflowContract(unittest.TestCase):
             def open(inner,request,timeout):
                 if request.get_header('Authorization') != 'Bearer '+expected[0]: raise AssertionError('credential was not refreshed')
                 return super().open(request,timeout)
-        opener=FreshCredentialOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:None)
+        opener=FreshCredentialOpener(); client=TrustedIngestClient(self.case.manifest,self.case.limits,opener,lambda owned:None,self.codecs)
         client.submit(self.prepared()); expected[0]='changed-synthetic-credential'
         Path(self.case.owned['ingestTokenFiles']['reader']).write_text(expected[0]); client.submit(self.prepared())
         self.assertEqual(len(opener.requests),2)

@@ -63,7 +63,8 @@ import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, FAILURE_REASON, type FailureReason, type OthersDirectPolicy, type PersonClient, PROTOCOL_VERSION, type SessionClient } from "../client.ts";
-import { detached, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
+import { decodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { detached, encodeRequest, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Scheduler } from "./clock.ts";
 import { cosineDistance, scriptedVector } from "../embedding/scripted.ts";
@@ -513,7 +514,7 @@ export class MemoryBlabber {
     if (signal.aborted) throw failure(CLIENT_CODE.aborted, "the request was cancelled");
     const route = OPERATIONS[operation];
     const caller = this.authenticate(operation, credential);
-    const request = route.request === null ? supply() : detached(route.request, supply());
+    const request = route.request === null ? supply() : decodeUeba(route.request, encodeRequest(route.request, supply()));
     const account = caller === null ? "" : caller.account.id;
     this.log.push({ operation, account, request });
     const injected = this.fault(operation, account);

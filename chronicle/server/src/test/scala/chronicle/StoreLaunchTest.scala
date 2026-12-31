@@ -261,7 +261,7 @@ final class StoreLaunchTest extends munit.FunSuite {
           signedIn.flatMap { cookie =>
             // Use the configured Host with the ephemeral listener's actual TCP port.
             Resource.fromAutoCloseable(IO(new Socket)).use { socket =>
-              val request=s"GET /api/raw/${UUID.randomUUID()} HTTP/1.1\r\nHost: ${URI.create(config.allowedOrigin).getAuthority}\r\nCookie: $cookie\r\nConnection: close\r\n\r\n"
+              val request=s"GET /api/raw/${UUID.randomUUID()} HTTP/1.1\r\nHost: ${URI.create(config.allowedOrigin).getAuthority}\r\nAccept: ${UebaClient.media}\r\nCookie: $cookie\r\nConnection: close\r\n\r\n"
               val send=IO.blocking {
                 socket.connect(running.address)
                 socket.getOutputStream.write(request.getBytes(java.nio.charset.StandardCharsets.US_ASCII))
@@ -380,7 +380,8 @@ final class StoreLaunchTest extends munit.FunSuite {
   }
   private def loginRequest(port: Int): HttpRequest =
     HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/login")).timeout(Duration.ofSeconds(10))
-      .header("Origin",config.allowedOrigin).header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces)).build()
+      .header("Origin",config.allowedOrigin).header("Content-Type",UebaClient.media).header("Accept",UebaClient.media)
+      .POST(HttpRequest.BodyPublishers.ofByteArray(ponygirls.wire.Ueba.encode(LoginRequest.codecUeba,LoginRequest("a","synthetic")))).build()
 
   private final class Ready(val storage: MemoryStorage,val occurrence: Int) {
     val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {

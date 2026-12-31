@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Raw read compatibility (ingest-c spec §8, row L1), on demand: synthetic sessions sent through /api/ingest to a server with
 # a small raw read bound (maxRawReadBytes), then
-#   tree server × base CLI: `raw` below the bound returns the files exactly, above it `too-large`;
-#   tree server × tree CLI: `raw` without --revision reads the head, above the bound `too-large` names --output FILE, and
+#   tree server × base CLI: JSON sign-in is refused;
+#   tree server × tree CLI: `raw` below the bound returns the files exactly, without --revision reads the head,
+#     above the bound `too-large` names --output FILE, and
 #     `raw --output FILE|-` downloads byte-exact (an epoch revision, and the second file of a two-file legacy revision).
 # Base = agent/ingest-b-land 66fce48e, its CLI alone. The script also started that release's server, after the ways back
 # of the sessions' and the tokens' moves, for the tree CLI's old-server message. That half is retired: it could not run
@@ -26,7 +27,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
 import hashlib, json, os, secrets, signal, socket, subprocess, tempfile, time, urllib.request, uuid
+from contextlib import closing
 from pathlib import Path
+from scripts.ueba_fixture import MEDIA_TYPE, UebaFixture
 
 TREE_SERVER, TREE_CLI = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True), Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
 BASE_CLI = Path(os.environ['BASE_CLI']).resolve(strict=True)
@@ -78,17 +81,25 @@ class Server:
         self.log = (root / f'{label}.log').open('x')
         self.process = subprocess.Popen([str(binary), 'serve-standby', str(config)], env=env, stdin=subprocess.DEVNULL, stdout=self.log,
                                         stderr=subprocess.STDOUT, start_new_session=True)
-        origin = json.loads(config.read_text())['allowedOrigin']
+        try:
+            self.ready(json.loads(config.read_text())['allowedOrigin'])
+        except BaseException:
+            self.stop()
+            raise
+
+    def ready(self, origin):
+        probe = urllib.request.Request(origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
         deadline = time.monotonic() + 60
         while True:
-            assert self.process.poll() is None, f'the {label} server exited during start'
+            assert self.process.poll() is None, f'the {self.label} server exited during start'
             try:
-                with urllib.request.urlopen(origin + '/api/versions', timeout=1) as response:
+                with urllib.request.urlopen(probe, timeout=1) as response:
                     if response.status == 200:
+                        assert response.headers.get_all('Content-Type') == [MEDIA_TYPE]
                         return
             except OSError:
                 pass
-            assert time.monotonic() < deadline, f'{label} server readiness'
+            assert time.monotonic() < deadline, f'{self.label} server readiness'
             time.sleep(0.1)
 
     def stop(self):
@@ -104,7 +115,7 @@ class Server:
 
 def main():
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix='chronicle-raw-compat-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='chronicle-raw-compat-') as temporary, closing(UebaFixture()) as wire:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
         env.update(HOME=str(root / 'home'))
@@ -160,24 +171,26 @@ def main():
                                 ('large', [('--compat--/large.jsonl', pi_lines('large', [f'line {i} ' + 'ünïcode payload ' * 60 for i in range(400)]))]),
                                 ('pair', [('--compat--/one.jsonl', pi_lines('pair', ['one'])), ('--compat--/two.jsonl', pi_lines('pair-b', ['two ✓']))])):
                 body, contents = request(name, files)
-                http = urllib.request.Request(tree + '/api/ingest', method='POST', data=json.dumps(body).encode(),
-                                              headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+                http = urllib.request.Request(tree + '/api/ingest', method='POST', data=wire.encode('chronicle', 'IngestRequest', body),
+                                              headers={'Authorization': f'Bearer {token}', 'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE})
                 with urllib.request.urlopen(http, timeout=60) as response:
-                    receipt = json.loads(response.read())
+                    assert response.status == 200 and response.headers.get_all('Content-Type') == [MEDIA_TYPE]
+                    receipt = wire.decode('chronicle', 'IngestReceipt', response.read(8192))
+                    assert receipt['requestId'] == body['requestId']
                 sessions[name] = (receipt['sessionId'], [path for path, _ in files], contents)
             small, large, pair = sessions['small'], sessions['large'], sessions['pair']
             check('the large session is above the raw read bound, the others below it',
                   len(large[2][0]) > RAW_READ_BYTES and len(small[2][0]) < RAW_READ_BYTES and sum(map(len, pair[2])) < RAW_READ_BYTES, [len(c) for _, _, cs in sessions.values() for c in cs])
 
-            # Old client × new server: GetRaw unchanged.
-            login(BASE_CLI, tree, 'base-cli')
-            for session, paths, contents in (small, pair):
-                check(f'base CLI × tree server: raw of {paths} is exact', files_of(raw(BASE_CLI, tree, 'base-cli', session, '--revision', '1')) == list(zip(paths, contents)))
-            refused = cli(BASE_CLI, tree, 'base-cli', 'raw', large[0], '--revision', '1')
-            check('base CLI × tree server: raw above the bound is too-large (exit 6)', refused.returncode == EXIT_UNAVAILABLE and b'too-large' in refused.stderr, refused.stderr)
+            refused = cli(BASE_CLI, tree, 'base-cli', 'login', '--login', 'alice', '--password-file', str(root / 'password'))
+            check('base CLI × tree server: JSON login is refused', refused.returncode == EXIT_UNAVAILABLE and b'protocol-error' in refused.stderr and not refused.stdout, refused.stderr)
 
-            # New client × new server.
+            # GetRaw's content and size boundary are unchanged on the new transport.
             login(TREE_CLI, tree, 'tree-cli')
+            for session, paths, contents in (small, pair):
+                check(f'tree CLI × tree server: raw of {paths} is exact', files_of(raw(TREE_CLI, tree, 'tree-cli', session, '--revision', '1')) == list(zip(paths, contents)))
+            refused = cli(TREE_CLI, tree, 'tree-cli', 'raw', large[0], '--revision', '1')
+            check('tree CLI × tree server: raw above the bound is too-large (exit 6)', refused.returncode == EXIT_UNAVAILABLE and b'too-large' in refused.stderr, refused.stderr)
             check('tree CLI × tree server: raw without --revision reads the head exactly', files_of(raw(TREE_CLI, tree, 'tree-cli', small[0])) == list(zip(small[1], small[2])))
             refused = cli(TREE_CLI, tree, 'tree-cli', 'raw', large[0])
             check('tree CLI × tree server: raw above the bound is too-large and names --output FILE', refused.returncode == EXIT_UNAVAILABLE

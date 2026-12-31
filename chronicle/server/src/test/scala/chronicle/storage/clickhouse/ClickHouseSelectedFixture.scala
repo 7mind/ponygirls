@@ -112,10 +112,11 @@ private[clickhouse] object ClickHouseSelectedFixture extends munit.Assertions {
       // This client spans restarts; don't retain an idle connection to a listener we're about to release.
       val headers = List("Origin" -> Origin, "Host" -> "127.0.0.1", "Content-Type" -> "application/json", "Connection" -> "close") ++ fields
       val request = Request[IO](method, uri)
-      client.run(body.fold(request)(json => request.withEntity(json.noSpaces)).putHeaders(headers.map { (key, value) =>
-        Header.Raw(CIString(key), value)
-      }*)).use { response =>
-        response.as[String].map(text => (response.status, text,
+      val sent: List[Header.ToRaw] = headers.map { (key,value) => Header.Raw(CIString(key),value) }
+      val call = if(chronicle.UebaClient.domain(path)) chronicle.UebaClient.request(request.putHeaders(sent*),body.fold("")(_.noSpaces))
+        else body.fold(request)(json => request.withEntity(json.noSpaces)).putHeaders(sent*)
+      client.run(call).use { response =>
+        chronicle.UebaClient.read(call,response).map(text => (response.status, text,
           response.headers.get(CIString("Set-Cookie")).fold("")(_.head.value.takeWhile(_ != ';'))))
       }
     }

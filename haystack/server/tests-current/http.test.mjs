@@ -5,7 +5,7 @@ import net from 'node:net';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {writeFile} from 'node:fs/promises';
-import {fixture,api,encode,decode,document,rid,sleep,ReloadProbeRoute} from './fixture.mjs';
+import {fixture,api,encode,decode,binary,fromBinary,UEBA_MEDIA_TYPE,document,rid,sleep,ReloadProbeRoute} from './fixture.mjs';
 
 describe('current Scala HTTP/auth/domain',()=>{
  let f;before(async()=>{f=await fixture();});after(async()=>{await f?.stop();});
@@ -21,14 +21,34 @@ describe('current Scala HTTP/auth/domain',()=>{
  // How long the indexing worker has to publish a case's records after their commits.
  const PublicationMs=5000;
  it('exact bearer, missing/wrong credentials, ambiguous cookie+bearer, no-store errors',async()=>{
-  for(const authorization of [undefined,'Bearer nope','bearer '+f.tokens.alice,'Bearer  '+f.tokens.alice,'Bearer '+f.tokens.alice+' x'])await fault(await f.call('/api/v1/get',{},authorization?{headers:{Authorization:authorization}}:{}),401,'unauthorized');
+  for(const authorization of [undefined,'Bearer nope','bearer '+f.tokens.alice,'Bearer  '+f.tokens.alice,'Bearer '+f.tokens.alice+' x'])await fault(await f.call('/api/v1/get',new Uint8Array(),authorization?{headers:{Authorization:authorization}}:{}),401,'unauthorized');
   const cookie=(await login()).split(';')[0];
   await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice,headers:{Cookie:cookie}}),401,'ambiguous-credentials');
   await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',headers:{Cookie:cookie+'; '+cookie}}),401,'ambiguous-credentials');
  });
  it('current version info and explicit removed/future version rejection',async()=>{
-  const versions=await fetch(f.base+'/api/versions');assert.equal(decode(api.VersionInfo,await versions.json()).current,'1.0.0');
+  const versions=await f.call('/api/versions',undefined,{method:'GET'});assert.equal(decode(api.VersionInfo,await versions.json()).current,'1.0.0');
   for(const version of ['0.9.0','9.0.0'])await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice,headers:{'X-Haystack-Version':version}}),400,'version-mismatch');
+ });
+ it('old media and malformed writes cannot commit, even if a legacy client offers a valid operation',async()=>{
+  const key='http:wire';const id=rid();const value=new api.PutRequest(key,new api.DocumentPayload(document()),0,id);
+  const legacy=JSON.stringify(encode(api.PutRequest,value));const bytes=binary(api.PutRequest,value);
+  const authorization={Authorization:'Bearer '+f.tokens.bot};
+  for(const [path,options,status] of [
+   ['/api/versions',{},406],
+   ['/api/v1/put',{method:'POST',headers:{...authorization,'Content-Type':'application/json'},body:legacy},406],
+   ['/api/v1/put',{method:'POST',headers:{...authorization,Accept:UEBA_MEDIA_TYPE,'Content-Type':'application/json'},body:legacy},415],
+   ['/api/v1/put',{method:'POST',headers:{...authorization,Accept:UEBA_MEDIA_TYPE,'Content-Type':UEBA_MEDIA_TYPE+'; charset=utf-8'},body:bytes},415]
+  ]){
+   const response=await fetch(f.base+path,options);
+   assert.equal(response.status,status);assert.equal(response.headers.get('cache-control'),'no-store');assert.equal((await response.arrayBuffer()).byteLength,0);
+  }
+  for(const malformed of [Buffer.from(legacy),bytes.slice(0,-1),Buffer.concat([bytes,bytes])])await fault(await f.call('/api/v1/put',malformed,{token:f.tokens.bot}),400,'bad-envelope');
+  await fault(await get(key),404,'not-found');
+  const committed=await f.call('/api/v1/put',bytes,{token:f.tokens.bot});
+  assert.equal(committed.status,200);assert.equal(committed.headers.get('content-type'),UEBA_MEDIA_TYPE);
+  const receipt=fromBinary(api.PutResult,new Uint8Array(await committed.arrayBuffer()));
+  assert.deepEqual([receipt.key,receipt.revision,receipt.replayed],[key,1,false]);
  });
  it('login ignores stale cookies; rolling cookie flags/restart persistence/logout',async()=>{
   const response=await f.login({Cookie:'haystack-dev=stale'});assert.equal(response.status,200);
@@ -36,14 +56,14 @@ describe('current Scala HTTP/auth/domain',()=>{
   const pair=cookie.split(';')[0];await f.restart();
   const who=await f.call('/api/v1/whoami',undefined,{method:'GET',headers:{Cookie:pair}});assert.equal(who.status,200);assert.ok(who.headers.get('set-cookie').includes('Max-Age=34560000'));
   const identity=decode(api.Identity,await who.json());assert.deepEqual([identity.userId,identity.userType,identity.activityProjectId],['alice','human','agent-activity']);assert.notEqual(identity.tokenId,'browser');
-  const logout=await f.call('/api/v1/logout',{}, {headers:{Cookie:pair,Origin:f.base}});assert.equal(logout.status,200);assert.ok(logout.headers.get('set-cookie').includes('Max-Age=0'));
+  const logout=await f.call('/api/v1/logout',undefined,{headers:{Cookie:pair,Origin:f.base}});assert.equal(logout.status,200);assert.ok(logout.headers.get('set-cookie').includes('Max-Age=0'));
   // Copied session cookies fail after logout, but the declarative bearer remains valid.
   await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',headers:{Cookie:pair}}),401,'unauthorized');
   assert.equal((await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice})).status,200);
  });
  it('Host and Origin validation, cookie CSRF, bearer without browser Origin',async()=>{
   const cookie=(await login()).split(';')[0];
-  await fault(await f.call('/api/v1/put',{}, {headers:{Cookie:cookie}}),403,'forbidden');
+  await fault(await f.call('/api/v1/put',new Uint8Array(),{headers:{Cookie:cookie}}),403,'forbidden');
   await fault(await f.call('/api/v1/login',encode(api.LoginRequest,new api.LoginRequest(f.tokens.alice)),{headers:{Origin:'http://evil.test'}}),403,'forbidden');
   await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice,headers:{Origin:'http://evil.test'}}),403,'forbidden');
   await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice,headers:{Host:'evil.test'}}),403,'forbidden');
@@ -107,7 +127,7 @@ describe('current Scala HTTP/auth/domain',()=>{
   for(const fragment of ['tag:zz','tags:zz','TAG:ZZ']){const suggestions=await f.call('/api/v1/complete',encode(api.QueryRequest,new api.QueryRequest(fragment,fragment.length)),{token:f.tokens.bot});assert.equal(suggestions.status,200);assert.ok(decode(api.CompletionResult,await suggestions.json()).suggestions.includes(fragment.slice(0,fragment.indexOf(':'))+':zzneedle'),'eligible prefix must be selected before100 earlier tags');}
   const values=await f.call('/api/v1/values',encode(api.ValuesRequest,new api.ValuesRequest('type')),{token:f.tokens.bot});assert.ok(decode(api.ValuesResult,await values.json()).values.includes('fact'));
   await fault(await f.call('/api/v1/values',encode(api.ValuesRequest,new api.ValuesRequest('bad')),{token:f.tokens.bot}),404,'not-found');
-  await fault(await f.call('/api/v1/get','{"key":"a:b","key":"c:d","revision":null}',{token:f.tokens.bot}),400,'bad-envelope');
+  await fault(await f.call('/api/v1/get',Buffer.from('{"key":"a:b","key":"c:d","revision":null}'),{token:f.tokens.bot}),400,'bad-envelope');
   await fault(await f.call('/api/v1/search',{query:'',project:null,limit:1,cursor:null,sort:{field:'evil',direction:'asc'}},{token:f.tokens.bot}),400,'bad-envelope');
  });
  it('explicit metadata lexical retrieval, pointer provenance, archived/scope filters, semantic unavailable',async()=>{
@@ -185,8 +205,8 @@ describe('current Scala HTTP/auth/domain',()=>{
   }finally{await g?.stop();await new Promise(resolve=>provider.close(resolve));}
  });
  it('dynamic successes/faults are no-store/no-referrer and oversized envelopes fail closed',async()=>{
-  for(const response of [await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.bot}),await f.call('/api/v1/does-not-exist',{}, {token:f.tokens.bot})]){assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(response.headers.get('referrer-policy'),'no-referrer');}
-  await fault(await f.call('/api/v1/get',' '.repeat(3*1024*1024+1),{token:f.tokens.bot}),413,'too-large');
+  for(const response of [await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.bot}),await f.call('/api/v1/does-not-exist',undefined,{token:f.tokens.bot})]){assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(response.headers.get('referrer-policy'),'no-referrer');}
+  await fault(await f.call('/api/v1/get',Buffer.alloc(3*1024*1024+1),{token:f.tokens.bot}),413,'too-large');
  });
  // The server's limit of a request body, and how much of a refused body it reads at the most before it answers.
  const BodyLimit=3*1024*1024;const RefusedBodyBound=4*BodyLimit;
@@ -198,12 +218,13 @@ describe('current Scala HTTP/auth/domain',()=>{
  const RefusedBodyRepetitions=5;
  // A body the server refuses on a real connection. The suite's fetch reports the server's reset only when it loses a
  // race, so these cases use a socket and say what its client saw.
- const request=(path,presented,framing,body)=>Buffer.concat([Buffer.from(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nContent-Type: application/json\r\nX-Haystack-Version: 1.0.0\r\n${presented}\r\n${framing}\r\n\r\n`),body]);
+ const request=(path,presented,framing,body)=>Buffer.concat([Buffer.from(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAccept: ${UEBA_MEDIA_TYPE}\r\nContent-Type: ${UEBA_MEDIA_TYPE}\r\nX-Haystack-Version: 1.0.0\r\n${presented}\r\n${framing}\r\n\r\n`),body]);
  const post=(framing,body)=>request('/api/v1/get',`Authorization: Bearer ${f.tokens.bot}`,framing,body);
  const answerIn=bytes=>{
   const end=bytes.indexOf('\r\n\r\n');if(end<0)return undefined;
   const head=bytes.subarray(0,end).toString('latin1');const length=Number(/^content-length: (\d+)$/imu.exec(head)[1]);
-  return bytes.length<end+4+length?undefined:[Number(head.split(' ',2)[1]),decode(api.Failure,JSON.parse(bytes.subarray(end+4,end+4+length).toString())).code];
+  assert.equal(/^content-type: (.+)$/imu.exec(head)[1],UEBA_MEDIA_TYPE);
+  return bytes.length<end+4+length?undefined:[Number(head.split(' ',2)[1]),fromBinary(api.Failure,bytes.subarray(end+4,end+4+length)).code];
  };
  // One request on a connection of its own, `message` in one write. The client ends its side when the answer is
  // complete. What it saw until the connection closed: whether the write was taken, the answer and after how long,
@@ -245,11 +266,12 @@ describe('current Scala HTTP/auth/domain',()=>{
    });outgoing.on('error',()=>{response.writeHead(503,{'Cache-Control':'no-store'});response.end();});request.pipe(outgoing);
   });await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
   try{
-   const base=`http://127.0.0.1:${proxy.address().port}`;const headers=token=>({'Content-Type':'application/json',Authorization:'Bearer '+token,'X-Haystack-Version':'1.0.0'});
-   for(const [token,user] of [[f.tokens.alice,'alice'],[f.tokens.bot,'bot']]){const r=await fetch(base+'/api/v1/whoami',{headers:headers(token)});assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');assert.equal(decode(api.Identity,await r.json()).userId,user);}
+   const base=`http://127.0.0.1:${proxy.address().port}`;const headers=token=>({Accept:UEBA_MEDIA_TYPE,Authorization:'Bearer '+token,'X-Haystack-Version':'1.0.0'});
+   for(const [token,user] of [[f.tokens.alice,'alice'],[f.tokens.bot,'bot']]){const r=await fetch(base+'/api/v1/whoami',{headers:headers(token)});assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');assert.equal(r.headers.get('content-type'),UEBA_MEDIA_TYPE);assert.equal(fromBinary(api.Identity,new Uint8Array(await r.arrayBuffer())).userId,user);}
    const title='LOG-TITLE-CANARY';const key='http:LOG-KEY-CANARY';const query='LOG-QUERY-CANARY';
-   const put=await fetch(base+'/api/v1/put',{method:'POST',headers:headers(f.tokens.alice),body:JSON.stringify(encode(api.PutRequest,new api.PutRequest(key,new api.DocumentPayload(document({title})),0,rid())))});assert.equal(put.status,200);
-   for(const text of [query,'unknown:"'+query+'"'])await fetch(base+'/api/v1/search',{method:'POST',headers:headers(f.tokens.alice),body:JSON.stringify(encode(api.SearchRequest,new api.SearchRequest(text,undefined,20,undefined,new api.SearchSort('key','asc'))))});
+   const writing={...headers(f.tokens.alice),'Content-Type':UEBA_MEDIA_TYPE};
+   const put=await fetch(base+'/api/v1/put',{method:'POST',headers:writing,body:binary(api.PutRequest,new api.PutRequest(key,new api.DocumentPayload(document({title})),0,rid()))});assert.equal(put.status,200);
+   for(const text of [query,'unknown:"'+query+'"'])await fetch(base+'/api/v1/search',{method:'POST',headers:writing,body:binary(api.SearchRequest,new api.SearchRequest(text,undefined,20,undefined,new api.SearchSort('key','asc')))});
    const logs=JSON.stringify(rows)+'\n'+f.output();for(const secret of [title,key,query,f.tokens.alice,f.tokens.bot,'Bearer '])assert.ok(!logs.includes(secret));
    assert.ok(f.logs().some(row=>row.route==='put'&&row.result==='ok'&&row.userId==='alice'));assert.equal(rows.length,5);
   }finally{await new Promise(resolve=>proxy.close(resolve));}

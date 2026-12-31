@@ -87,8 +87,8 @@ object NativeAcceptanceDirectory extends munit.Assertions {
       Answer(answer.statusCode, answer.body, answer.headers.firstValue("Set-Cookie").orElse("").takeWhile(_ != ';'))
     }
     private def post(path: String, body: Option[Json], headers: (String, String)*): Answer = send(path)(builder =>
-      headers.foldLeft(builder.header("Content-Type", "application/json").POST(body.fold(HttpRequest.BodyPublishers.noBody())(j => HttpRequest.BodyPublishers.ofString(j.noSpaces))))((b, h) => b.header(h._1, h._2)))
-    private def get(path: String, cookie: String): Answer = send(path)(_.header("Cookie", cookie).GET())
+      headers.foldLeft(UebaClient.post(builder,path,body.map(_.noSpaces)))((b, h) => b.header(h._1, h._2)))
+    private def get(path: String, cookie: String): Answer = send(path)(_.header("Cookie", cookie).header("Accept",UebaClient.media).GET())
     private def ok(answer: Answer, what: String): Answer = {
       assertEquals(answer.status, 200, s"$what: ${answer.text.take(300)} | the server's last lines: ${server.output}")
       answer
@@ -101,40 +101,35 @@ object NativeAcceptanceDirectory extends munit.Assertions {
     }
     /** The session of `cookie`, read and renewed through this serving. */
     def refresh(cookie: String): Unit = { ok(post("/api/session/refresh", None, "Cookie" -> cookie), "session refresh"); () }
-    def ingest(secret: String, request: IngestRequest): IngestReceipt = Wire.decode(IngestReceipt.codecJson,
-      Wire.parse(ok(post("/api/ingest", Some(Wire.encode(IngestRequest.codecJson, request)), "Authorization" -> s"Bearer $secret"), "ingest").text))
+    def ingest(secret: String, request: IngestRequest): IngestReceipt = UebaClient.decode(IngestReceipt.codecUeba,
+      ok(post("/api/ingest", Some(Wire.encode(IngestRequest.codecJson, request)), "Authorization" -> s"Bearer $secret"), "ingest").body)
     /** The status of the revision's manifest. */
     def manifest(cookie: String, receipt: IngestReceipt): Int = get(s"/api/raw/${receipt.sessionId}/${receipt.revision}", cookie).status
     /** The manifest of the revision and the bytes of its one file are the request's. */
     def readBack(cookie: String, receipt: IngestReceipt, request: IngestRequest, what: String): Unit = {
       val path = s"/api/raw/${receipt.sessionId}/${receipt.revision}"
-      val files = Wire.decode(RawManifest.codecJson, Wire.parse(ok(get(path, cookie), s"$what: manifest").text)).files.toVector
+      val files = UebaClient.decode(RawManifest.codecUeba,ok(get(path, cookie), s"$what: manifest").body).files.toVector
       assertEquals(files.map(file => ok(get(s"$path/${file.index}", cookie), s"$what: file").body.toVector), Vector(content(request)), s"$what: the bytes read back")
     }
     /** `operation` over a browser WebSocket of the signed-in user, after its Hello: the answer. No message is quoted. */
     def operate(cookie: String, operation: Operation): Result = {
-      val inbox = new LinkedBlockingQueue[String]()
-      val listener = new WebSocket.Listener {
-        private val text = new java.lang.StringBuilder()
-        override def onText(ws: WebSocket, part: CharSequence, last: Boolean): CompletionStage[?] = {
-          text.append(part)
-          if (last) { inbox.offer(text.toString); text.setLength(0) }
-          ws.request(1); CompletableFuture.completedFuture(null)
-        }
-        override def onClose(ws: WebSocket, code: Int, reason: String): CompletionStage[?] = { inbox.offer(s"closed $code"); CompletableFuture.completedFuture(null) }
+      val inbox = new LinkedBlockingQueue[Either[Int,ServerEnvelope]]()
+      val listener = new UebaClient.Listener {
+        def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(Right(value)); () }
+        override def onClose(ws: WebSocket, code: Int, reason: String): CompletionStage[?] = { inbox.offer(Left(code)); CompletableFuture.completedFuture(null) }
       }
       val ws = http.newWebSocketBuilder().header("Origin", base).header("Cookie", cookie).connectTimeout(limit)
         .buildAsync(URI.create(s"ws://127.0.0.1:${server.port}/api/ws"), listener).get(bound.toNanos, TimeUnit.NANOSECONDS)
       try {
         def one(sent: Operation): Result = {
           val id = UUID.randomUUID()
-          ws.sendText(Wire.encode(ClientEnvelope.codecJson, ClientEnvelope(id, sent)).noSpaces, true).get(bound.toNanos, TimeUnit.NANOSECONDS)
+          UebaClient.send(ws, ClientEnvelope(id, sent)).get(bound.toNanos, TimeUnit.NANOSECONDS)
           val deadline = System.nanoTime() + bound.toNanos
           var found = Option.empty[Result]
           while (found.isEmpty) {
             val message = inbox.poll(math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
-            assert(message != null && !message.startsWith("closed "), s"the WebSocket ${if (message == null) "did not answer" else message} | the server's last lines: ${server.output}")
-            found = Try(Wire.decode(ServerEnvelope.codecJson, Wire.parse(message))).toOption.filter(_.requestId == id).map(_.result)
+            assert(message != null && message.isRight, s"the WebSocket ${if (message == null) "did not answer" else "closed"} | the server's last lines: ${server.output}")
+            found = message.toOption.filter(_.requestId == id).map(_.result)
           }
           found.get
         }

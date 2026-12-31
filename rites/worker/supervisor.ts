@@ -32,7 +32,7 @@ import {
 import { TreeKiller } from "./kill.js";
 import { loadRunEnvironment, type RunEnvironment } from "./run-env.js";
 import { readAllBounded } from "./stdio.js";
-import { decodeRunRequest, decodeRunResult, encodeRunResult, MAX_FRAME_BYTES } from "../protocol/protocol.js";
+import { decodeRunRequest, decodeRunResult, encodeRunResult, frameComplete, MAX_FRAME_BYTES } from "../protocol/protocol.js";
 import { RunOutcome } from "../generated/typescript/rites/worker/RunOutcome.js";
 import { RunRequest } from "../generated/typescript/rites/worker/RunRequest.js";
 import { RunResult } from "../generated/typescript/rites/worker/RunResult.js";
@@ -72,40 +72,20 @@ function statExisting(path: string, label: string, wantDirectory: boolean): stri
 }
 
 class OutputCapture {
-  private readonly chunks: Buffer[] = [];
+  private readonly bytes = Buffer.alloc(MAX_FRAME_BYTES);
   private total = 0;
-  private newlineIndex = -1;
-  overflow = false;
-  extraOutput = false;
 
   push(chunk: Buffer): void {
-    if (this.newlineIndex >= 0) {
-      this.extraOutput = true;
-      return;
-    }
+    if (this.total + chunk.byteLength <= MAX_FRAME_BYTES) this.bytes.set(chunk, this.total);
     this.total += chunk.byteLength;
-    if (this.total > MAX_FRAME_BYTES) {
-      this.overflow = true;
-      return;
-    }
-    const newline = chunk.indexOf(0x0a);
-    if (newline >= 0) {
-      this.chunks.push(chunk.subarray(0, newline));
-      this.newlineIndex = this.total - chunk.byteLength + newline;
-      if (chunk.byteLength > newline + 1) {
-        this.extraOutput = true;
-      }
-      return;
-    }
-    this.chunks.push(chunk);
   }
 
   frameComplete(): boolean {
-    return this.newlineIndex >= 0 && !this.overflow && !this.extraOutput;
+    return this.total <= MAX_FRAME_BYTES && frameComplete(this.frameBytes());
   }
 
   frameBytes(): Buffer {
-    return Buffer.concat(this.chunks);
+    return this.bytes.subarray(0, this.total);
   }
 }
 
@@ -120,8 +100,7 @@ class StderrCapture {
 }
 
 function emit(frame: RunResult): void {
-  const bytes = encodeRunResult(frame);
-  writeSync(1, Buffer.concat([Buffer.from(bytes), Buffer.from("\n")]));
+  writeSync(1, encodeRunResult(frame));
 }
 
 async function supervise(argv: string[], environment: RunEnvironment): Promise<number> {

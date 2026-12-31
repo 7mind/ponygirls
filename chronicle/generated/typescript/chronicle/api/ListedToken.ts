@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {TokenInfo, TokenInfo_JsonCodec} from './TokenInfo.js'
-import {TokenSource, TokenSource_JsonCodec} from './TokenSource.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {TokenInfo, TokenInfo_JsonCodec, TokenInfo_UEBACodec} from './TokenInfo.js'
+import {TokenSource, TokenSource_JsonCodec, TokenSource_UEBACodec} from './TokenSource.js'
 
 export class ListedToken implements BaboonGeneratedLatest {
     private readonly _info: TokenInfo;
@@ -67,6 +67,9 @@ export class ListedToken implements BaboonGeneratedLatest {
     public static jsonCodec(): ListedToken_JsonCodec {
         return ListedToken_JsonCodec.instance
     }
+    public static binCodec(): ListedToken_UEBACodec {
+        return ListedToken_UEBACodec.instance
+    }
 }
 
 export class ListedToken_JsonCodec {
@@ -108,5 +111,76 @@ export class ListedToken_JsonCodec {
     public static lazyInstance = new Lazy(() => new ListedToken_JsonCodec())
     public static get instance(): ListedToken_JsonCodec {
         return ListedToken_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ListedToken_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ListedToken, writer: BaboonBinWriter): void {
+        if (this !== ListedToken_UEBACodec.lazyInstance.value) {
+            ListedToken_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                TokenInfo_UEBACodec.instance.encode(ctx, value.info, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                TokenSource_UEBACodec.instance.encode(ctx, value.source, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            TokenInfo_UEBACodec.instance.encode(ctx, value.info, writer);
+            TokenSource_UEBACodec.instance.encode(ctx, value.source, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ListedToken {
+        if (this !== ListedToken_UEBACodec .lazyInstance.value) {
+            return ListedToken_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const info = TokenInfo_UEBACodec.instance.decode(ctx, reader);
+        const source = TokenSource_UEBACodec.instance.decode(ctx, reader);
+        return new ListedToken(
+            info,
+            source,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ListedToken_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ListedToken_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ListedToken'
+    public baboonTypeIdentifier() {
+        return ListedToken_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ListedToken_UEBACodec())
+    public static get instance(): ListedToken_UEBACodec {
+        return ListedToken_UEBACodec.lazyInstance.value
     }
 }

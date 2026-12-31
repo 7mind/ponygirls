@@ -1,9 +1,10 @@
 import * as api from '../../generated/typescript/haystack/api/index.js';
-import {BaboonCodecContext} from '../../generated/typescript/BaboonSharedRuntime.js';
+import {BaboonCodecContext,type BaboonBinCodec,type BaboonJsonCodec as Codec} from '../../generated/typescript/BaboonSharedRuntime.js';
 import {object, PROTOCOL} from './core.ts';
 import {isLosslessNumber} from '../../web/src/lossless-json.ts';
 export {api};
-export interface Codec<T> {encode(context: BaboonCodecContext,value:T):unknown;decode(context:BaboonCodecContext,json:unknown):T}
+// The JSON projection belongs to local files, command inputs and stdout only.
+export interface Message<T> {jsonCodec():Codec<T>;binCodec():BaboonBinCodec<T>}
 export type Schema = 'str'|'i32'|'f64'|'i64'|'bit'|{readonly optional:Schema}|{readonly list:Schema}|{readonly shape:Readonly<Record<string,Schema>>}|{readonly enum:readonly string[]};
 const optional=(s:Schema):Schema=>({optional:s});const list=(s:Schema):Schema=>({list:s});const shape=(s:Readonly<Record<string,Schema>>):Schema=>({shape:s});
 const metadata=shape({createdAt:'str',createdBy:'str',modifiedAt:'str',modifiedBy:'str'});
@@ -11,7 +12,6 @@ const document=shape({json:'str'});
 const span=shape({message:'str',start:'i32',end:'i32'});
 const sort=shape({field:{enum:['key','title','project','type','status','importance','human-attention','modified-at','revision']},direction:{enum:['asc','desc']}});
 const mode:Schema={enum:['Lexical','Semantic','Hybrid']};
-export const failureSchema=shape({code:'str',message:'str',spans:list(span),currentRevision:optional('i32')});
 export const liveSchema=shape({kind:{enum:['ping','pong','changed']},key:optional('str'),revision:optional('i32'),nonce:optional('str'),clientTs:optional('f64'),serverTs:optional('f64')});
 export const identitySchema=shape({userId:'str',userType:{enum:['human','agent']},tokenId:'str',activityProjectId:'str'});
 export const itemSchema=shape({key:'str',revision:'i32',document,metadata});
@@ -68,17 +68,17 @@ export function materialize(schema:Schema,value:unknown):unknown {
   if('enum'in schema)return value;
   return Object.fromEntries(Object.entries(value as Record<string,unknown>).map(([name,child])=>[name,materialize(schema.shape[name]!,child)]));
 }
-interface Descriptor<T,U> {readonly path:string;readonly request:Codec<T>;readonly input:Schema;readonly response:Codec<U>;readonly output:Schema}
-function route<T,U>(path:string,request:Codec<T>,input:Schema,response:Codec<U>,output:Schema):Descriptor<T,U>{return{path,request,input,response,output};}
+interface Descriptor<T,U> {readonly path:string;readonly request:Message<T>;readonly input:Schema;readonly response:Message<U>;readonly output:Schema}
+function route<T,U>(path:string,request:Message<T>,input:Schema,response:Message<U>,output:Schema):Descriptor<T,U>{return{path,request,input,response,output};}
 export const routes = {
-  get:route('/api/v1/get',api.GetRequest.jsonCodec(),shape({key:'str',revision:optional('i32')}),api.Item.jsonCodec(),itemSchema),
-  put:route('/api/v1/put',api.PutRequest.jsonCodec(),shape({key:'str',document,expectedRevision:'i32',requestId:'str'}),api.PutResult.jsonCodec(),shape({key:'str',revision:'i32',metadata,replayed:'bit'})),
-  search:route('/api/v1/search',api.SearchRequest.jsonCodec(),shape({query:'str',project:optional('str'),limit:'i32',cursor:optional('str'),sort}),api.SearchResult.jsonCodec(),shape({items:list(summary),cursor:optional('str')})),
-  history:route('/api/v1/history',api.HistoryRequest.jsonCodec(),shape({key:'str'}),api.HistoryResult.jsonCodec(),shape({revisions:list(shape({revision:'i32',modifiedAt:'str',modifiedBy:'str',tokenId:'str'}))})),
-  analyze:route('/api/v1/query/analyze',api.QueryRequest.jsonCodec(),shape({query:'str',caret:'i32'}),api.AnalyzeResult.jsonCodec(),shape({valid:'bit',spans:list(span)})),
-  complete:route('/api/v1/complete',api.QueryRequest.jsonCodec(),shape({query:'str',caret:'i32'}),api.CompletionResult.jsonCodec(),shape({suggestions:list('str')})),
-  values:route('/api/v1/values',api.ValuesRequest.jsonCodec(),shape({field:'str'}),api.ValuesResult.jsonCodec(),shape({values:list('str')})),
-  retrieve:route('/api/v1/retrieve',api.RetrieveRequest.jsonCodec(),shape({query:'str',mode,project:optional('str'),includeArchived:'bit',offset:'i32',limit:'i32'}),api.RetrieveResult.jsonCodec(),shape({sources:list(shape({key:'str',revision:'i32',pointer:'str',text:'str',score:'f64',generation:'str',profile:optional('str'),embeddingSpace:optional('str'),policy:'str',field:'str',start:optional('i32'),end:optional('i32')})),mode,countScope:{enum:['ExactMatches','CandidateWindow']},total:'i64',rankingLimit:optional('i32'),pending:'i64'})),
+  get:route('/api/v1/get',api.GetRequest,shape({key:'str',revision:optional('i32')}),api.Item,itemSchema),
+  put:route('/api/v1/put',api.PutRequest,shape({key:'str',document,expectedRevision:'i32',requestId:'str'}),api.PutResult,shape({key:'str',revision:'i32',metadata,replayed:'bit'})),
+  search:route('/api/v1/search',api.SearchRequest,shape({query:'str',project:optional('str'),limit:'i32',cursor:optional('str'),sort}),api.SearchResult,shape({items:list(summary),cursor:optional('str')})),
+  history:route('/api/v1/history',api.HistoryRequest,shape({key:'str'}),api.HistoryResult,shape({revisions:list(shape({revision:'i32',modifiedAt:'str',modifiedBy:'str',tokenId:'str'}))})),
+  analyze:route('/api/v1/query/analyze',api.QueryRequest,shape({query:'str',caret:'i32'}),api.AnalyzeResult,shape({valid:'bit',spans:list(span)})),
+  complete:route('/api/v1/complete',api.QueryRequest,shape({query:'str',caret:'i32'}),api.CompletionResult,shape({suggestions:list('str')})),
+  values:route('/api/v1/values',api.ValuesRequest,shape({field:'str'}),api.ValuesResult,shape({values:list('str')})),
+  retrieve:route('/api/v1/retrieve',api.RetrieveRequest,shape({query:'str',mode,project:optional('str'),includeArchived:'bit',offset:'i32',limit:'i32'}),api.RetrieveResult,shape({sources:list(shape({key:'str',revision:'i32',pointer:'str',text:'str',score:'f64',generation:'str',profile:optional('str'),embeddingSpace:optional('str'),policy:'str',field:'str',start:optional('i32'),end:optional('i32')})),mode,countScope:{enum:['ExactMatches','CandidateWindow']},total:'i64',rankingLimit:optional('i32'),pending:'i64'})),
 };
 export type Operation=keyof typeof routes;
 export const context=BaboonCodecContext.Default;

@@ -3,8 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json/v2"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,38 +15,82 @@ import (
 )
 
 const (
-	maxLine        = 8192
-	controlTimeout = 10 * time.Second
-	keyAlphabet    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+	maxRequestBytes = 8192
+	maxReplyBytes   = 4096
+	controlTimeout  = 10 * time.Second
+	keyAlphabet     = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
-type request struct {
-	Operation string  `json:"operation"`
-	Owner     owner   `json:"owner"`
-	AuthKey   *string `json:"authKey"`
-}
-
-func execute(c controller, line []byte) (status, error) {
-	var r request
-	if json.Unmarshal(line, &r, json.RejectUnknownMembers(true)) != nil || !r.Owner.valid() || r.AuthKey == nil {
+func execute(c controller, data []byte) (status, error) {
+	r := uebaReader{data: data}
+	request := readGatewayRequest(&r)
+	id := owner(request.Owner)
+	if !r.complete() || !id.valid() {
 		return status{}, invalid
 	}
-	if r.Operation == "connect" {
-		tail, ok := strings.CutPrefix(*r.AuthKey, "tskey-auth-")
+	switch operation := request.Operation.(type) {
+	case wireNetworkRequestConnect:
+		tail, ok := strings.CutPrefix(operation.AuthKey, "tskey-auth-")
 		if !ok || len(tail) < 1 || len(tail) > 512 || strings.Trim(tail, keyAlphabet) != "" {
 			return status{}, invalid
 		}
-		return c.Connect(r.Owner, *r.AuthKey)
+		return c.Connect(id, operation.AuthKey)
+	case wireNetworkRequestStatus:
+		return c.Status(id), nil
+	case wireNetworkRequestDisconnect:
+		return c.Disconnect(id)
+	default:
+		return status{}, invalid
 	}
-	if *r.AuthKey == "" {
-		switch r.Operation {
-		case "status":
-			return c.Status(r.Owner), nil
-		case "disconnect":
-			return c.Disconnect(r.Owner)
+}
+
+func optionalText(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func reply(s status, err error) wireGatewayReply {
+	switch err {
+	case invalid:
+		return wireGatewayReplyInvalid{}
+	case conflict:
+		return wireGatewayReplyConflict{}
+	case nil:
+		var state wireNetworkState
+		switch s.State {
+		case "off":
+			state = wireNetworkStateOff
+		case "connecting":
+			state = wireNetworkStateConnecting
+		case "online":
+			state = wireNetworkStateOnline
+		case "failed":
+			state = wireNetworkStateFailed
+		default:
+			return wireGatewayReplyUnavailable{}
 		}
+		return wireGatewayReplyStatus{state, s.URL, optionalText(string(s.Reason)), optionalText(s.Detail)}
+	default:
+		return wireGatewayReplyUnavailable{}
 	}
-	return status{}, invalid
+}
+
+// One value per direction. Wait for the caller's half-close before any
+// effects, so a valid prefix followed by more bytes is not a request.
+func control(c controller, src io.Reader) wireGatewayReply {
+	in := bufio.NewReader(src)
+	// Reject an invalid compact product header even if the peer waits for
+	// a reply without closing its write side.
+	if first, err := in.Peek(1); err != nil || first[0] != 0 {
+		return wireGatewayReplyInvalid{}
+	}
+	data, err := io.ReadAll(io.LimitReader(in, maxRequestBytes+1))
+	if err != nil || len(data) > maxRequestBytes {
+		return wireGatewayReplyInvalid{}
+	}
+	return reply(execute(c, data))
 }
 
 func handle(c controller, conn net.Conn) {
@@ -54,26 +98,9 @@ func handle(c controller, conn net.Conn) {
 	if conn.SetDeadline(time.Now().Add(controlTimeout)) != nil {
 		return
 	}
-	line, err := bufio.NewReaderSize(conn, maxLine+1).ReadSlice('\n')
-	var result status
-	if err != nil || len(line) > maxLine {
-		err = invalid
-	} else {
-		result, err = execute(c, line)
-	}
-	var data []byte
-	if err == nil {
-		data, err = json.Marshal(result)
-	} else {
-		if err != invalid && err != conflict {
-			err = unavailable
-		}
-		data, err = json.Marshal(struct {
-			Error string `json:"error"`
-		}{err.Error()})
-	}
-	if err == nil {
-		conn.Write(append(data, '\n'))
+	data := control(c, conn).appendUEBA(nil)
+	if len(data) <= maxReplyBytes {
+		conn.Write(data)
 	}
 }
 

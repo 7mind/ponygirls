@@ -219,8 +219,12 @@ class TargetSearchTests(unittest.TestCase):
                 count=len(model.snapshot());rid=uuid4();connection=http.client.HTTPConnection('127.0.0.1',server.bound_port,timeout=10)
                 try:
                     command=cp.Command_Search(cp.SearchQuery('hayneedle',cp.SearchMode.Semantic,cp.SearchFilter(None,None,None,[],None,None),20,None))
-                    connection.request('POST','/api/current',cp.dumps(cp.ClientEnvelope(rid,cp.API_VERSION,command)),{'Content-Type':'application/json'})
-                    response=connection.getresponse();response.read();self.assertEqual(response.status,401)
+                    connection.request('POST','/api/current',cp.encode_ueba(cp.ClientEnvelope(rid,cp.API_VERSION,command)),
+                        {'Content-Type':cp.UEBA_MEDIA_TYPE,'Accept':cp.UEBA_MEDIA_TYPE})
+                    response=connection.getresponse();self.assertEqual(response.status,401)
+                    self.assertEqual(response.getheader('Content-Type'),cp.UEBA_MEDIA_TYPE)
+                    refusal=cp.decode_ueba(cp.ServerEnvelope,response.read())
+                    self.assertEqual(refusal.result.failure.code,cp.ErrorCode.Unauthorized)
                 finally:connection.close()
                 self.assertEqual(len(model.snapshot()),count)
                 model.fail_all=True

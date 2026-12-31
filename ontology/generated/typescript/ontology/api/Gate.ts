@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum Gate {
     Completion = "Completion",
@@ -50,5 +50,50 @@ export class Gate_JsonCodec {
     public static lazyInstance = new Lazy(() => new Gate_JsonCodec())
     public static get instance(): Gate_JsonCodec {
         return Gate_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Gate_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: Gate, writer: BaboonBinWriter): void {
+        if (this !== Gate_UEBACodec.lazyInstance.value) {
+            Gate_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "Completion": BinTools.writeByte(writer, 0); break;
+                case "Fulfillment": BinTools.writeByte(writer, 1); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): Gate {
+        if (this !== Gate_UEBACodec .lazyInstance.value) {
+            return Gate_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Completion" as Gate;
+                case 1: return "Fulfillment" as Gate;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Gate_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return Gate_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#Gate'
+    public baboonTypeIdentifier() {
+        return Gate_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Gate_UEBACodec())
+    public static get instance(): Gate_UEBACodec {
+        return Gate_UEBACodec.lazyInstance.value
     }
 }

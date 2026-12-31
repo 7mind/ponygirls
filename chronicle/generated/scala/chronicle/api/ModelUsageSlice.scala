@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeOption
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class ModelUsageSlice(
@@ -33,6 +35,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ModelUsageSlice] = ModelUsageSlice_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ModelUsageSlice] = ModelUsageSlice_UEBACodec.instance
   }
   
   object ModelUsageSlice_JsonCodec extends BaboonJsonCodec.BaseGenerated[ModelUsageSlice, BaboonJsonCodec[ModelUsageSlice]] {
@@ -84,5 +87,192 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ModelUsageSlice]] = Lazy(ModelUsageSlice_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ModelUsageSlice]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ModelUsageSlice] = LazyInstance.value
+  }
+  
+  
+  object ModelUsageSlice_UEBACodec extends BaboonBinCodec.BaseGenerated[ModelUsageSlice, BaboonBinCodec[ModelUsageSlice]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ModelUsageSlice): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // purpose: chronicle.api/:#ModelPurpose
+              val before = writeMemoryStream.size()
+              ModelPurpose_UEBACodec.instance.encode(ctx, fakeWriter, value.purpose)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // inFlight: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.inFlight)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // finishedCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.finishedCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // failedCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.failedCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // cancelledCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.cancelledCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // invalidUsageCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.invalidUsageCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // input: chronicle.api/:#TokenRateWindow
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              TokenRateWindow_UEBACodec.instance.encode(ctx, fakeWriter, value.input)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // output: #opt[chronicle.api/:#TokenRateWindow]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.output.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                TokenRateWindow_UEBACodec.instance.encode(ctx, fakeWriter, value.output.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // reasoningSubset: #opt[chronicle.api/:#TokenRateWindow]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.reasoningSubset.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                TokenRateWindow_UEBACodec.instance.encode(ctx, fakeWriter, value.reasoningSubset.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        ModelPurpose_UEBACodec.instance.encode(ctx, writer, value.purpose)
+        writer.writeInt(value.inFlight)
+        writer.writeLong(value.finishedCalls)
+        writer.writeLong(value.failedCalls)
+        writer.writeLong(value.cancelledCalls)
+        writer.writeLong(value.invalidUsageCalls)
+        TokenRateWindow_UEBACodec.instance.encode(ctx, writer, value.input)
+        if (value.output.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          TokenRateWindow_UEBACodec.instance.encode(ctx, writer, value.output.get)
+        }
+        if (value.reasoningSubset.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          TokenRateWindow_UEBACodec.instance.encode(ctx, writer, value.reasoningSubset.get)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ModelUsageSlice] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          ModelUsageSlice(
+            purpose = ModelPurpose_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            inFlight = wire.readInt(),
+            finishedCalls = wire.readLong(),
+            failedCalls = wire.readLong(),
+            cancelledCalls = wire.readLong(),
+            invalidUsageCalls = wire.readLong(),
+            input = TokenRateWindow_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            output = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(TokenRateWindow_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            reasoningSubset = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(TokenRateWindow_UEBACodec.instance.decode(ctx, wire).toTry.get))
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // input: chronicle.api/:#TokenRateWindow
+      // output: #opt[chronicle.api/:#TokenRateWindow]
+      // reasoningSubset: #opt[chronicle.api/:#TokenRateWindow]
+      3
+    }
+  
+    def baboonDomainVersion: String = ModelUsageSlice.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ModelUsageSlice.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ModelUsageSlice.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ModelUsageSlice]] = Lazy(ModelUsageSlice_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ModelUsageSlice]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ModelUsageSlice] = LazyInstance.value
   }
 }

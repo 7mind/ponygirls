@@ -1,77 +1,16 @@
 import { useEffect, useState } from 'react';
-import { ActivityJobScope } from '../api.ts';
+import { ActivityJobScope, IndexingProgress, type IndexingWindowBucket } from '../api.ts';
+import { acceptUeba, readUeba } from '../transport/http.ts';
 import { addMetadataFilter } from '../expression.ts';
 import { formatRoute } from '../router.ts';
 import { jobsRouteFor } from './state.ts';
 
-export interface WindowBucket {
-  readonly label: string;
-  readonly done: number;
-  readonly queued: number;
+// Keep i64 counters exact; only plot dimensions and ratios need floating point.
+function pct(part: bigint, whole: bigint): string {
+  return whole <= 0n ? '0%' : `${(100 * Number(part) / Number(whole)).toFixed(1)}%`;
 }
-export interface ActiveJobSlot {
-  readonly jobId: string;
-  readonly project: string;
-  readonly completedWindows: number;
-  readonly totalWindows: number | null;
-  readonly bulk: boolean;
-}
-export interface ProvenanceRow {
-  readonly model: string;
-  readonly count: number;
-}
-export interface FailureGroup {
-  readonly stage: string;
-  readonly error: string;
-  readonly count: number;
-}
-export interface IndexingProgressData {
-  readonly owner: string;
-  readonly sessions: {
-    readonly total: number;
-    readonly indexedCurrent: number;
-    readonly olderProfile: number;
-    readonly awaiting: number;
-    readonly queued: number;
-    readonly running: number;
-    readonly failed: number;
-    readonly orphaned: number;
-  };
-  readonly annotation: {
-    readonly servingModel: string;
-    readonly servingRevision: string;
-    readonly servingPolicy: string;
-    readonly profileIdentity: string;
-    readonly slots: number;
-    readonly claimOrder: string;
-    readonly bulkLanes: number;
-    readonly largeLanes: number;
-    readonly provenance: readonly ProvenanceRow[];
-    readonly windowBuckets: readonly WindowBucket[];
-    readonly knownWindowsCompleted: number;
-    readonly knownWindowsTotal: number;
-    readonly activeJobs: readonly ActiveJobSlot[];
-  };
-  readonly tagging: {
-    readonly totalPassages: number;
-    readonly taggedSessions: number;
-    readonly totalTags: number;
-  };
-  readonly embedding: {
-    readonly model: string;
-    readonly revision: string;
-    readonly embeddedPieces: number;
-    readonly pendingPieces: number;
-    readonly waitingSessions: number;
-  };
-  readonly failures: readonly FailureGroup[];
-}
-
-function pct(part: number, whole: number): string {
-  return whole <= 0 ? '0%' : `${(100 * part / whole).toFixed(1)}%`;
-}
-function share(part: number, whole: number): string {
-  return whole <= 0 ? '0%' : `${(100 * part / whole).toFixed(2)}%`;
+function share(part: number | bigint, whole: number | bigint): string {
+  return whole <= 0 ? '0%' : `${(100 * Number(part) / Number(whole)).toFixed(2)}%`;
 }
 function shortProject(path: string): string {
   if (!path) return '—';
@@ -79,8 +18,8 @@ function shortProject(path: string): string {
   return parts.length <= 2 ? path : parts.slice(-2).join('/');
 }
 
-function WindowHistogram({ buckets }: { buckets: readonly WindowBucket[] }) {
-  const maxV = Math.max(1, ...buckets.map(b => b.done + b.queued));
+function WindowHistogram({ buckets }: { buckets: readonly IndexingWindowBucket[] }) {
+  const maxV = buckets.reduce((max, b) => Math.max(max, Number(b.done + b.queued)), 1);
   const width = 480;
   const height = 148;
   const padL = 12;
@@ -94,8 +33,8 @@ function WindowHistogram({ buckets }: { buckets: readonly WindowBucket[] }) {
       {buckets.map((b, i) => {
         const cx = padL + i * colW + colW / 2;
         const x = cx - barW / 2;
-        const hDone = (b.done / maxV) * plotH;
-        const hQueued = (b.queued / maxV) * plotH;
+        const hDone = (Number(b.done) / maxV) * plotH;
+        const hQueued = (Number(b.queued) / maxV) * plotH;
         const yQueued = padT + plotH - hDone - hQueued;
         const yDone = padT + plotH - hDone;
         const total = b.done + b.queued;
@@ -113,19 +52,19 @@ function WindowHistogram({ buckets }: { buckets: readonly WindowBucket[] }) {
 }
 
 export function IndexingPipeline({ ownerId, refreshKey }: { ownerId: string; refreshKey: string }) {
-  const [data, setData] = useState<IndexingProgressData | null>(null);
+  const [data, setData] = useState<IndexingProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/indexing/v1/progress', { credentials: 'same-origin', signal: controller.signal })
+    fetch('/api/indexing/v1/progress', { credentials: 'same-origin', redirect: 'error', headers: acceptUeba, signal: controller.signal })
       .then(async res => {
         if (res.status === 404) { setError(null); return null; }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as IndexingProgressData;
+        return readUeba(res, IndexingProgress.binCodec());
       })
-      .then(json => {
-        if (json !== null && json.owner === ownerId) { setData(json); setError(null); }
+      .then(progress => {
+        if (progress !== null && progress.owner === ownerId) { setData(progress); setError(null); }
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -140,9 +79,9 @@ export function IndexingPipeline({ ownerId, refreshKey }: { ownerId: string; ref
   if (data === null) return null;
 
   const { sessions, annotation, tagging, embedding, failures } = data;
-  const provTotal = annotation.provenance.reduce((acc, r) => acc + r.count, 0);
-  const olderQueued = Math.min(sessions.olderProfile, sessions.awaiting);
-  const newAwaiting = Math.max(0, sessions.awaiting - olderQueued);
+  const provTotal = annotation.provenance.reduce((acc, r) => acc + r.count, 0n);
+  const olderQueued = sessions.olderProfile < sessions.awaiting ? sessions.olderProfile : sessions.awaiting;
+  const newAwaiting = sessions.awaiting - olderQueued;
   const totalPieces = embedding.embeddedPieces + embedding.pendingPieces;
   const failedLink = formatRoute(jobsRouteFor(addMetadataFilter('', 'status', 'failed'), ActivityJobScope.Current));
 
@@ -169,7 +108,7 @@ export function IndexingPipeline({ ownerId, refreshKey }: { ownerId: string; ref
             <a className={`tile ${sessions.failed > 0 ? 'tile-danger' : ''}`} href={failedLink}>
               <span className="tile-label">Errored / stuck</span>
               <span className="tile-value">{sessions.failed.toLocaleString()}</span>
-              <span className="tile-note">{sessions.orphaned === 0 ? '0 orphaned without a job' : `${sessions.orphaned.toLocaleString()} orphaned without a job`}</span>
+              <span className="tile-note">{sessions.orphaned === 0n ? '0 orphaned without a job' : `${sessions.orphaned.toLocaleString()} orphaned without a job`}</span>
             </a>
           </div>
           <div className="bar" role="img" aria-label={`Sessions: ${sessions.indexedCurrent} indexed, ${olderQueued} older profile queued, ${newAwaiting} awaiting, ${sessions.failed} failed`}>

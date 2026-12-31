@@ -1,4 +1,4 @@
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { decodeUeba, encodeUeba } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import { LiveFrame } from "../../generated/typescript/haystack/api/LiveFrame.ts";
 
 export type ConnectionState = "NEW" | "ALIVE" | "STALE" | "DEAD";
@@ -7,7 +7,8 @@ interface RttSample { at: number; value: number }
 export interface LiveSocketEvents { open: Event; message: MessageEvent; close: CloseEvent; error: Event }
 export interface LiveSocket {
   readonly readyState: number;
-  send(data: string): void;
+  binaryType: BinaryType;
+  send(data: Uint8Array<ArrayBuffer>): void;
   close(code: number, reason: string): void;
   addEventListener<K extends keyof LiveSocketEvents>(type: K, listener: (event: LiveSocketEvents[K]) => void): void;
 }
@@ -43,6 +44,7 @@ export interface ConnectionListener {
 
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
+const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_MS = 10_000;
 const PONG_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -153,7 +155,7 @@ export class ConnectionManager {
     if (this.attempts >= MAX_ATTEMPTS) { this.stop("Retry limit reached; try again manually"); return; }
     this.attempts++; this.backoff = null; this.deferred = false;
     let socket: LiveSocket;
-    try { socket = this.runtime.open(this.url); }
+    try { socket = this.runtime.open(this.url); socket.binaryType = "arraybuffer"; }
     catch { this.log("Unable to create transport"); this.schedule(); return; }
     const c: Connection = { id: ++this.nextId, socket, state: "NEW", created: this.runtime.now(), staleAt: null,
       deadAt: null, lastPing: 0, pings: new Map(), verified: null, samples: [], sent: 0, missed: 0 };
@@ -176,12 +178,10 @@ export class ConnectionManager {
 
   private message(c: Connection, event: MessageEvent): void {
     if (!this.current(c)) return;
-    let frame: unknown;
-    try { frame = JSON.parse(String(event.data)); }
-    catch { this.stop("Invalid server JSON"); return; }
-    if (typeof frame !== "object" || frame === null) { this.stop("Invalid server frame"); return; }
+    if (!(event.data instanceof ArrayBuffer)) { this.stop("Expected a binary UEBA server frame"); return; }
+    if (event.data.byteLength > MAX_FRAME_BYTES) { this.stop("Server frame too large"); return; }
     let message: LiveFrame;
-    try { message = LiveFrame.jsonCodec().decode(BaboonCodecContext.Default, frame); }
+    try { message = decodeUeba(LiveFrame.binCodec(), new Uint8Array(event.data)); }
     catch { this.stop("Invalid server frame"); return; }
     if (message.kind === "pong" && typeof message.nonce === "string" && typeof message.serverTs === "number" && Number.isFinite(message.serverTs)) {
       const ping = c.pings.get(message.nonce);
@@ -203,8 +203,7 @@ export class ConnectionManager {
     const nonce = this.runtime.nonce();
     const now = this.runtime.now();
     c.pings.set(nonce, { sent: now, missed: false }); c.lastPing = now; c.sent++;
-    c.socket.send(JSON.stringify(LiveFrame.jsonCodec().encode(BaboonCodecContext.Default,
-      new LiveFrame("ping", undefined, undefined, nonce, now, undefined))));
+    c.socket.send(encodeUeba(LiveFrame.binCodec(), new LiveFrame("ping", undefined, undefined, nonce, now, undefined)));
     this.publish();
   }
 

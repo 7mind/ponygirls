@@ -293,12 +293,13 @@ class TargetServer:
         import http.client
         rid=uuid4();origin=urlsplit(self.effective_api_origin)
         conn=http.client.HTTPConnection(self.config.get('listen_address','127.0.0.1'),self.bound_port,timeout=10)
-        headers={'Host':origin.netloc,'Content-Type':'application/json'}
+        headers={'Host':origin.netloc,'Accept':cp.UEBA_MEDIA_TYPE,'Content-Type':cp.UEBA_MEDIA_TYPE}
         if origin.scheme=='https':headers['X-Forwarded-Proto']='https'
         try:
-            conn.request('POST','/api/current',body=cp.dumps(cp.ClientEnvelope(rid,cp.API_VERSION,cp.Command_Version())),headers=headers)
+            conn.request('POST','/api/current',body=cp.encode_ueba(cp.ClientEnvelope(rid,cp.API_VERSION,cp.Command_Version())),headers=headers)
             response=conn.getresponse();payload=response.read(4194305)
-            if response.status!=200 or len(payload)>4194304:raise RuntimeError('target Version readiness probe failed')
+            if response.status!=200 or response.getheader('Content-Type')!=cp.UEBA_MEDIA_TYPE or len(payload)>4194304:
+                raise RuntimeError('target Version readiness probe failed')
             result=cp.response(payload,rid,cp.Result_Version)
             if not isinstance(result,cp.Result_Version) or result.versions.current!=cp.API_VERSION or result.versions.supported!=[cp.API_VERSION]:
                 raise RuntimeError('target does not expose the sole current API')

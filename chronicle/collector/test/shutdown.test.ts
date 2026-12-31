@@ -9,11 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DaemonLock, SqliteSpool } from '../src/spool.ts';
-import { CollectorProgressUpdate_JsonCodec } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
-import { CollectorProgressAck, CollectorProgressAck_JsonCodec } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
-import { IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
-import { IngestReceipt, IngestReceipt_JsonCodec } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { CollectorProgressUpdate } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
+import { CollectorProgressAck } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
+import { IngestRequest } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const READY_WAIT_MS = 10_000;
@@ -31,7 +31,7 @@ async function reap(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, 'exit'); child.kill('SIGKILL'); await exited;
 }
-interface AcceptedUpload { payload: string; receipt: IngestReceipt }
+interface AcceptedUpload { payload: Buffer; receipt: IngestReceipt }
 for (const signal of ['SIGTERM', 'SIGINT'] as const) for (const phase of ['progress', 'upload', 'idle'] as const) {
   test(`GoodCommunication ${signal} terminates during ${phase} and preserves durable retry state`, async () => {
     const directory = mkdtempSync(join(tmpdir(), 'chronicle-shutdown-'));
@@ -42,24 +42,25 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) for (const phase of ['progr
     let entered!: () => void;
     const ready = new Promise<void>(resolve => { entered = resolve; });
     let hold = true;
-    const requests: string[] = [], accepted = new Map<string, AcceptedUpload>();
+    const requests: Buffer[] = [], accepted = new Map<string, AcceptedUpload>();
     const server = createServer((request, response) => {
-      let body = ''; request.setEncoding('utf8'); request.on('data', (chunk: string) => { body += chunk; });
+      const chunks: Buffer[] = []; request.on('data', (chunk: Buffer) => { chunks.push(chunk); });
       request.on('end', () => {
+        const body = Buffer.concat(chunks);
+        assert.equal(request.headers.accept, UEBA_MEDIA_TYPE); assert.equal(request.headers['content-type'], UEBA_MEDIA_TYPE);
+        response.setHeader('Content-Type', UEBA_MEDIA_TYPE);
         if (request.url === '/api/collector/progress') {
-          const update = CollectorProgressUpdate_JsonCodec.instance.decode(CODEC, JSON.parse(body) as unknown);
+          const update = decodeUeba(CollectorProgressUpdate.binCodec(), body);
           if (phase === 'progress' && hold) { entered(); return; }
-          response.setHeader('Content-Type', 'application/json');
-          response.end(JSON.stringify(CollectorProgressAck_JsonCodec.instance.encode(CODEC, new CollectorProgressAck(update.sequence, true))));
+          response.end(encodeUeba(CollectorProgressAck.binCodec(), new CollectorProgressAck(update.sequence, true)));
         } else if (request.url === '/api/ingest') {
-          const upload = IngestRequest_JsonCodec.instance.decode(CODEC, JSON.parse(body) as unknown);
+          const upload = decodeUeba(IngestRequest.binCodec(), body);
           requests.push(body);
           let entry = accepted.get(upload.requestId);
           if (entry === undefined) { entry = { payload: body, receipt: new IngestReceipt(upload.requestId, randomUUID(), 1, randomUUID()) }; accepted.set(upload.requestId, entry); }
-          assert.equal(entry.payload, body, 'An ambiguous committed request must be retried byte-for-byte');
+          assert.deepEqual(entry.payload, body, 'An ambiguous committed request must be retried byte-for-byte');
           if (hold) { entered(); return; }
-          response.setHeader('Content-Type', 'application/json');
-          response.end(JSON.stringify(IngestReceipt_JsonCodec.instance.encode(CODEC, entry.receipt)));
+          response.end(encodeUeba(IngestReceipt.binCodec(), entry.receipt));
         } else { response.writeHead(404); response.end(); }
       });
     });
@@ -77,7 +78,10 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) for (const phase of ['progr
       const before = new SqliteSpool(state);
       const queued = before.queue(); before.close();
       assert.equal(queued.length, phase === 'upload' ? 1 : 0);
-      if (phase === 'upload') { assert.equal(queued[0]!.attempts, 0); assert.equal(queued[0]!.payload, requests[0]); }
+      if (phase === 'upload') {
+        assert.equal(queued[0]!.attempts, 0);
+        assert.equal(queued[0]!.payload, JSON.stringify(IngestRequest.jsonCodec().encode(CODEC, decodeUeba(IngestRequest.binCodec(), requests[0]!))));
+      }
       const exited = once(child, 'exit'); child.kill(signal);
       const [code, receivedSignal] = await within(exited, STOP_WAIT_MS, `Collector ignored ${signal} during ${phase} while an uncancellable run was active`);
       assert.ok((code === null && receivedSignal === signal) || (code === 0 && receivedSignal === null), `Unexpected shutdown outcome: ${code}/${receivedSignal}`);
@@ -90,7 +94,7 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) for (const phase of ['progr
         restart = spawn(process.execPath, [CLI, '--config', config, '--once'], { env: { ...process.env, HOME: directory }, stdio: ['ignore', 'pipe', 'pipe'] });
         assert.ok(restart.stdout !== null && restart.stderr !== null); restart.stdout.resume(); restart.stderr.resume();
         const [code] = await within(once(restart, 'exit'), READY_WAIT_MS, 'Restart failed to retry the durable pending request');
-        assert.equal(code, 0); assert.equal(requests.length, 2); assert.equal(accepted.size, 1); assert.equal(requests[1], requests[0]);
+        assert.equal(code, 0); assert.equal(requests.length, 2); assert.equal(accepted.size, 1); assert.deepEqual(requests[1], requests[0]);
         const finished = new SqliteSpool(state);
         try { assert.deepEqual(finished.queue(), []); assert.equal(finished.head(queued[0]!.sourceKey).revision, 1); }
         finally { finished.close(); }

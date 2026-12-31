@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { reply, requestBody } from '../dist/cli/test/fixture-wire.js';
 
 const executable = process.env.CHRONICLE_CLI_EXECUTABLE;
 assert.ok(executable, 'CHRONICLE_CLI_EXECUTABLE must name the installed wrapper');
@@ -16,15 +17,14 @@ const VERSION = { current: '1.9.0', minimum: '1.9.0', supported: ['1.9.0'] };
 const USER = { id: 'alice', login: 'alice', displayName: 'Alice', actor: 'owner-binding' };
 let root; let origin; let server; let bearerRequests; let mode = 'bearer';
 
-const json = (response, status, value) => { response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(value)); };
 before(async () => {
   root = mkdtempSync(join(tmpdir(), 'chronicle-cli-smoke-')); bearerRequests = [];
   server = createServer(async (request, response) => {
-    let body = ''; for await (const chunk of request) body += String(chunk);
-    if (mode === 'unavailable') return json(response, 503, { error: { code: 'unavailable', message: 'private-fault-canary' } });
-    if (request.url === '/api/versions') return json(response, 200, VERSION);
+    const body = await requestBody(request);
+    if (mode === 'unavailable') return reply(response, 503, { error: { code: 'unavailable', message: 'private-fault-canary' } }, {});
+    if (request.url === '/api/versions') return reply(response, 200, VERSION, {});
     bearerRequests.push(request.headers.authorization);
-    json(response, 200, { jsonrpc: '2.0', id: JSON.parse(body).id, result: { isError: false, content: [{ type: 'text', text: JSON.stringify({ Whoami: { user: { id: 'alice', login: 'alice', scopes: ['Read'] } } }) }] } });
+    reply(response, 200, { jsonrpc: '2.0', id: JSON.parse(body).id, result: { isError: false, content: [{ type: 'text', text: JSON.stringify({ Whoami: { user: { id: 'alice', login: 'alice', scopes: ['Read'] } } }) }] } }, {});
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;

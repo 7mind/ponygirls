@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BaboonCodecContext } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
-import { ClientFrame, ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { encodeUeba } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
+import { ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { ServerFrame, ServerFrame_Roster } from "@ponygirls/reins-api/reins/api/ServerFrame.js";
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Result_Refused, Result_Renamed, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
 import { Bridge, TIMING } from "../src/bridge.ts";
 import { indicatorOf } from "../src/indicator.ts";
 import { MemoryClock, MemoryConnection, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { dispatch, MAX_FRAME_BYTES, MAX_I32, MAX_NAME } from "../src/protocol.ts";
+import { readFrame, wire } from "./wire.ts";
 
-function wire(ticket: unknown, command: unknown): string { return JSON.stringify({ Dispatch: { ticket, command } }); }
 function prompt(text: unknown) { return { Prompt: { text } }; }
 function frames(socket: MemoryConnection) {
-  return socket.sent.map(text => ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(text)));
+  return socket.sent.map(readFrame);
 }
 /** How many times the session was announced, and how many commands were answered: its tail is sent beside both. */
 function announcements(socket: MemoryConnection) { return frames(socket).filter(value => value instanceof ClientFrame_Publish).length; }
@@ -51,17 +52,14 @@ function setup(place: { user: string; cwd: string; host?: string } = { user: "ad
   return { bridge, session, clock, transport, enable, credentialReads: () => credentialReads };
 }
 
-test("dispatch rejects ambiguous shapes, coercions, invalid ranges, overlong fields and non-text prompts", () => {
-  const bad = [null, "", true, false, 1, [], {}, " !x", "\r\n/skill:foo", "\t", "\ud800", "x\x00", "\x1b[2J", "a".repeat(16_001)];
-  const update = (revision: unknown, change: unknown) => ({ UpdateItem: { id: "Q1", revision, change } });
+test("dispatch rejects invalid ranges, overlong fields, control characters and unsafe prompts", () => {
+  const bad = ["", " !x", "\r\n/skill:foo", "\t", "x\x00", "\x1b[2J", "a".repeat(16_001)];
+  const update = (revision: number, change: unknown) => ({ UpdateItem: { id: "Q1", revision, change } });
   for (const command of [
-    ...bad.map(prompt), { ...prompt("x"), ...update(1, { Viewed: {} }) }, { Prompt: { text: "x", id: 3 } },
-    { ListInbox: { pendingOnly: "true", offset: 1 } }, { ListInbox: { pendingOnly: true, offset: -1 } },
-    { ReadItem: { id: "Q01", activityOffset: 0 } }, { ReadItem: { id: "Q2", activityOffset: MAX_I32 + 1 } },
-    update("1", { Answer: { text: "yes" } }), update(0, { Viewed: {} }), update(1.1, { Viewed: {} }),
-    update(1, { FollowUp: { text: "a".repeat(2_001) } }), update(1, { Viewed: null }),
-    update(1, { Done: { note: 123 } }), update(1, { Answer: { text: "" } }), update(1, { Dismiss: { note: "\0" } }),
-    update(1, { Viewed: {}, Dismiss: {} }), update(1, { Unknown: {} }),
+    ...bad.map(prompt), { ListInbox: { pendingOnly: true, offset: -1 } },
+    { ReadItem: { id: "Q01", activityOffset: 0 } }, { ReadItem: { id: "Q2", activityOffset: -1 } },
+    update(0, { Viewed: {} }), update(MAX_I32, { Viewed: {} }),
+    update(1, { FollowUp: { text: "a".repeat(2_001) } }), update(1, { Answer: { text: "" } }), update(1, { Dismiss: { note: "\0" } }),
   ]) assert.equal(dispatch(wire("2", command), "1").command, null);
   for (const command of [prompt("a".repeat(16_000)), prompt("code /help\n!not-command"),
     update(1, { Done: { note: null } }), update(1, { Dismiss: {} }), update(1, { Viewed: {} })]) {
@@ -70,9 +68,22 @@ test("dispatch rejects ambiguous shapes, coercions, invalid ranges, overlong fie
 });
 
 test("bad envelopes, replayed tickets and byte oversize retire the connection, not just the command", () => {
-  for (const ticket of ["", "0", "007", "7", "6", "-8", 9, null, {}, "2e5"]) assert.throws(() => dispatch(wire(ticket, prompt("valid")), "7"));
-  for (const invalid of ["{", "{}", '{"Roster":{}}', '{"Dispatch":{},"Reply":{}}', wire("10", prompt("λ".repeat(MAX_FRAME_BYTES / 2)))]) {
+  for (const ticket of ["", "0", "007", "7", "6", "-8", "2e5"]) assert.throws(() => dispatch(wire(ticket, prompt("valid")), "7"));
+  const valid = wire("10", prompt("x"));
+  const list = wire("10", { ListInbox: { pendingOnly: true, offset: 1 } });
+  list[list.length - 5] = 2; // Non-boolean flag, followed by i32 offset.
+  const viewed = wire("10", { UpdateItem: { id: "Q1", revision: 1, change: { Viewed: {} } } });
+  viewed[viewed.length - 2] = 255; // Unknown change tag before the empty product.
+  for (const invalid of [Buffer.from('{"Dispatch":{"ticket":"10","command":{"Prompt":{"text":"x"}}}}'),
+    encodeUeba(ServerFrame.binCodec(), new ServerFrame_Roster([])), list, viewed, valid.slice(0, -1), valid.with(-1, 255),
+    Buffer.concat([valid, valid]), Buffer.concat([valid, Buffer.of(0)]), wire("10", prompt("λ".repeat(MAX_FRAME_BYTES / 2)))]) {
     assert.throws(() => dispatch(invalid, "7"));
+    const f = setup(), socket = f.enable();
+    socket.events.received(invalid);
+    assert.equal(f.bridge.status, "protocol-error");
+    assert.equal(socket.isOpen(), false);
+    assert.deepEqual(f.session.prompts, []);
+    f.bridge.stop();
   }
   assert.ok(dispatch(wire("9007199254740993", prompt("ok")), "9007199254740992").command);
 });
@@ -201,11 +212,13 @@ test("a name from a browser is set on a session whatever it shares; an empty one
   assert.deepEqual(result(other), new Result_Renamed("notes"));
   assert.equal(prompted.session.label, "notes");
 
-  for (const name of [null, 7, "two\nlines", "tab\there", "\x1b[2J", "\ud800", "first\u2028second", "first\u2029second", "a".repeat(MAX_NAME + 1)]) {
+  for (const name of ["two\nlines", "tab\there", "\x1b[2J", "first\u2028second", "first\u2029second", "a".repeat(MAX_NAME + 1)]) {
     assert.equal(dispatch(wire("2", rename(name)), "1").command, null);
   }
   for (const command of [rename(""), rename("a".repeat(MAX_NAME)), rename("naïve 名前")]) assert.ok(dispatch(wire("2", command), "1").command);
-  assert.equal(dispatch(wire("2", { Rename: { name: "x", text: "y" } }), "1").command, null);
+  const valid = wire("2", rename("x"));
+  assert.throws(() => dispatch(valid.with(-1, 255), "1"));
+  assert.throws(() => dispatch(Buffer.concat([valid, Buffer.of(1, 121)]), "1"));
 });
 
 test("tickets are consumed before attempting an effect, even when Pi throws; nothing is replayed", () => {

@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {GroupInfo, GroupInfo_JsonCodec} from './GroupInfo.js'
-import {InviteInfo, InviteInfo_JsonCodec} from './InviteInfo.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {GroupInfo, GroupInfo_JsonCodec, GroupInfo_UEBACodec} from './GroupInfo.js'
+import {InviteInfo, InviteInfo_JsonCodec, InviteInfo_UEBACodec} from './InviteInfo.js'
 
 export class GroupsResult implements BaboonGeneratedLatest {
     private readonly _groups: Array<GroupInfo>;
@@ -67,6 +67,9 @@ export class GroupsResult implements BaboonGeneratedLatest {
     public static jsonCodec(): GroupsResult_JsonCodec {
         return GroupsResult_JsonCodec.instance
     }
+    public static binCodec(): GroupsResult_UEBACodec {
+        return GroupsResult_UEBACodec.instance
+    }
 }
 
 export class GroupsResult_JsonCodec {
@@ -108,5 +111,90 @@ export class GroupsResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new GroupsResult_JsonCodec())
     public static get instance(): GroupsResult_JsonCodec {
         return GroupsResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GroupsResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GroupsResult, writer: BaboonBinWriter): void {
+        if (this !== GroupsResult_UEBACodec.lazyInstance.value) {
+            GroupsResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.groups).length);
+            for (const item of value.groups) {
+                GroupInfo_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.invitations).length);
+            for (const item of value.invitations) {
+                InviteInfo_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.groups).length);
+            for (const item of value.groups) {
+                GroupInfo_UEBACodec.instance.encode(ctx, item, writer);
+            }
+            BinTools.writeI32(writer, Array.from(value.invitations).length);
+            for (const item of value.invitations) {
+                InviteInfo_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GroupsResult {
+        if (this !== GroupsResult_UEBACodec .lazyInstance.value) {
+            return GroupsResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const groups = Array.from({ length: BinTools.readCount(reader) }, () => GroupInfo_UEBACodec.instance.decode(ctx, reader));
+        const invitations = Array.from({ length: BinTools.readCount(reader) }, () => InviteInfo_UEBACodec.instance.decode(ctx, reader));
+        return new GroupsResult(
+            groups,
+            invitations,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return GroupsResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return GroupsResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#GroupsResult'
+    public baboonTypeIdentifier() {
+        return GroupsResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GroupsResult_UEBACodec())
+    public static get instance(): GroupsResult_UEBACodec {
+        return GroupsResult_UEBACodec.lazyInstance.value
     }
 }

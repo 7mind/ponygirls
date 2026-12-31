@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Operation, Operation_JsonCodec} from './Operation.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Operation, Operation_JsonCodec, Operation_UEBACodec} from './Operation.js'
 
 export class ClientEnvelope implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -66,6 +66,9 @@ export class ClientEnvelope implements BaboonGeneratedLatest {
     public static jsonCodec(): ClientEnvelope_JsonCodec {
         return ClientEnvelope_JsonCodec.instance
     }
+    public static binCodec(): ClientEnvelope_UEBACodec {
+        return ClientEnvelope_UEBACodec.instance
+    }
 }
 
 export class ClientEnvelope_JsonCodec {
@@ -107,5 +110,76 @@ export class ClientEnvelope_JsonCodec {
     public static lazyInstance = new Lazy(() => new ClientEnvelope_JsonCodec())
     public static get instance(): ClientEnvelope_JsonCodec {
         return ClientEnvelope_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ClientEnvelope_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ClientEnvelope, writer: BaboonBinWriter): void {
+        if (this !== ClientEnvelope_UEBACodec.lazyInstance.value) {
+            ClientEnvelope_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.requestId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Operation_UEBACodec.instance.encode(ctx, value.operation, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.requestId);
+            Operation_UEBACodec.instance.encode(ctx, value.operation, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ClientEnvelope {
+        if (this !== ClientEnvelope_UEBACodec .lazyInstance.value) {
+            return ClientEnvelope_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const requestId = BinTools.readUuid(reader);
+        const operation = Operation_UEBACodec.instance.decode(ctx, reader);
+        return new ClientEnvelope(
+            requestId,
+            operation,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ClientEnvelope_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ClientEnvelope_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ClientEnvelope'
+    public baboonTypeIdentifier() {
+        return ClientEnvelope_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ClientEnvelope_UEBACodec())
+    public static get instance(): ClientEnvelope_UEBACodec {
+        return ClientEnvelope_UEBACodec.lazyInstance.value
     }
 }

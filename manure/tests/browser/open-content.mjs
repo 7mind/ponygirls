@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { posted, unavailable, UEBA_MEDIA_TYPE } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -145,10 +146,9 @@ await check("an internal Open reports a refused grant in its tab; a signed-out t
   const control = rowOpen(page, "internal");
   const href = await control.evaluate((link) => link.href);
   await context.route("**/api/current", (route) => {
-    const body = route.request().postData() || "";
-    if (!body.includes('"CreateGrant"')) return route.continue();
-    return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ requestId: JSON.parse(body).requestId,
-      result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }) });
+    const body = posted(route.request());
+    if (!body?.command.CreateGrant) return route.continue();
+    return route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: unavailable(body.requestId) });
   });
   await control.focus();
   const before = await dashboardState(page);

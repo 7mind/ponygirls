@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {RiteInfo, RiteInfo_JsonCodec} from './RiteInfo.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {RiteInfo, RiteInfo_JsonCodec, RiteInfo_UEBACodec} from './RiteInfo.js'
 
 export class RitesResult implements BaboonGeneratedLatest {
     private readonly _items: Array<RiteInfo>;
@@ -58,6 +58,9 @@ export class RitesResult implements BaboonGeneratedLatest {
     public static jsonCodec(): RitesResult_JsonCodec {
         return RitesResult_JsonCodec.instance
     }
+    public static binCodec(): RitesResult_UEBACodec {
+        return RitesResult_UEBACodec.instance
+    }
 }
 
 export class RitesResult_JsonCodec {
@@ -97,5 +100,70 @@ export class RitesResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new RitesResult_JsonCodec())
     public static get instance(): RitesResult_JsonCodec {
         return RitesResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RitesResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RitesResult, writer: BaboonBinWriter): void {
+        if (this !== RitesResult_UEBACodec.lazyInstance.value) {
+            RitesResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.items).length);
+            for (const item of value.items) {
+                RiteInfo_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.items).length);
+            for (const item of value.items) {
+                RiteInfo_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RitesResult {
+        if (this !== RitesResult_UEBACodec .lazyInstance.value) {
+            return RitesResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const items = Array.from({ length: BinTools.readCount(reader) }, () => RiteInfo_UEBACodec.instance.decode(ctx, reader));
+        return new RitesResult(
+            items,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return RitesResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'rites.api'
+    public baboonDomainIdentifier() {
+        return RitesResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'rites.api/:#RitesResult'
+    public baboonTypeIdentifier() {
+        return RitesResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RitesResult_UEBACodec())
+    public static get instance(): RitesResult_UEBACodec {
+        return RitesResult_UEBACodec.lazyInstance.value
     }
 }

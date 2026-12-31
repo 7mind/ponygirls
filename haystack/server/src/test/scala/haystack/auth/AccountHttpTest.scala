@@ -2,12 +2,13 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.{api}
-import haystack.http.{Http,ServerUnderTest,Wire}
+import haystack.http.{ApiClient,Http,ServerUnderTest}
+import ponygirls.wire.Ueba
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import cats.effect.Deferred
 import cats.syntax.all.*
 import fs2.Stream
-import java.nio.charset.StandardCharsets
+import ponygirls.auth.http4s.AccountFrames
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
@@ -27,7 +28,7 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
       server<-ServerUnderTest.start(store,auth,imperative)
       http=server.http
       ws<-WebSocketBuilder2[IO]
-      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"))
+      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Ueba.encode(api.LoginRequest.codecUeba,api.LoginRequest(AliceToken))).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),ApiClient.accept,ApiClient.contentType)
       response<-http.routes(ws).orNotFound(request)
       _=assertEquals(response.status,Status.Unauthorized)
       _=assert(response.headers.get(CIString("Set-Cookie")).isEmpty)
@@ -42,7 +43,8 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
       signed<-signIn(accounts,"bob",AlicePassword,None)
       http=server.http
       ws<-WebSocketBuilder2[IO]
-      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/tokens")).withEntity("{\"name\":\"wrong-owner\",\"scopes\":[\"api\"]}").putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),Header.Raw(CIString("Content-Type"),"application/json"))
+      request=AccountFrames.request(Method.POST,"/api/account/v1/tokens",Some("""{"name":"wrong-owner","scopes":["api"]}"""),
+        "Host"->"ts.test:8445","Origin"->Secure,"Cookie"->("__Host-haystack="+signed.session.secret),"X-Account-Actor"->AccountJson.actor("alice"),"Content-Type"->Ueba.MediaType)
       response<-http.routes(ws).orNotFound(request)
       _=assertEquals(response.status,Status.Conflict)
       duplicate=request.withHeaders(org.http4s.Headers(request.headers.headers :+ Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("bob"))))
@@ -83,18 +85,20 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
     val accounts:AccountService=server.accounts
     def send(method:Method,path:String,body:Option[String],cookie:Option[String]=None,actor:Option[String]=None,
       origin:Boolean=true,bearer:Option[String]=None,fetchSite:Option[String]=None):IO[(Response[IO],String)]=
-      exchange(method,path,body.map(text=>Stream.emits(text.getBytes(StandardCharsets.UTF_8)).covary[IO]),cookie,actor,origin,bearer,fetchSite)
+      exchange(method,path,body.map(text=>Stream.emits(AccountFrames.bytes(method.name,path,text)).covary[IO]),cookie,actor,origin,bearer,fetchSite)
+    private def answer(request:Request[IO]):IO[(Response[IO],String)]=http.routes(ws).orNotFound(request).flatMap { response=>
+      val path=request.uri.path.renderString
+      (if(ApiClient.domain(path))ApiClient.text(path,response)else AccountFrames.result(request,response).map(_.noSpaces)).map(response->_)
+    }
     /** From a page on the opted-in plain-HTTP origin: no Origin or Fetch Metadata, only the account module's header. */
     def headerProof(method:Method,path:String,body:Option[String]):IO[(Response[IO],String)]={
-      val headers=Vector(Header.Raw(CIString("Host"),"nb.test:8085"),Header.Raw(CIString(Sessions.AccountRequestHeader),Sessions.AccountRequestValue))++
-        body.map(_=>Header.Raw(CIString("Content-Type"),"application/json"))
-      val request=body.fold(Request[IO](method,Uri.unsafeFromString(path)))(text=>Request[IO](method,Uri.unsafeFromString(path)).withEntity(text))
-      http.routes(ws).orNotFound(headers.foldLeft(request)((r,header)=>r.putHeaders(header))).flatMap(response=>response.bodyText.compile.string.map(response->_))
+      val headers=Vector("Host"->"nb.test:8085",Sessions.AccountRequestHeader->Sessions.AccountRequestValue)++body.map(_=>"Content-Type"->Ueba.MediaType)
+      answer(AccountFrames.request(method,path,body,headers*))
     }
     /** A POST whose body is held after the route admitted it, while `during` changes the configuration. */
     def held(path:String,body:String,cookie:Option[String],actor:Option[String])(during:IO[Unit]):IO[(Response[IO],String)]=for{
       entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-      stream=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(body.getBytes(StandardCharsets.UTF_8)).covary[IO]
+      stream=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(AccountFrames.bytes("POST",path,body)).covary[IO]
       fiber<-exchange(Method.POST,path,Some(stream),cookie,actor,true,None).start
       _<-entered.get
       _<-during
@@ -105,10 +109,11 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
       origin:Boolean,bearer:Option[String],fetchSite:Option[String]=None):IO[(Response[IO],String)]={
       val headers=Vector(Header.Raw(CIString("Host"),"ts.test:8445"))++Option.when(origin)(Header.Raw(CIString("Origin"),Secure))++
         cookie.map(secret=>Header.Raw(CIString("Cookie"),"__Host-haystack="+secret))++actor.map(id=>Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))++
-        bearer.map(token=>Header.Raw(CIString("Authorization"),"Bearer "+token))++body.map(_=>Header.Raw(CIString("Content-Type"),"application/json"))++
+        bearer.map(token=>Header.Raw(CIString("Authorization"),"Bearer "+token))++body.map(_=>ApiClient.contentType)++
         fetchSite.map(value=>Header.Raw(CIString("Sec-Fetch-Site"),value))
-      val request=body.fold(Request[IO](method,Uri.unsafeFromString(path)))(bytes=>Request[IO](method,Uri.unsafeFromString(path)).withBodyStream(bytes))
-      http.routes(ws).orNotFound(headers.foldLeft(request)((r,header)=>r.putHeaders(header))).flatMap(response=>response.bodyText.compile.string.map(response->_))
+      val plain=Request[IO](method,Uri.unsafeFromString(path)).putHeaders(ApiClient.accept)
+      val request=body.fold(plain)(plain.withBodyStream(_))
+      answer(headers.foldLeft(request)((r,header)=>r.putHeaders(header)))
     }
     def login(name:String,password:String):IO[(Response[IO],String)]=
       send(Method.POST,"/api/account/v1/login",Some(s"""{"login":"$name","password":"$password"}"""))
@@ -116,10 +121,9 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
     def loginFrom(client:String,name:String,password:String):IO[(Response[IO],String)]={
       val proxy=Request.Connection(com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get,com.comcast.ip4s.Port.fromInt(8445).get),
         com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get,com.comcast.ip4s.Port.fromInt(50000).get),secure=false)
-      val request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity(s"""{"login":"$name","password":"$password"}""")
-        .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"),
-          Header.Raw(CIString("X-Forwarded-For"),client)).withAttribute(Request.Keys.ConnectionInfo,proxy)
-      http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.map(response->_))
+      val request=AccountFrames.request(Method.POST,"/api/account/v1/login",Some(s"""{"login":"$name","password":"$password"}"""),
+        "Host"->"ts.test:8445","Origin"->Secure,"Content-Type"->Ueba.MediaType,"X-Forwarded-For"->client)
+      answer(request.withAttribute(Request.Keys.ConnectionInfo,proxy))
     }
     def signup(name:String):IO[(Response[IO],String)]=send(Method.POST,"/api/account/v1/signup",Some(
       s"""{"username":"$name","email":"$name@example.test","password":"$UserPassword","totpSecret":"$TotpSecret","totpCode":"$TotpCode","requireTotp":false}"""))
@@ -182,7 +186,7 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
     }yield()}
   }}
 
-  check("account boundary: Origin required, bearer refused, master off answers 404, the existing endpoints keep their bytes") { directory { dir=>
+  check("account boundary: Origin required, bearer refused, master off answers 404, the existing endpoints keep their answers") { directory { dir=>
     val cfg=accountsConfig(dir,requireApproval=true);val on=Auth.load(cfg);val off=Auth.load(cfg.copy(accounts=None))
     seam(on) { h=>for{
       (noOrigin,noOriginBody)<-h.send(Method.POST,"/api/account/v1/signup",Some("{}"),origin=false)

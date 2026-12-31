@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {Operation, Operation_JsonCodec} from './Operation.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Operation, Operation_JsonCodec, Operation_UEBACodec} from './Operation.js'
 
 export class CurationProposal implements BaboonGeneratedLatest {
     private readonly _expectedGeneration: bigint;
@@ -74,6 +74,9 @@ export class CurationProposal implements BaboonGeneratedLatest {
     public static jsonCodec(): CurationProposal_JsonCodec {
         return CurationProposal_JsonCodec.instance
     }
+    public static binCodec(): CurationProposal_UEBACodec {
+        return CurationProposal_UEBACodec.instance
+    }
 }
 
 export class CurationProposal_JsonCodec {
@@ -117,5 +120,94 @@ export class CurationProposal_JsonCodec {
     public static lazyInstance = new Lazy(() => new CurationProposal_JsonCodec())
     public static get instance(): CurationProposal_JsonCodec {
         return CurationProposal_JsonCodec.lazyInstance.value
+    }
+}
+
+export class CurationProposal_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: CurationProposal, writer: BaboonBinWriter): void {
+        if (this !== CurationProposal_UEBACodec.lazyInstance.value) {
+            CurationProposal_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.expectedGeneration);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.frontier);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.operations).length);
+            for (const item of value.operations) {
+                Operation_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI64(writer, value.expectedGeneration);
+            BinTools.writeI64(writer, value.frontier);
+            BinTools.writeI32(writer, Array.from(value.operations).length);
+            for (const item of value.operations) {
+                Operation_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): CurationProposal {
+        if (this !== CurationProposal_UEBACodec .lazyInstance.value) {
+            return CurationProposal_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const expectedGeneration = BinTools.readI64(reader);
+        const frontier = BinTools.readI64(reader);
+        const operations = Array.from({ length: BinTools.readCount(reader) }, () => Operation_UEBACodec.instance.decode(ctx, reader));
+        return new CurationProposal(
+            expectedGeneration,
+            frontier,
+            operations,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return CurationProposal_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return CurationProposal_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#CurationProposal'
+    public baboonTypeIdentifier() {
+        return CurationProposal_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new CurationProposal_UEBACodec())
+    public static get instance(): CurationProposal_UEBACodec {
+        return CurationProposal_UEBACodec.lazyInstance.value
     }
 }

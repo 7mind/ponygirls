@@ -7,9 +7,12 @@ rites/scripts/test-native.sh --selftest
 ```
 
 Native acceptance requires all three explicit artifacts and the pinned backend
-shell's `POSTGRES_HOME`:
+shell's `POSTGRES_HOME` and Node. Provision the locked TypeScript compiler once
+before either native leg. The script compiles the browser codecs; Python uses
+`ueba.mjs` to project fixture values locally, never sending JSON to Rites.
 
 ```sh
+(cd rites && npm ci --ignore-scripts)
 rites/scripts/test-native.sh NATIVE_LAUNCHER WORKER_EXECUTABLE NATIVE_ELF
 ```
 

@@ -1,4 +1,5 @@
-import { BaboonCodecContext, UserInfo_JsonCodec, type UserInfo } from './api.ts';
+import { Failure, UserInfo } from './api.ts';
+import { acceptUeba, readUeba } from './transport/http.ts';
 import type { Lifecycle, Scheduler } from './transport/types.ts';
 
 export interface SessionScope { accountId: string; generation: number; activeId: number }
@@ -61,11 +62,11 @@ export class SessionRenewal {
     this.timer = this.deps.scheduler.setTimeout(() => { this.timer = null; this.schedule(); }, Math.min(DAY, delay));
   }
   private async refresh(signal: AbortSignal): Promise<{ user: UserInfo; delay: number } | null> {
-    const response = await this.deps.fetch('/api/session/refresh', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal });
-    if (response.status === 401) return null;
+    const response = await this.deps.fetch('/api/session/refresh', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: acceptUeba, signal });
+    if (response.status === 401 && (await readUeba(response, Failure.binCodec())).code === 'unauthorized') return null;
     if (!response.ok) throw new Error(`Session renewal unavailable (HTTP ${response.status})`);
     const delay = renewalDelay(response.headers.get('X-Chronicle-Session-Ttl-Seconds'));
-    return { user: UserInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, await response.json()), delay };
+    return { user: await readUeba(response, UserInfo.binCodec()), delay };
   }
   private async renew(): Promise<void> {
     const scope = this.scope!;

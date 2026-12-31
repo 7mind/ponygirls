@@ -3,7 +3,7 @@
 Not a new-to-old HTTP adapter: scenarios dispatch generated command labels and
 artifact IDs and return domain fixture values (or generated Results). No legacy
 URL is interpreted or sent, no Python server/storage is called. Raw streams stay
-raw. The outer boundary always uses the actual current Baboon JSON codec.
+raw. The outer boundary always uses the actual current Baboon UEBA codec.
 """
 from functools import wraps
 from urllib.parse import urlsplit
@@ -51,6 +51,10 @@ def result(command,value):
     raise AssertionError('scenario omitted current result variant')
 
 
+def ueba_reply(status, value, headers=None):
+    return status, {'Content-Type': p.UEBA_MEDIA_TYPE, **(headers or {})}, p.encode_ueba(value)
+
+
 def _wrap(original):
     @wraps(original)
     def request(self,method,url,headers,body):
@@ -64,7 +68,8 @@ def _wrap(original):
         command=None;request_id=UUID(int=0)
         before=len(getattr(self,'requests',[]))
         if management or content:
-            envelope=p.decode(p.ContentEnvelope if content else p.ClientEnvelope,p.loads(body))
+            assert headers.get('Accept') == headers.get('Content-Type') == p.UEBA_MEDIA_TYPE
+            envelope=p.decode_ueba(p.ContentEnvelope if content else p.ClientEnvelope,body)
             command=envelope.command;request_id=envelope.requestId
             assert envelope.apiVersion==p.API_VERSION
             target=url if content else getattr(command,'artifactId','')
@@ -80,13 +85,14 @@ def _wrap(original):
             # result; preserve the actual redirect-body refusal scenarios.
             return status,response_headers,value
         if command is not None:
-            return status,response_headers,p.dumps(p.ServerEnvelope(request_id,result(command,value)))
+            return ueba_reply(status,p.ServerEnvelope(request_id,result(command,value)),response_headers)
         if isinstance(value,dict):
             if 'error' in value:
                 failure=result(p.Command_DeleteArtifact(''),value)
-                return status,response_headers,p.dumps(p.ServerEnvelope(request_id,failure))
+                return ueba_reply(status,p.ServerEnvelope(request_id,failure),response_headers)
             if method=='PUT':
-                return status,response_headers,p.dumps(p.ChunkReceipt(value['path'],value['offset'],value['length'],value['received_bytes']))
+                assert headers.get('Accept') == p.UEBA_MEDIA_TYPE and headers.get('Content-Type') == 'application/octet-stream'
+                return ueba_reply(status,p.ChunkReceipt(value['path'],value['offset'],value['length'],value['received_bytes']),response_headers)
         return status,response_headers,value
     return request
 

@@ -207,14 +207,14 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
         queued <- g.rpc.execute(live,ClientEnvelope(UUID.randomUUID(),Operation.Whoami()),version,connection)
         handle <- g.rpc.execute(live,ClientEnvelope(UUID.randomUUID(),Operation.McpTestTools()),version,connection)
         catalog <- g.rpc.materialize(handle,fresh,version,g.protocol)
-        _ = assert(Wire.decode(ServerEnvelope.codecJson,catalog).result.isInstanceOf[Result.McpTestTools])
+        _ = assert(UebaClient.server(catalog).result.isInstanceOf[Result.McpTestTools])
         committed <- g.rpc.execute(live,logout,version,connection)
         withheld <- g.rpc.materialize(queued,fresh,version,g.protocol).attempt
         _ = assert(withheld.left.exists { case DomainError("unauthorized",_) => true; case _ => false })
         expired <- g.rpc.materialize(handle,fresh,version,g.protocol).attempt
         _ = assert(expired.left.exists { case DomainError("unauthorized",_) => true; case _ => false })
         sent <- g.rpc.materialize(committed,fresh,version,g.protocol)
-        _ = assertEquals(Wire.decode(ServerEnvelope.codecJson,sent).requestId,logout.requestId)
+        _ = assertEquals(UebaClient.server(sent).requestId,logout.requestId)
       } yield () }
     }
   }}

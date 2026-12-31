@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {RoomEntry, RoomEntry_JsonCodec} from './RoomEntry.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {RoomEntry, RoomEntry_JsonCodec, RoomEntry_UEBACodec} from './RoomEntry.js'
 
 export class RoomsResult implements BaboonGeneratedLatest {
     private readonly _rooms: Array<RoomEntry>;
@@ -58,6 +58,9 @@ export class RoomsResult implements BaboonGeneratedLatest {
     public static jsonCodec(): RoomsResult_JsonCodec {
         return RoomsResult_JsonCodec.instance
     }
+    public static binCodec(): RoomsResult_UEBACodec {
+        return RoomsResult_UEBACodec.instance
+    }
 }
 
 export class RoomsResult_JsonCodec {
@@ -97,5 +100,70 @@ export class RoomsResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new RoomsResult_JsonCodec())
     public static get instance(): RoomsResult_JsonCodec {
         return RoomsResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RoomsResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RoomsResult, writer: BaboonBinWriter): void {
+        if (this !== RoomsResult_UEBACodec.lazyInstance.value) {
+            RoomsResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.rooms).length);
+            for (const item of value.rooms) {
+                RoomEntry_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.rooms).length);
+            for (const item of value.rooms) {
+                RoomEntry_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RoomsResult {
+        if (this !== RoomsResult_UEBACodec .lazyInstance.value) {
+            return RoomsResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const rooms = Array.from({ length: BinTools.readCount(reader) }, () => RoomEntry_UEBACodec.instance.decode(ctx, reader));
+        return new RoomsResult(
+            rooms,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return RoomsResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'blabber.api'
+    public baboonDomainIdentifier() {
+        return RoomsResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'blabber.api/:#RoomsResult'
+    public baboonTypeIdentifier() {
+        return RoomsResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RoomsResult_UEBACodec())
+    public static get instance(): RoomsResult_UEBACodec {
+        return RoomsResult_UEBACodec.lazyInstance.value
     }
 }

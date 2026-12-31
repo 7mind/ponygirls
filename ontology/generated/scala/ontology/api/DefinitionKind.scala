@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait DefinitionKind
@@ -85,5 +85,69 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[DefinitionKind]] = Lazy(DefinitionKind_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[DefinitionKind]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[DefinitionKind] = LazyInstance.value
+  }
+  
+  
+  object DefinitionKind_UEBACodec extends BaboonBinCodec.Base[DefinitionKind, BaboonBinCodec[DefinitionKind]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: DefinitionKind): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case DefinitionKind.Outcome => writer.writeByte(0)
+        case DefinitionKind.Constraint => writer.writeByte(1)
+        case DefinitionKind.Task => writer.writeByte(2)
+        case DefinitionKind.Statement => writer.writeByte(3)
+        case DefinitionKind.Hypothesis => writer.writeByte(4)
+        case DefinitionKind.Defect => writer.writeByte(5)
+        case DefinitionKind.Question => writer.writeByte(6)
+        case DefinitionKind.Decision => writer.writeByte(7)
+        case DefinitionKind.Review => writer.writeByte(8)
+        case DefinitionKind.Source => writer.writeByte(9)
+        case DefinitionKind.Artifact => writer.writeByte(10)
+        case DefinitionKind.Conflict => writer.writeByte(11)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, DefinitionKind] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(DefinitionKind.Outcome)
+        case 1 => Right(DefinitionKind.Constraint)
+        case 2 => Right(DefinitionKind.Task)
+        case 3 => Right(DefinitionKind.Statement)
+        case 4 => Right(DefinitionKind.Hypothesis)
+        case 5 => Right(DefinitionKind.Defect)
+        case 6 => Right(DefinitionKind.Question)
+        case 7 => Right(DefinitionKind.Decision)
+        case 8 => Right(DefinitionKind.Review)
+        case 9 => Right(DefinitionKind.Source)
+        case 10 => Right(DefinitionKind.Artifact)
+        case 11 => Right(DefinitionKind.Conflict)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to DefinitionKind: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#DefinitionKind"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[DefinitionKind]] = Lazy(DefinitionKind_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[DefinitionKind]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[DefinitionKind] = LazyInstance.value
   }
 }

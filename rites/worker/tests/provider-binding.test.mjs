@@ -18,9 +18,13 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { ensureRunEnvironment } from "./helpers.mjs";
 
 ensureRunEnvironment();
+
+// Exercise a real foreign selection even as individual catalog entries retire.
+const foreignModelId = Object.values(ANTHROPIC_MODELS)[0].id;
 
 const RITES_DIR = join(fileURLToPath(import.meta.url), "..", "..", "..");
 const sdkIndex = pathToFileURL(
@@ -92,7 +96,7 @@ const workspace = mkdtempSync(join(tmpdir(), "rites-bind-"));
 
 test("a request naming another provider never reaches ModelRuntime.create", async () => {
   const outcome = await runAgent({
-    request: request("anthropic", "claude-sonnet-4-5"),
+    request: request("anthropic", foreignModelId),
     workspace,
     modelConfig: config,
     timeoutMs: 10_000,
@@ -138,7 +142,8 @@ test("the builtin catalog itself can resolve a builtin provider without any cred
     allowModelNetwork: false,
     refreshOnCreate: false,
   });
-  const builtin = realRuntime.getModel("anthropic", "claude-sonnet-4-5");
+  const builtin = realRuntime.getModel("anthropic", foreignModelId);
   assert.notEqual(builtin, undefined, "expected the vendored builtin catalog to contain the lookup");
   assert.equal(builtin.provider, "anthropic");
+  assert.equal(builtin.id, foreignModelId);
 });

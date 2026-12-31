@@ -12,6 +12,7 @@ import uuid
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from evaluate import ROOT, digest, load, messages, save
+from ingest_ueba import IngestCodecs, MEDIA_TYPE, is_ueba
 
 CALL_LIMIT = 64
 CALL_BYTES = 65536
@@ -76,12 +77,13 @@ def validate_read(name, arguments, search_mode, related_policy):
 
 
 class Bridge:
-    def __init__(self, manifest, directory, task, ingest_allowed, *, search_mode, related_policy):
+    def __init__(self, manifest, directory, task, ingest_allowed, *, search_mode, related_policy, ingest_codecs=None):
         ownership(manifest)
         self.manifest = manifest; self.directory = directory; self.task = task
         validate_read('whoami', {}, search_mode, related_policy)
         self.search_mode = search_mode; self.related_policy = related_policy
-        self.ingest_allowed = ingest_allowed; self.started = time.monotonic(); self.calls = 0; self.bytes = 0
+        self.ingest_allowed = ingest_allowed; self.ingest_codecs = ingest_codecs
+        self.started = time.monotonic(); self.calls = 0; self.bytes = 0
         self.trace = (directory / 'trace.jsonl').open('x')
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
@@ -95,6 +97,17 @@ class Bridge:
         remaining = TOTAL_SECONDS - (time.monotonic() - self.started)
         if self.calls >= CALL_LIMIT or remaining <= 0 or self.bytes >= TOTAL_BYTES:
             raise ValueError('attempt budget exhausted')
+        if path == '/api/ingest':
+            if self.ingest_codecs is None:
+                raise ValueError('bound ingest codecs required')
+            body = self.ingest_codecs.encode('IngestRequest', payload, timeout=min(remaining, 10))
+            headers = {'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE}
+        else:
+            body = json.dumps(payload, ensure_ascii=False).encode()
+            headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
+                       'MCP-Protocol-Version': '2025-11-25'}
+        if len(body) > CALL_BYTES or self.bytes + len(body) > TOTAL_BYTES:
+            raise ValueError('request byte budget exhausted')
         ownership(self.manifest)
         credential = Path(self.manifest['ingestTokenFiles' if path == '/api/ingest' else 'tokenFiles'][principal])
         if stat.S_IMODE(credential.stat().st_mode) != 0o600:
@@ -102,11 +115,7 @@ class Bridge:
         token = credential.read_text().strip()
         if not token or '\n' in token or '\r' in token:
             raise ValueError('invalid credential file')
-        body = json.dumps(payload, ensure_ascii=False).encode()
-        if len(body) > CALL_BYTES or self.bytes + len(body) > TOTAL_BYTES:
-            raise ValueError('request byte budget exhausted')
-        headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
-                   'MCP-Protocol-Version': '2025-11-25', 'Authorization': 'Bearer ' + token}
+        headers['Authorization'] = 'Bearer ' + token
         self.calls += 1; self.bytes += len(body); began = time.monotonic()
         event = {'taskId': self.task, 'tool': tool, 'arguments': arguments, 'call': self.calls, 'requestBytes': len(body)}
         if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
@@ -121,11 +130,18 @@ class Bridge:
             with self.opener.open(request, timeout=min(10, remaining)) as response:
                 data = response.read(min(CALL_BYTES, TOTAL_BYTES - self.bytes) + 1)
                 event['status'] = response.status
+                valid_ingest = path != '/api/ingest' or (response.status == 200 and is_ueba(response))
             self.bytes += len(data); event['responseBytes'] = len(data)
             if len(data) > CALL_BYTES or self.bytes > TOTAL_BYTES:
                 raise ValueError('response byte budget exhausted')
-            result = json.loads(data)
-            if path == '/mcp':
+            if path == '/api/ingest':
+                if not valid_ingest:
+                    raise ValueError('expected UEBA ingest receipt')
+                result = self.ingest_codecs.decode('IngestReceipt', data)
+                if result['requestId'] != payload['requestId'] or result['revision'] != 1:
+                    raise ValueError('fresh ingest receipt mismatch')
+            else:
+                result = json.loads(data)
                 if result.get('id') != payload['id'] or 'error' in result:
                     raise ValueError('MCP RPC error or mismatched ID')
                 content = result['result']
@@ -180,6 +196,8 @@ def main():
     parser.add_argument('phase', choices=('ingest', 'preflight', 'baseline', 'call'))
     for name in ('manifest', 'fixture', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--node', type=Path, help='absolute executor Node path (ingest only)')
+    parser.add_argument('--codec-project', type=Path, help='absolute executor codec project (ingest only)')
     parser.add_argument('--catalog', type=Path)
     parser.add_argument('--task')
     parser.add_argument('--mode', required=True, choices=('lexical', 'semantic', 'hybrid'))
@@ -187,6 +205,11 @@ def main():
     parser.add_argument('--principal', required=True)
     parser.add_argument('--request', type=Path, help='one allowlisted tool request; never evaluator oracle')
     args = parser.parse_args(); manifest = load(args.manifest); fixture = load(args.fixture)
+    codecs = None
+    if args.phase == 'ingest':
+        if not all(path and path.is_absolute() for path in (args.node, args.codec_project)):
+            parser.error('ingest requires absolute --node and --codec-project')
+        codecs = IngestCodecs(args.node, ROOT, args.codec_project)
     for field in ('profile', 'profileSha256', 'modelCatalogSha256', 'runId'):
         if not manifest[field]:
             raise ValueError('missing provenance: ' + field)
@@ -194,10 +217,14 @@ def main():
     safe = {key: manifest[key] for key in ('origin', 'pid', 'executable', 'elfSha256', 'profile', 'profileSha256', 'modelCatalogSha256', 'runId')}
     safe.update(fixtureSha256=digest(args.fixture), manifestSha256=digest(args.manifest), phase=args.phase, mode=args.mode, relatedPolicy=args.related_policy, principal=args.principal,
                 blindness='UNESTABLISHED', budget={'calls': CALL_LIMIT, 'perCallBytes': CALL_BYTES, 'totalBytes': TOTAL_BYTES, 'seconds': TOTAL_SECONDS},
-                sources={p.name: digest(p) for p in (ROOT / 'bridge.py', ROOT / 'evaluate.py')})
+                sources={p.name: digest(p) for p in (ROOT / 'bridge.py', ROOT / 'evaluate.py', ROOT / 'ingest_ueba.py')})
+    if codecs is not None:
+        safe['sources'].update({p.name: digest(p) for p in (ROOT / 'ingest_ueba.mjs', ROOT / 'resolve-live-generated.mjs')})
+        safe['ingestCodecs'] = {'node': str(codecs.node), 'nodeSha256': digest(codecs.node), 'project': str(codecs.project),
+            'files': {str(p.relative_to(codecs.project)): digest(p) for p in (codecs.project/'generated/typescript').rglob('*.ts')}}
     save(args.out / 'attempt.json', safe)
     bridge = Bridge(manifest, args.out, args.task, args.phase == 'ingest',
-                    search_mode=args.mode, related_policy=args.related_policy)
+                    search_mode=args.mode, related_policy=args.related_policy, ingest_codecs=codecs)
     try:
         identities = []
         for principal in (('reader', 'restricted') if args.phase == 'preflight' else (args.principal,)):

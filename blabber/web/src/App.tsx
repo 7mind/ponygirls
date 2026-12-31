@@ -35,10 +35,11 @@ export interface Environment {
 /** A browser `WebSocket` seen through the connection's narrower interface. */
 function socket(url: string): SocketLike {
   const raw = new WebSocket(url);
+  raw.binaryType = "arraybuffer";
   const adapter: SocketLike = {
     get readyState() { return raw.readyState; },
-    send: (text) => raw.send(text),
-    close: (code) => raw.close(code),
+    send: (bytes) => raw.send(bytes),
+    close: (code, reason) => raw.close(code, reason),
     onopen: null, onmessage: null, onclose: null,
   };
   raw.onopen = () => adapter.onopen?.();

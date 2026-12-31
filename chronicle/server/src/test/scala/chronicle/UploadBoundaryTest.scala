@@ -477,9 +477,12 @@ final class UploadBoundaryTest extends munit.FunSuite {
       _ <- graph.services.http.accountPlane.use(plane => f(graph.services.http.routes(ws,plane).orNotFound,graph,token))
     } yield () }.unsafeRunSync()
   }
-  private def httpRequest(method: Method,path: String,token: String,body: String): Request[IO] =
-    Request[IO](method,Uri.unsafeFromString(path)).withEntity(body).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"))
-  private def call(app: HttpApp[IO],request: Request[IO]): IO[(Status,String)] = app(request).flatMap(response => response.as[String].map(response.status -> _))
+  private def httpRequest(method: Method,path: String,token: String,body: String): Request[IO] = {
+    val base=Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"))
+    if(body.isEmpty && method==Method.POST && (path.endsWith("/parts") || path.endsWith("/uploads"))) base.putHeaders(UebaClient.accept,UebaClient.content)
+    else UebaClient.request(base,body)
+  }
+  private def call(app: HttpApp[IO],request: Request[IO]): IO[(Status,String)] = app(request).flatMap(response => UebaClient.read(request,response).map(response.status -> _))
   private def failure(answer: (Status,String)): (Status,String) = answer._1 -> Wire.decode(Failure.codecJson,Wire.parse(answer._2)).code
 
   test("the probe answers the limits; every body above its bound is refused before it is read; unknown attempts and paths answer a Failure; /api/ingest is busy while an upload is live") {
@@ -497,6 +500,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
           (Method.POST,s"/api/ingest/uploads/$id/parts",UploadPolicy.maxLargePartBytes(config)),(Method.POST,s"/api/ingest/uploads/$id/commit",0L),(Method.POST,s"/api/ingest/uploads/$id/abort",0L))
           .traverse { case (method,path,bound) => unread(method,path,bound).map(answer => s"$method $path" -> failure(answer)) }
         unknown <- List(s"/api/ingest/uploads/${UUID.randomUUID()}","/api/ingest/uploads/not-an-id",s"/api/ingest/uploads/$id/other").traverse(path => call(app,httpRequest(Method.GET,path,token,"")).map(failure))
+        missing <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open).withUri(Uri.unsafeFromString(s"/api/ingest/uploads/$id/unknown")))
         busy <- call(app,httpRequest(Method.POST,"/api/ingest",token,Wire.encode(IngestRequest.codecJson,request(identity,0,content)).noSpaces))
       } yield {
         assertEquals(probe._1,Status.Ok)
@@ -504,6 +508,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
         assertEquals(opened._1,Status.Ok)
         refused.foreach { case (label,answer) => assertEquals(answer,(Status.PayloadTooLarge,"too-large"),label) }
         assertEquals(unknown,List.fill(3)((Status.NotFound,"not-found")))
+        assertEquals(failure(missing),(Status.NotFound,"not-found"))
         assertEquals(failure(busy),(Status.Conflict,"upload-busy"))
       }
     }
@@ -516,7 +521,8 @@ final class UploadBoundaryTest extends munit.FunSuite {
       def nul(metadata: Metadata): Metadata = metadata.copy(title="nul \u0000 title",producer="pi\u0000",project=Some("p\u0000"),gitRemote=Some("r\u0000"),gitBranch=Some("b\u0000"),gitCommit=Some("c\u0000"),model=Some("m\u0000"),tags=List("t\u0000"))
       val declared=declaration(source(),0,content,None); val open=Wire.encode(UploadOpen.codecJson,declared.copy(metadata=nul(declared.metadata))).noSpaces
       val direct=request(source(),0,content); val snapshot=Wire.encode(IngestRequest.codecJson,direct.copy(metadata=nul(direct.metadata))).noSpaces
-      assert(open.contains("\\u0000") && snapshot.contains("\\u0000"),"the bodies carry the escape of U+0000")
+      assert(UebaClient.decode(UploadOpen.codecUeba,UebaClient.bytes("/api/ingest/uploads",open)).metadata.title.contains('\u0000'))
+      assert(UebaClient.decode(IngestRequest.codecUeba,UebaClient.bytes("/api/ingest",snapshot)).metadata.title.contains('\u0000'))
       for {
         opened <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open))
         again <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open))
@@ -524,8 +530,17 @@ final class UploadBoundaryTest extends munit.FunSuite {
         _ = assertEquals((opened._1,again._1,ingested._1),(Status.Ok,Status.Ok,Status.Ok),s"open: ${opened._2.take(200)}; again: ${again._2.take(200)}; ingest: ${ingested._2.take(200)}")
         state=Wire.decode(UploadState.codecJson,Wire.parse(opened._2))
         sent <- call(app,httpRequest(Method.POST,s"/api/ingest/uploads/${state.uploadId}/parts",token,Wire.encode(UploadPart.codecJson,part(0,content)).noSpaces))
-        committed <- call(app,httpRequest(Method.POST,s"/api/ingest/uploads/${state.uploadId}/commit",token,""))
+        commit=httpRequest(Method.POST,s"/api/ingest/uploads/${state.uploadId}/commit",token,"")
+        refused <- call(app,commit.removeHeader(CIString("Accept")))
+        wrongType <- call(app,commit.putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+        stillOpen <- call(app,httpRequest(Method.GET,s"/api/ingest/uploads/${state.uploadId}",token,""))
+        committed <- call(app,commit)
+        replayed <- call(app,commit)
       } yield {
+        assertEquals(refused,(Status.NotAcceptable,""))
+        assertEquals(wrongType,(Status.UnsupportedMediaType,""))
+        assertEquals(Wire.decode(UploadState.codecJson,Wire.parse(stillOpen._2)).phase,UploadPhase.Open)
+        assertEquals(replayed,committed)
         assertEquals((state.phase,state.receivedParts,Wire.decode(UploadState.codecJson,Wire.parse(again._2)).uploadId),(UploadPhase.Open,0,state.uploadId))
         assertEquals((sent._1,committed._1),(Status.Ok,Status.Ok),committed._2.take(200))
         val archive=graph.services.archive
@@ -537,6 +552,42 @@ final class UploadBoundaryTest extends munit.FunSuite {
     }
   }
 
+  test("UEBA resumes a staged JSON-era part and replays its receipt without changing raw data") {
+    val config=Fixtures.config()
+    routes(config) { (app,graph,token) =>
+      val chunks=header(3)++pi("u1","s","user","line\n\"λ\"",1)
+      val more=pi("a1","u1","assistant","answer 🐎",2)
+      val whole=chunks++more
+      val oldIntent=Wire.encode(UploadOpen.codecJson,declaration(source(),0,whole,None)).noSpaces
+      val oldPart=Wire.encode(UploadPart.codecJson,part(0,chunks)).noSpaces
+      val base="/api/ingest/uploads"
+      def posted(path: String,payload: String): IO[io.circe.Json] = call(app,httpRequest(Method.POST,path,token,payload)).map { (status,body) =>
+        assertEquals(status,Status.Ok)
+        Wire.parse(body)
+      }
+      for {
+        staged <- IO.blocking {
+          val previous=new PostgresUploads(graph.services.database,config,UploadPolicy.production)
+          val attempt=previous.open("a",Wire.decode(UploadOpen.codecJson,Wire.parse(oldIntent)))
+          previous.appendPart("a",attempt.uploadId,Wire.decode(UploadPart.codecJson,Wire.parse(oldPart)),oldPart.getBytes(UTF_8).length.toLong)
+        }
+        resumed <- posted(base,oldIntent).map(Wire.decode(UploadState.codecJson,_))
+        _ = assertEquals((resumed.uploadId,resumed.receivedParts,resumed.lastPartSha256),(staged.uploadId,1,staged.lastPartSha256))
+        path=s"$base/${resumed.uploadId}"
+        retried <- posted(path+"/parts",oldPart).map(Wire.decode(UploadState.codecJson,_))
+        _ = assertEquals(retried.receivedParts,1)
+        _ <- posted(path+"/parts",Wire.encode(UploadPart.codecJson,part(1,more)).noSpaces)
+        receipt <- posted(path+"/commit","").map(Wire.decode(IngestReceipt.codecJson,_))
+        replayed <- posted(base,oldIntent).map(Wire.decode(UploadState.codecJson,_))
+        _ <- IO.blocking {
+          assertEquals(replayed.receipt,Some(receipt))
+          assertEquals(graph.services.archive.raw("a",receipt.sessionId,None).files.head.content,whole.raw)
+          assertEquals(graph.services.archive.messages("a",receipt.sessionId,0,10,None).messages,whole.messages)
+        }
+      } yield ()
+    }
+  }
+
   test("a 9 MiB record goes alone in a large part through the admission permit; a record over maxRecordBytes is refused as record-too-large, a large part of two records as too-large") {
     val config=Fixtures.config().copy(maxRecordBytes=10L*mebibyte,maxFileBytes=64*mebibyte)
     routes(config) { (app,graph,token) =>
@@ -544,7 +595,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
       def opened(content: Content): IO[UUID] =
         call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,Wire.encode(UploadOpen.codecJson,declaration(source(),0,content,None)).noSpaces)).map { answer => assertEquals(answer._1,Status.Ok,answer._2); Wire.decode(UploadState.codecJson,Wire.parse(answer._2)).uploadId }
       def parts(id: UUID,part: UploadPart,read: IO[Unit]): Request[IO] = {
-        val body=Wire.encode(UploadPart.codecJson,part).noSpaces.getBytes(UTF_8)
+        val body=ponygirls.wire.Ueba.encode(UploadPart.codecUeba,part)
         httpRequest(Method.POST,s"/api/ingest/uploads/$id/parts",token,"").withBodyStream(fs2.Stream.eval(read).drain++fs2.Stream.emits(body).covary[IO])
           .putHeaders(Header.Raw(CIString("Content-Length"),body.length.toString))
       }

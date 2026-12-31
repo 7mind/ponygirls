@@ -46,13 +46,15 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open as openFile, writeFile } from "node:fs/promises";
 import { after } from "node:test";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import { decodeAccountResponse, encodeAccountRequest } from "../../../shared/account-web/account-ueba.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { startScriptedEmbedding } from "../src/embedding/endpoint.ts";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { PersonClient } from "../src/client.ts";
-import { httpPersonClient, httpSessionClient, httpTokenSearchClient, PLAIN_HTTP_COOKIE } from "../src/http.ts";
+import { httpPersonClient, httpSessionClient, httpTokenSearchClient, PLAIN_HTTP_COOKIE, responseBytes } from "../src/http.ts";
 import { PRODUCTION_LIMITS } from "../src/limits.ts";
 import { LIVE_KIND, LIVE_PATH, type LiveClient } from "../src/live.ts";
 import { blabberClientContract, type ContractAccount, type ContractBrowser, type ContractWorld, type IndexControl, type PersonAccount, type WorldProfile } from "../src/suite/index.ts";
@@ -193,9 +195,9 @@ class BarrierSocket implements LiveClient {
   }
 
   ping(nonce: string, clientTs: number, room: string | undefined): void { this.inner.ping(nonce, clientTs, room); }
-  sendText(text: string, final: boolean): void { this.inner.sendText(text, final); }
-  sendBurst(texts: readonly string[]): void { this.inner.sendBurst(texts); }
-  sendBinary(): void { this.inner.sendBinary(); }
+  sendText(text: string): void { this.inner.sendText(text); }
+  sendBurst(frames: readonly Uint8Array[]): void { this.inner.sendBurst(frames); }
+  sendBinary(bytes: Uint8Array, final: boolean): void { this.inner.sendBinary(bytes, final); }
   sendContinuation(): void { this.inner.sendContinuation(); }
   answerHeartbeats(answer: boolean): void { this.inner.answerHeartbeats(answer); }
   get heartbeats(): number { return this.inner.heartbeats; }
@@ -264,11 +266,12 @@ function clientAddress(): string {
 
 /** A password sign-in of `account` from `address`, replacing `previous` (the browser's cookie): the new cookie. */
 async function signedIn(account: PersonAccount, previous: string | undefined, address: string): Promise<string> {
-  const headers: Record<string, string> = { "Content-Type": "application/json", Origin: origin, "X-Forwarded-For": address };
+  const path = "/api/account/v1/login";
+  const headers: Record<string, string> = { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE, Origin: origin, "X-Forwarded-For": address };
   if (previous !== undefined) headers["Cookie"] = previous;
-  const response = await fetcher(`${origin}/api/account/v1/login`, { method: "POST", headers, body: JSON.stringify(LOGIN[account]), redirect: "manual" });
-  const body = await response.text();
-  if (response.status !== 200 || body.length === 0) throw new Error(`the sign-in of ${account} was refused: ${response.status}`);
+  const response = await fetcher(origin + path, { method: "POST", headers, body: encodeAccountRequest("POST", path, LOGIN[account]), redirect: "manual" });
+  decodeAccountResponse("POST", path, response.status, await responseBytes(response));
+  if (response.status !== 200) throw new Error(`the sign-in of ${account} was refused: ${response.status}`);
   const cookie = response.headers.getSetCookie().map((line) => line.split(";")[0]!).find((pair) => pair.startsWith(`${PLAIN_HTTP_COOKIE}=`));
   if (cookie === undefined || cookie === `${PLAIN_HTTP_COOKIE}=`) throw new Error(`the sign-in of ${account} set no session cookie`);
   return cookie;

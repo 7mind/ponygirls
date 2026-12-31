@@ -140,8 +140,8 @@ in {
   [adapter runbook](../shared/retrieval-postgres/README.md#offline-upgrade-from-v1v5).
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
-  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever
-  the path's extension) and `Retry-After: 5`.
+  interval), nginx's error log off. When the backend cannot be reached the listener returns an empty `503`, not
+  a service `Failure`.
   Every other path goes to the backend too, which serves the dashboard from `webRoot` (the packaged dashboard by
   default; "The web root": the page's headers and the host rule are the server's); with `webRoot = null` the server is
   headless and the listener answers `404` outside `/api/`. The browser's policy follows `urls.blabber` (a
@@ -158,9 +158,9 @@ server does, with the packaged web root, headless and behind an edge, each case'
 the rendered `webRoot` first: the page's headers arrive as the backend sent them, none dropped or doubled, a missing
 file's included; a foreign `Host` is 421 and never forwarded; the live socket's upgrade reaches the backend in
 HTTP/1.1 with one `Sec-WebSocket-Version: 13`, and frames pass; a long poll's first bytes arrive while the backend
-still holds the answer; `/` is the backend's page, or 404 at the listener when headless; an absent backend is the
-fixed 503, decoded with the generated `Failure` codec (an obsolete envelope is refused); nothing of a request reaches
-nginx's log; the active read timeout of `/api/`, comments ignored, is the module's 90 s),
+still holds the answer; `/` is the backend's page, or 404 at the listener when headless; an absent backend gives an
+empty 503; nothing of a request reaches nginx's log; the active read timeout of `/api/`, comments ignored, is the
+module's 90 s),
 and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
 `agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
 `hm-service-unit-graph-vm`).
@@ -433,7 +433,7 @@ are named by absolute paths. A refusal names the member, never its value.
   never an administrator's, whatever `admin` says.
 - `live`: the live socket's limits. `socketsPerAccount` and `socketsPerSession` (at most this many sockets open at once
   for one account, of which at most `socketsPerSession` for one browser session; the account's limit is not below the
-  session's), and per socket `frameBytes` (the largest text frame from the browser), `queuedFrames` and `queuedBytes`
+  session's), and per socket `frameBytes` (the largest binary frame from the browser), `queuedFrames` and `queuedBytes`
   (control frames waiting to be written: pongs and the server's pings). Every socket holds a connection, which counts
   against `maxConnections` like an attached session's long poll.
 - `indexing` (the shared policy of the preferences, `IndexingPolicy`): `defaultEnabled`, whether an account's messages
@@ -481,8 +481,16 @@ are named by absolute paths. A refusal names the member, never its value.
 
 ## API
 
-Bodies are the generated DTOs as JSON. Requests need `Content-Type: application/json`. A request may carry
-`X-Blabber-Version`; without it it is served as 0.2.0, with any other value, or with the header twice, it is
+Each structured body is a single compact Baboon UEBA value. Route and status select its generated type; there is no
+outer type marker or JSON envelope. Send exactly one `Accept: application/x-baboon-ueba` on every structured HTTP
+operation, including health, discovery and reads, and one `Content-Type: application/x-baboon-ueba` on DTO requests.
+Neither takes parameters. A missing or different `Accept` returns an empty `406`; on chat POSTs a missing or
+different body type returns an empty `415`, both `no-store` and before any chat operation. Chat replies use the
+same media type for successes and `Failure`. Do not decode a proxy's response as a service failure. Page navigation,
+including a sign-in callback, and the live upgrade need neither header. Upgrade clients and server together: JSON
+requests and text-frame clients are unsupported. This changes neither the stored chat nor the domain version.
+
+A request may carry `X-Blabber-Version`; without it the request is served as 0.2.0. Any other value, or the header twice, is
 `version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` need no credential
 and ignore the version header, `Host` and `Origin` (ruling R52: as Haystack serves its own health and discovery routes,
 before and outside its transport rule). Everything else under `/api/v1/` needs one credential, taken through the shared
@@ -493,7 +501,7 @@ the session cookie, and two credentials (a bearer token beside a session cookie,
 browser-session request but `whoami`, the socket and the Models view one `X-Account-Actor` naming the session's
 account (the Models view is the third route that takes none: its answer is the whole service's, the same for every
 signed-in account, so it names no account a tab could act as, and the shared module that asks for it sends the
-session's cookie alone; "The Models view"). Every answer is
+session's cookie and `Accept`; "The Models view"). Every service answer is
 `Cache-Control: no-store`; every `429` and every `503` carries `Retry-After` (R51; an outage's or an unserved mode's
 `503` names the account protocol's wait, 5 s).
 
@@ -521,7 +529,7 @@ Failures are a status and `Failure{code, message, reason}`: `unauthorized` 401, 
 413, `unavailable` 503. `Retry-After` is the whole seconds, rounded up and at least 1, until a post would be admitted.
 `rate-limited` may answer any route (ruling R29); this server limits only `post` and `say`.
 
-`reason` (ruling R27) is `null` unless the refusal is one a client must tell apart. This server sets: `duplicate-body`
+`reason` (ruling R27) is absent unless the refusal is one a client must tell apart. This server sets: `duplicate-body`
 (conflict; post, say), `room-archived` (conflict; attach, join, post, say), `room-full` (conflict; attach, join),
 `nick-taken` (conflict; attach), `sequence-exhausted` (conflict; attach and join with a topic, post, say, archive),
 `reply-audience` (invalid; post, say: ruling R14) and `recipient-not-active` (invalid; post, say: an unknown or
@@ -535,10 +543,12 @@ What a client has to know beyond the contract's comments. The contract rulings o
 and R34 to R36 of set 5)
 are stated in the model's comments and here; with the tests these are their reference.
 
-- **A request must be the exact encoding of its DTO.** Every member is present (an absent optional value is `null`),
-  numbers are 32-bit integers, no other member is accepted, no member name occurs twice (at any depth); anything else
-  is `invalid`. The generated TypeScript
-  codec's `encode` produces this; `JSON.stringify` of a DTO object drops absent optionals and is refused.
+- **A request must be the exact compact encoding of its DTO.** Use `encodeUeba(RequestType.binCodec(), value)`
+  and `decodeUeba(ResultType.binCodec(), bytes)` in TypeScript. Invalid UTF-8, unknown enum values, invalid flags,
+  truncation and trailing bytes are `invalid`. Transport limits apply to actual bytes, separately from field limits:
+  the server caps search at 21,098 bytes and other chat bodies at `6 × bodyBytes + 68 × recipients + 8192`, by
+  declared length and while reading. A larger body is `too-large`. When a chunked body exceeds that cap the
+  listener stops reading and sends `Connection: close` with the `413` rather than draining an unbounded upload.
 - **Credentials and kinds.** The kind of a participant follows the credential: a bearer token attaches agent sessions
   (kind `Agent`, whatever the account's type), a browser session joins the account's one person (kind `Human`, handle
   `owner/human`; `attach` refuses the nick `human`). A route used with the other kind of credential is `forbidden`.
@@ -670,7 +680,8 @@ frame-ancestors 'none'`: the `<meta>` of `index.html` without `frame-ancestors`,
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; so does every refusal of the
 route with a web root (`not-found`, `forbidden`), after the `Failure`'s own headers. A file name with a content hash of
 the build (`index-<hash>.js`) is `public, max-age=31536000, immutable` with an `ETag` of its content (an
-`If-None-Match` that matches it, compared weakly, is `304`); every other file (the index, the shared account module, `/ui/`) is `no-store`
+`If-None-Match` that matches it, compared weakly, is `304`); every other file (the index, the shared modules including
+`account-ueba.js` and `models-ueba.js`, `/ui/`) is `no-store`
 without `ETag`. No file carries `Last-Modified`: the Nix store normalises modification times. The type is the one
 http4s gives the file name's extension, none without one. The request log names the route `static` and no caller. In
 the Home Manager deployment the listener passes these answers from the backend unchanged (check `blabber-proxy`).
@@ -865,7 +876,9 @@ The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET
 (`ponygirls.retrieval.ModelsPlane`; `shared/model-http/README.md` states the answer member by member). Neither is an
 operation of `blabber.api`: the contract, its route table, the response shapes the dashboard reads its routes through
 and the contract suite do not know them, and no client but the dashboard asks them. Blabber gives the plane its own
-admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`).
+admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`). The shared Models contract
+selects a compact `Summary`, `History` or `Failure` after the session check. A refusal uses the Blabber branch of that
+contract, including the `404` on a store without the view. The `Accept` rule applies there too.
 
 - **Who reads.** Every signed-in person, and nobody else: a browser session, admitted as every route admits its caller
   (the version header where one is sent, exactly one allowed `Host`, at most one allowed `Origin`, one credential;
@@ -958,15 +971,15 @@ replica), like the pull signals.
   upgrade required": ruling R33, the contract has no 426) with one valid `Sec-WebSocket-Key` of version 13
   (otherwise `invalid`, "invalid websocket handshake").
   The request log shows an upgrade with status 101. `POST /api/v1/live` is `not-found`.
-- **From the browser.** One unfragmented text frame of at most `live.frameBytes` per `LiveFrame` of kind `ping`: an
-  object with exactly the six members, each once; `nonce` 1 to 64 characters without control characters, `clientTs`
-  any JSON number whose value as a 64-bit float is finite (`1e-10` and `1764183600000` alike; `1e400` is refused),
-  echoed as that float; `serverTs` and `head` null; `room` null or a room id. The room a ping names, or none, is the
+- **From the browser.** One unfragmented binary message of at most `live.frameBytes` carrying one compact `LiveFrame`
+  of kind `ping`: `nonce` 1 to 64 code points without control characters; `clientTs` any finite 64-bit float, echoed
+  as that float; `serverTs` and `head` absent; `room` absent or a room id. The room a ping names, or none, is the
   socket's report (see "Presence"); a report that starts or ends is a change of the roster and so a `room` hint to
-  the room's members. The socket sees frames as they arrive (the listener joins no fragments): a non-final text
+  the room's members. The socket sees frames as they arrive (the listener joins no fragments): a non-final data
   frame or a continuation is refused with 1009 when it arrives. The listener answers control pings and closes itself.
-- **From the server.** `pong` (`nonce` and `clientTs` echoed, `serverTs` the server's time in milliseconds); `room`
-  (`room` and its `head`): something was committed in a room the account may read now, the same frame whatever it was
+- **From the server.** One compact `LiveFrame` per binary message: `pong` (`nonce` and `clientTs` echoed, `serverTs`
+  the server's time in milliseconds); `room` (`room` and its `head`): something was committed in a room the account
+  may read now, the same frame whatever it was
   (a message, room or direct, a roster or topic change, an archive); `rooms`: read `whoami` and `rooms` again.
 - **Who is offered a hint.** At each commit the room is offered to the sockets of the room's member accounts, of an
   account that acted as an administrator, and of an account that could read the room at its socket's last read.
@@ -993,8 +1006,8 @@ replica), like the pull signals.
   random 8-byte payload; when the previous ping got no pong with its payload, it closes with 1001. The browser's own
   `ping` every 10 s is the client's. The heartbeat stays below Ember's idle timeout (60 s), which ends a connection
   that read nothing for that long.
-- **Close codes.** 4401 not signed in, or the session ended; 1000 the peer closed; 1001 heartbeat missed; 1003 a frame
-  that is not text; 1007 a text frame that is not a valid ping; 1009 a fragment (a non-final text frame or a
+- **Close codes.** 4401 not signed in, or the session ended; 1000 the peer closed; 1001 heartbeat missed; 1003 a text
+  message; 1007 a binary message that is not a valid ping; 1009 a fragment (a non-final data frame or a
   continuation); 1013 the
   account's or session's sockets at their limit, control frames beyond `live.queuedFrames` or `live.queuedBytes`, or an
   outage of the store or the account system while checking (logged as one line without detail), retry later.
@@ -2048,7 +2061,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   an ordinary token. `othersDirect` needs that and `administrators.othersDirect`.
 - **The account plane** (`/api/account/`, `AccountPlane` with Blabber's cookies, the protocol's bodies and statuses, the
   security events as one JSON line each, `Retry-After` on a dispatcher's `503`): login, logout, the account read, token
-  issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. A bearer
+  issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. Use the
+  shared account UEBA types, including `EmptyRequest` for logout and revocation. A single wrong media type returns
+  `415`; missing or duplicate body headers can still give the account protocol's `invalid` refusal. A bearer
   secret, configured (also a disabled account's) or a live issued token, is verified as a wrong password at sign-in
   and is `weak-password` as a new password. Every password sign-in, with imperative accounts on or off, takes a slot
   of the plane's window of sign-in attempts per client: 10 a minute, one window across the master switch; only an
@@ -2325,7 +2340,7 @@ which has no loop, and which reads nothing of what a server with one wrote befor
 through `Main` in a child JVM (a start that says nothing of it, the refusals of nobody and of a token, and the minute
 in progress that a stopped server leaves, under one writer, with its worker's call and its searches'),
 `ClickHouseMainSuite` that a server on that store says that it has none and answers the paths `not-found`, with an
-endpoint too, `WebRootSuite` the three files of the shared module among the entry points, and `tests-native` the
+endpoint too, `WebRootSuite` the shared modules and their codecs among the entry points, and `tests-native` the
 route on the native executable without an endpoint. What the page does with the answers is the dashboard's Chromium
 case file `models.browser.ts`, whose page origin answers with the plane's example answers; the page on a real
 server's answers, after a minute boundary of the packaged executable's own loop, is the integration driver's
@@ -2450,7 +2465,9 @@ activity of ruling R24 and its outlook, a refusal with a reason and one without,
 the live socket, a person's password sign-in on the account plane and an administrator's browser session, the
 person's token as a password refused as a wrong password is, a bearer token on the account plane unauthorized, and a
 second server with a web root serving its index page, a hashed asset and a missing file with the page's headers). The
-same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it.
+same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it. The driver needs the
+compiled generated codecs (`@ponygirls/blabber-api`, as for `contract-suite`), `shared/account-web/account-ueba.js`
+and `shared/models-web/models-ueba.js`.
 
 `nix build .#checks.x86_64-linux.blabber-contract-native` runs the contract suite's real-server world
 (`contract-suite/tests/real-server.acceptance.ts`, every case it registers: 140) against the package's native executable

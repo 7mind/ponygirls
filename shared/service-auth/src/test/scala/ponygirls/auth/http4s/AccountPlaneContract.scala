@@ -151,7 +151,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }
   /** A JSON response without any caching header: the plane adds `no-store` itself. */
   private def plainJson(status: Status, value: Json): Response[IO] =
-    Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))
+    ponygirls.runtime.UebaHttp.projected(status, value)
 
   /** The store the service uses, observed: its units of work (those that only read are counted and numbered with the
     * transactions; a sign-in enters two, the one that ends for want of its password's verification and the one that
@@ -253,14 +253,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       delivered = (response, a) => response.putHeaders(Header.Raw(CIString("X-Authority"), a.authority.userId)),
       bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503))
     def request(method: Method, path: String, body: Option[String], headers: (String, String)*): Request[IO] = {
-      val plain = Request[IO](method, Uri.unsafeFromString(path))
-      body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))
+      AccountFrames.request(method, path, body, headers*)
     }
     def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) =
       send(request(method, path, body, headers*)).unsafeRunSync()
     def send(request: Request[IO]): IO[(Response[IO], Json)] =
       plane.routes.lift(request).getOrElse(fail(s"not an account route: ${request.uri}")).flatMap { response =>
-        response.as[String].map(text => (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity)))
+        AccountFrames.result(request, response).map((response, _))
       }
     def login(user: String, previous: Option[String] = None): String = {
       val (response, _) = run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"$user","password":"$Password"}"""), (json ++ previous.map(session))*)
@@ -269,7 +268,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }
     def browser(secret: String): Captured = service.resolve(_ => Presented(secret, true, true)).unsafeRunSync()
   }
-  private val json: Vector[(String, String)] = Vector("Host" -> Host, "Origin" -> Origin, "Content-Type" -> "application/json")
+  private val json: Vector[(String, String)] = Vector("Host" -> Host, "Origin" -> Origin, "Content-Type" -> ponygirls.wire.Ueba.MediaType)
   private val read: Vector[(String, String)] = Vector("Host" -> Host, "Origin" -> Origin)
   private def session(secret: String): (String, String) = "Cookie" -> ("__Host-svc=" + secret)
   private def actor(user: String): (String, String) = AccountPlane.ActorHeader -> AccountJson.actor(user)
@@ -433,6 +432,30 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     assertEquals(code(w.run(Method.POST, "/api/account/v1/logout", Some("""{"x":1}"""), (json :+ session(secret) :+ actor("alice"))*)._2), Some("invalid"))
     assertEquals(w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)._1.status, Status.Ok)
   }}
+  test("a percent-encoded route segment names the same sign-in and account codecs as the http4s route") { world() { w =>
+    val login = w.request(Method.POST, LoginPath, Some(RightLogin), json*)
+      .withUri(Uri.unsafeFromString("/api/account/v1/%6Cogin"))
+    val signed = w.plane.routes(login).unsafeRunSync()
+    assertEquals(signed.status, Status.Ok)
+    val secret = cookieOf(signed).getOrElse(fail("expected the new session"))
+    val query = w.request(Method.GET, "/%61pi/account/v1", None, (read :+ session(secret))*)
+    val reply = w.plane.routes(query).unsafeRunSync()
+    assertEquals(reply.status, Status.Ok)
+    val body = AccountFrames.result(query.withUri(Uri.unsafeFromString("/api/account/v1")), reply).unsafeRunSync()
+    assertEquals(body.hcursor.downField("user").get[String]("id").toOption, Some("alice"))
+  }}
+  test("an old client cannot sign in or spend a sign-in attempt; the UEBA client still can") { world() { w =>
+    val old = Request[IO](Method.POST, Uri.unsafeFromString(LoginPath)).withEntity(RightLogin)
+      .putHeaders("Host" -> Host, "Origin" -> Origin, "Content-Type" -> "application/json", "Accept" -> "application/json")
+    val negotiated = old.putHeaders("Accept" -> ponygirls.wire.Ueba.MediaType)
+    for (request <- List(old, negotiated)) {
+      val answer = w.plane.routes(request).unsafeRunSync()
+      assertEquals(answer.status, if (request eq old) Status.NotAcceptable else Status.UnsupportedMediaType)
+      assertEquals(setCookie(answer), None)
+    }
+    assertEquals(w.store.verifications.get, 0)
+    assertEquals(w.browser(w.login("alice")).authority.userId, "alice")
+  }}
   test("imperative paths are not found while the switch is off and dispatched while it is on, the login included") { world() { w =>
     assertEquals(code(w.run(Method.GET, "/api/account/v1/policy", None, read*)._2), Some("not-found"))
     assertEquals(code(w.run(Method.GET, "/api/account/v2/policy", None, read*)._2), Some("not-found"))
@@ -445,8 +468,10 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }}
   test("an imperative request checks availability before consuming its body and again before dispatch") { world() { w =>
     val reads = new AtomicInteger
+    val signup = ponygirls.accounts.api.SignupRequest("", "", "", "", "", false)
+    val invalidSignup = fs2.Stream.emits(ponygirls.wire.Ueba.encode(ponygirls.accounts.api.SignupRequest.codecUeba, signup)).covary[IO]
     val request = w.request(Method.POST, "/api/account/v1/signup", None, json*).withBodyStream(
-      fs2.Stream.eval(IO { reads.incrementAndGet(); w.snapshot.set(switchedOff) }).drain ++ bytes("{}"))
+      fs2.Stream.eval(IO { reads.incrementAndGet(); w.snapshot.set(switchedOff) }).drain ++ invalidSignup)
     val before = w.store.transactions.get
     def send() = {
       val (response, body) = w.send(request).unsafeRunSync()
@@ -454,7 +479,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }
     assertEquals(send(), (Status.NotFound, Some("not-found"), 0, 0, 0))
     w.snapshot.set(selfService)
-    val (active, body) = w.send(request.withBodyStream(bytes("{}"))).unsafeRunSync()
+    val (active, body) = w.send(request.withBodyStream(invalidSignup)).unsafeRunSync()
     assertEquals((active.status, code(body)), (Status.BadRequest, Some("invalid")))
     assertEquals(send(), (Status.NotFound, Some("not-found"), 1, 0, 0))
   }}
@@ -523,7 +548,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     world(Defaults.copy(respond = stored)) { w =>
       check(w, w.login("alice"))
       val (response, body) = w.run(Method.GET, "/api/account/v2", None, read*)
-      assertEquals(response.headers.headers, stored(response.status, body).headers.headers)
+      val payload = AccountWire.encodeResponse("GET", "/api/account/v2", response.status.code, body)
+      val expected = stored(response.status, body).withEntity(payload).putHeaders("Content-Type" -> ponygirls.wire.Ueba.MediaType)
+      assertEquals(response.headers.headers, expected.headers.headers)
     }
   }
   test("advertised and accepted scopes are the one scope that issued tokens carry") { world() { w =>
@@ -582,11 +609,12 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def from(client: String): (String, String) = ClientName -> client
   private def attempt(w: World, client: String, body: String): (Response[IO], Json) = w.run(Method.POST, LoginPath, Some(body), (json :+ from(client))*)
   private def retryAfter(response: Response[IO]): Option[String] = response.headers.get(CIString("Retry-After")).map(_.head.value)
-  /** A sign-in whose body comes from `body`, sent with the JSON headers from `client`. */
+  /** A sign-in whose body comes from `body`, sent with the UEBA headers from `client`. */
   private def streamed(client: String, body: fs2.Stream[IO, Byte]): Request[IO] =
     Request[IO](Method.POST, Uri.unsafeFromString(LoginPath)).withBodyStream(body)
       .withHeaders(Headers((json :+ from(client)).map((name, value) => Header.Raw(CIString(name), value))*))
-  private def bytes(text: String): fs2.Stream[IO, Byte] = fs2.Stream.emits(text.getBytes(StandardCharsets.UTF_8)).covary[IO]
+      .putHeaders(Header.Raw(CIString("Accept"), ponygirls.wire.Ueba.MediaType))
+  private def bytes(text: String): fs2.Stream[IO, Byte] = fs2.Stream.emits(AccountFrames.bytes("POST", LoginPath, text)).covary[IO]
   /** Nine wrong passwords from `client`, then its right one: refused with the whole window as `Retry-After` when an earlier
     * attempt of `client` kept its slot. */
   private def ninthWrongThenRefused(w: World, client: String): Unit = {

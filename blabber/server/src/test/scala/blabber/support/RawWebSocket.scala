@@ -1,6 +1,8 @@
 package blabber.support
 
+import blabber.api
 import cats.effect.IO
+import ponygirls.wire.Ueba
 import java.io.{DataInputStream, InputStream}
 import java.net.Socket
 import java.nio.charset.StandardCharsets
@@ -23,11 +25,8 @@ object RawFrame {
 }
 
 /** What the server answered an upgrade request with when it did not switch protocols. */
-final case class Refusal(status: Int, body: String) {
+final case class Refusal(status: Int, body: api.Failure) {
   override def toString: String = s"Refusal($status)"
-  /** The failure's code and reason, for comparisons that print nothing else. */
-  def code: Option[(String, Option[String])] = io.circe.parser.parse(body).toOption.map(json =>
-    (json.hcursor.get[String]("code").getOrElse("?"), json.hcursor.get[Option[String]]("reason").toOption.flatten))
 }
 
 /** A WebSocket client (RFC 6455) over a plain socket that does only what a test tells it: it answers no ping by itself,
@@ -52,6 +51,7 @@ final class RawWebSocket private (socket: Socket, in: DataInputStream, val renew
     socket.getOutputStream.flush()
   }
   def text(value: String): IO[Unit] = send(RawFrame.Text, value.getBytes(StandardCharsets.UTF_8), fin = true)
+  def binary(frame: api.LiveFrame): IO[Unit] = send(RawFrame.Binary, Ueba.encode(api.LiveFrame.codecUeba, frame), fin = true)
 
   /** The next frame; fails when the connection ends first. */
   def frame: IO[RawFrame] = IO.blocking {
@@ -105,9 +105,10 @@ object RawWebSocket {
       Right(new RawWebSocket(socket, in, renewed))
     } else {
       val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length"))
-      val body = new String(in.readNBytes(length), StandardCharsets.UTF_8)
+      val body = in.readNBytes(length)
       socket.close()
-      Left(Refusal(status, body))
+      if (!header("Content-Type").contains(Ueba.MediaType)) throw new AssertionError(s"upgrade refused with $status without UEBA")
+      Left(Refusal(status, Ueba.decode(api.Failure.codecUeba, body).fold(throw _, identity)))
     }
   }
   private def responseHead(in: InputStream): String = {

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Ack implements BaboonGeneratedLatest {
     private readonly _ok: boolean;
@@ -57,6 +57,9 @@ export class Ack implements BaboonGeneratedLatest {
     public static jsonCodec(): Ack_JsonCodec {
         return Ack_JsonCodec.instance
     }
+    public static binCodec(): Ack_UEBACodec {
+        return Ack_UEBACodec.instance
+    }
 }
 
 export class Ack_JsonCodec {
@@ -96,5 +99,62 @@ export class Ack_JsonCodec {
     public static lazyInstance = new Lazy(() => new Ack_JsonCodec())
     public static get instance(): Ack_JsonCodec {
         return Ack_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Ack_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: Ack, writer: BaboonBinWriter): void {
+        if (this !== Ack_UEBACodec.lazyInstance.value) {
+            Ack_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeBool(buffer, value.ok);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeBool(writer, value.ok);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): Ack {
+        if (this !== Ack_UEBACodec .lazyInstance.value) {
+            return Ack_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const ok = BinTools.readBool(reader);
+        return new Ack(
+            ok,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return Ack_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'rites.api'
+    public baboonDomainIdentifier() {
+        return Ack_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'rites.api/:#Ack'
+    public baboonTypeIdentifier() {
+        return Ack_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Ack_UEBACodec())
+    public static get instance(): Ack_UEBACodec {
+        return Ack_UEBACodec.lazyInstance.value
     }
 }

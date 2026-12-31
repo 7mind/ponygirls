@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { CHRONICLE } from '../../src/chronicle.ts';
+import { codec, mediaType } from '../../../../../../scripts/ueba_fixture.mjs';
 import { mcpTool } from '../../src/mcp.ts';
 import { CHRONICLE_CASES, FIXTURE_PROJECT, verifyChronicle } from '../remote-cases.mjs';
 import { finish, freePort, newToken, ownedDatabase, piSession, recordCases, scratch, serverExecutable, startServer, until, writeFixture, writePrivate } from './support.mjs';
@@ -102,12 +103,16 @@ try {
   Object.assign(config.embedding, { endpoint: `${stub}/embeddings`, credentialFile: credential, dimensions: DIMENSIONS });
   await startServer('the Chronicle server', executable, ['serve', writePrivate(join(directory, 'config.json'), JSON.stringify(config))], /./);
   await until('the Chronicle server answers', async () => {
-    try { return (await fetch(`${base}/api/versions`)).status === 200 ? true : null; } catch { return null; }
+    try { return (await fetch(`${base}/api/versions`, { headers: { Accept: mediaType } })).status === 200 ? true : null; } catch { return null; }
   });
 
+  const ingest = await codec('chronicle', 'IngestRequest'), receipt = await codec('chronicle', 'IngestReceipt');
   for (const session of SESSIONS) {
-    const response = await fetch(`${base}/api/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(ingestRequest(session)) });
-    assert.equal(response.status, 200, `ingest ${session.name}: ${await response.text()}`);
+    const request = ingestRequest(session);
+    const response = await fetch(`${base}/api/ingest`, { method: 'POST', headers: { Accept: mediaType, 'Content-Type': mediaType, Authorization: `Bearer ${token}` }, body: ingest.encode(request) });
+    assert.equal(response.status, 200, `ingest ${session.name}`);
+    assert.equal(response.headers.get('Content-Type'), mediaType);
+    assert.equal(receipt.decode(new Uint8Array(await response.arrayBuffer())).requestId, request.requestId);
   }
 
   const session = await piSession({ prepare: agentDir => {

@@ -21,6 +21,11 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Duplex } from "node:stream";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { decodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { decodeAccountRequest, encodeAccountResponse } from "../../../shared/account-web/account-ueba.js";
+import { encodeModelsResponse } from "../../../shared/models-web/models-ueba.js";
+import { failure } from "./wire.ts";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import type { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -51,7 +56,7 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 const COOKIE = "blabber-dev";
 /** The resource of the dashboard's Models view (`blabber/web/src/models-view.ts`), and the example answers of the
- * shared plane by name: the exact JSON the plane answers, held against the plane by its own contract suite. */
+ * shared plane by name: local values held against the plane by its own contract suite. */
 export const MODELS_PATH = "/api/models/v1";
 const MODELS_EXAMPLES = fileURLToPath(new URL("../../../shared/model-http/src/test/resources/models-answer-examples.json", import.meta.url));
 const MINUTE_MS = 60_000;
@@ -111,7 +116,7 @@ export interface World {
   models: ModelsAnswers | null;
   /** Every request the page sent to `/api/`, by path, in order. */
   requests: string[];
-  /** Every text frame the server sent to a page, in order (dropped pongs included). */
+  /** Every data frame the server sent to a page, in order (dropped pongs included). */
   frames: Frame[];
   /** Every ping a page sent, in order. */
   pings: Ping[];
@@ -162,14 +167,14 @@ function cookieOf(request: IncomingMessage): string | undefined {
   return undefined;
 }
 
-function json(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers }).end(JSON.stringify(body));
+function reply(response: ServerResponse, status: number, bytes: Uint8Array, headers: Record<string, string> = {}): void {
+  response.writeHead(status, { "Content-Type": UEBA_MEDIA_TYPE, "Cache-Control": "no-store", ...headers }).end(bytes);
 }
 
-async function body(request: IncomingMessage): Promise<string> {
+async function accountBody(request: IncomingMessage, path: string): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+  return decodeAccountRequest("POST", path, Buffer.concat(chunks));
 }
 
 /** The account plane of the shared protocol, as far as the shared module's degraded mode uses it. */
@@ -189,7 +194,13 @@ const POLICY = {
  * request of `path` waits there (after the service acted, before the answer) while the case holds it. */
 async function account(service: MemoryBlabber, sessions: Map<string, string>, request: IncomingMessage, response: ServerResponse, path: string,
   held: (path: string) => Promise<void>, full: boolean, answerFirst: boolean): Promise<void> {
-  const notFound = () => json(response, 404, { error: { code: "not-found", message: "not found" } });
+  const resource = `/api/account/v1${path}`;
+  const send = (status: number, value: unknown, headers?: Record<string, string>) => {
+    const bytes = encodeAccountResponse(request.method!, resource, status, value);
+    if (!bytes) throw new Error("could not encode an account response");
+    reply(response, status, bytes, headers);
+  };
+  const notFound = () => send(404, { error: { code: "not-found", message: "not found" } });
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
   const owner = session === undefined ? undefined : sessions.get(session);
@@ -198,23 +209,23 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
     sessions.set(fresh, login);
     // As the server: the session it replaced has ended before this answer delivers the new cookie.
     await held(path);
-    json(response, 200, answer, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
+    send(200, answer, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
   };
   if (request.method === "POST" && path === "/login") {
-    const { login, password } = JSON.parse(await body(request)) as { login: string; password: string };
-    if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
+    const { login, password } = await accountBody(request, resource);
+    if (typeof login !== "string" || !(login in DISPLAY) || password !== PASSWORD) { send(401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
     await signIn(login, { user: user(login) });
     return;
   }
-  if (full && request.method === "GET" && path === "/policy") { json(response, 200, POLICY); return; }
+  if (full && request.method === "GET" && path === "/policy") { send(200, POLICY); return; }
   if (full && request.method === "POST" && path === "/enrollments/inspect") {
-    const { code } = JSON.parse(await body(request)) as { code: string };
+    const { code } = await accountBody(request, resource);
     if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
-    json(response, 200, { username: code === RESET_CODE ? RESET_FOR : INVITE_FOR, kind: code === RESET_CODE ? "reset" : "invite", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
+    send(200, { username: code === RESET_CODE ? RESET_FOR : INVITE_FOR, kind: code === RESET_CODE ? "reset" : "invite", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
     return;
   }
   if (full && request.method === "POST" && path === "/enrollments/redeem") {
-    const { code } = JSON.parse(await body(request)) as { code: string };
+    const { code } = await accountBody(request, resource);
     if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
     const redeemed = code === RESET_CODE ? RESET_FOR : INVITE_FOR;
     await signIn(redeemed, { user: user(redeemed) });
@@ -222,40 +233,41 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
   }
   if (full && request.method === "POST" && path === "/profile/password") {
     // As the server: every session of the account ends, and the answer carries a fresh one for the caller.
-    if (owner === undefined) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    if (owner === undefined) { send(401, { error: { code: "unauthorized", message: "sign in" } }); return; }
     // A wrong current password is refused and changes nothing.
-    const { currentPassword } = JSON.parse(await body(request)) as { currentPassword: string };
-    if (currentPassword !== PASSWORD) { json(response, 403, { error: { code: "proof-rejected", message: "the current password was not accepted" } }); return; }
+    const { currentPassword } = await accountBody(request, resource);
+    if (currentPassword !== PASSWORD) { send(403, { error: { code: "proof-rejected", message: "the current password was not accepted" } }); return; }
     await signIn(owner, { ok: true });
     return;
   }
   const standing = session === undefined ? null : service.liveCaller({ kind: "cookie", session, actor: undefined });
   if (full && request.method === "GET" && (path === "/profile" || path.startsWith("/admin/"))) {
-    if (owner === undefined || standing === null) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    if (owner === undefined || standing === null) { send(401, { error: { code: "unauthorized", message: "sign in" } }); return; }
     if (path === "/profile") {
-      json(response, 200, { user: user(owner), source: "imperative", admin: standing.administrator, email: null, totp: { required: false, state: "none" },
+      send(200, { user: user(owner), source: "imperative", admin: standing.administrator, email: null, totp: { required: false, state: "none" },
         manage: { email: false, password: true, totp: false, users: standing.administrator, enrollment: false, reset: false } });
       return;
     }
     // The service answers the administrator's reads as it is asked; the case may hold the answer.
     const administrator = standing.administrator;
     await held(path);
-    if (!administrator) { json(response, 403, { error: { code: "forbidden", message: "administrators only" } }); return; }
+    if (!administrator) { send(403, { error: { code: "forbidden", message: "administrators only" } }); return; }
     if (path === "/admin/users") {
-      json(response, 200, { users: Object.keys(DISPLAY).map((id) => ({ id, login: id, displayName: DISPLAY[id], type: "human", source: "imperative", status: "active", admin: id === "operator",
+      send(200, { users: Object.keys(DISPLAY).map((id) => ({ id, login: id, displayName: DISPLAY[id], type: "human", source: "imperative", status: "active", admin: id === "operator",
         email: null, createdAt: null, createdVia: null, createdBy: null, approvedBy: null, totpRequired: null, totpState: "none", locked: false, pendingEnrollment: null })) });
       return;
     }
-    if (path === "/admin/enrollments") { json(response, 200, { enrollments: [] }); return; }
+    if (path === "/admin/enrollments") { send(200, { enrollments: [] }); return; }
   }
   if (request.method === "GET" && path === "") {
-    if (owner === undefined || !isLive(service, session!)) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
-    json(response, 200, { user: user(owner), tokens: [], scopes: ["api"] });
+    if (owner === undefined || !isLive(service, session!)) { send(401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    send(200, { user: user(owner), tokens: [], scopes: ["api"] });
     return;
   }
   if (request.method === "POST" && path === "/logout") {
+    await accountBody(request, resource);
     if (session !== undefined) { service.signOut(session); sessions.delete(session); }
-    json(response, 200, { ok: true }, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+    send(200, { ok: true }, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
     return;
   }
   notFound();
@@ -269,7 +281,7 @@ function isLive(service: MemoryBlabber, session: string): boolean {
 async function file(root: string, response: ServerResponse, path: string): Promise<void> {
   const target = resolve(root, `.${path === "/" ? "/index.html" : decodeURIComponent(path)}`);
   const found = target.startsWith(`${root}${sep}`) ? await stat(target).catch(() => null) : null;
-  if (found === null || !found.isFile()) { json(response, 404, { code: "not-found", message: "no such file", reason: null }, PAGE_HEADERS); return; }
+  if (found === null || !found.isFile()) { reply(response, 404, failure("not-found", "no such file"), PAGE_HEADERS); return; }
   response.writeHead(200, { ...PAGE_HEADERS, "Content-Type": TYPES[extname(target)] ?? "application/octet-stream" }).end(await readFile(target));
 }
 
@@ -277,15 +289,16 @@ async function file(root: string, response: ServerResponse, path: string): Promi
  * is answered what the case names for the resource, nobody else anything. */
 async function modelsView(service: MemoryBlabber, answers: ModelsAnswers, request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
   const session = cookieOf(request);
-  if (session === undefined || !isLive(service, session)) { json(response, 401, { code: "unauthorized", message: "invalid credentials", reason: null }); return; }
+  const send = (status: number, value: unknown) => reply(response, status, encodeModelsResponse(path, status, value));
+  if (session === undefined || !isLive(service, session)) { send(401, { code: "unauthorized", message: "invalid credentials", reason: null }); return; }
   const resource = path === MODELS_PATH ? "summary" : path.slice(MODELS_PATH.length + 1);
-  if (!Object.hasOwn(answers, resource)) { json(response, 501, { code: "unavailable", message: `the case names no answer for ${resource}`, reason: null }); return; }
+  if (!Object.hasOwn(answers, resource)) { send(501, { code: "unavailable", message: `the case names no answer for ${resource}`, reason: null }); return; }
   const answer = answers[resource]!;
   if (answer === null) { response.destroy(); return; }
-  if ("status" in answer) { json(response, answer.status, { code: "unavailable", message: "refused by the case", reason: null }); return; }
+  if ("status" in answer) { send(answer.status, { code: "unavailable", message: "refused by the case", reason: null }); return; }
   const examples = JSON.parse(await readFile(MODELS_EXAMPLES, "utf8")) as Record<string, unknown>;
   if (!Object.hasOwn(examples, answer.example)) throw new Error(`the plane has no example answer ${answer.example}`);
-  json(response, 200, examples[answer.example]);
+  send(200, examples[answer.example]);
 }
 
 /** An API request, passed to the bridge under its own host name (the page's origin may use another name for it). */
@@ -299,12 +312,27 @@ function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerR
   request.pipe(outgoing);
 }
 
-/** A text frame the server sent to a page: its kind and room (a hint carries nothing else); a pong's nonce and clientTs. */
+/** A data frame the server sent to a page: its kind and room (a hint carries nothing else); a pong's nonce and clientTs. */
 export interface Frame { kind: string; room: string | null; nonce: string | null; clientTs: number | null; dropped: boolean }
 /** A ping a page sent: its nonce, clientTs and room. */
 export interface Ping { nonce: string; clientTs: number; room: string | null }
 /** A page's own record of one of its sockets (Playwright's view of the page's WebSocket). */
-interface PageSocket { sent: string[]; received: string[]; closed: boolean }
+interface PageSocket { sent: Buffer[]; received: Buffer[]; closed: boolean }
+
+function binary(payload: string | Buffer): Buffer {
+  if (typeof payload === "string") throw new Error("a live message was sent as text");
+  return payload;
+}
+
+function liveFrame(payload: Buffer): LiveFrame {
+  if (payload.byteLength > PRODUCTION_LIMITS.live.frameBytes) throw new Error("oversized live message");
+  return decodeUeba(LiveFrame.binCodec(), payload);
+}
+
+function asPing(frame: LiveFrame): Ping {
+  if (frame.kind !== "ping" || frame.nonce === undefined || frame.clientTs === undefined) throw new Error("expected a ping");
+  return { nonce: frame.nonce, clientTs: frame.clientTs, room: frame.room ?? null };
+}
 
 /**
  * One live connection through the page's origin, frame by frame both ways. It counts what awaits an answer: the
@@ -318,9 +346,9 @@ class Connection {
   private serverPings = 0;
   private browserPongs = 0;
   private readonly unanswered = new Set<string>();
-  /** The text frames that passed, each way, in order (the page's own record of its socket is matched against them). */
-  readonly fromBrowserTexts: string[] = [];
-  readonly toBrowserTexts: string[] = [];
+  /** The data frames that passed, each way, in order (the page's own record of its socket is matched against them). */
+  readonly fromBrowserMessages: Buffer[] = [];
+  readonly toBrowserMessages: Buffer[] = [];
   private flushes = 0;
   private readonly flushing = new Map<string, () => void>();
   private readonly listeners = new Set<() => void>();
@@ -333,10 +361,11 @@ class Connection {
   /** A frame of the browser, on its way to the server. */
   fromBrowser(frame: WireFrame, pings: Ping[]): void {
     if (frame.opcode === OPCODE.pong) this.browserPongs++;
-    if (frame.opcode === OPCODE.text) {
-      this.fromBrowserTexts.push(frame.payload.toString("utf8"));
-      const ping = JSON.parse(frame.payload.toString("utf8")) as Ping & { kind: string };
-      if (ping.kind === "ping") { pings.push({ nonce: ping.nonce, clientTs: ping.clientTs, room: ping.room }); this.unanswered.add(ping.nonce); }
+    if (frame.opcode === OPCODE.binary) {
+      this.fromBrowserMessages.push(frame.payload);
+      const ping = asPing(liveFrame(frame.payload));
+      pings.push(ping);
+      this.unanswered.add(ping.nonce);
     }
     this.upstream.write(encodeFrame(frame, true));
     this.changed();
@@ -351,12 +380,12 @@ class Connection {
       const done = this.flushing.get(payload);
       if (done !== undefined) { this.flushing.delete(payload); done(); pass = false; }
     }
-    if (frame.opcode === OPCODE.text) {
-      const text = JSON.parse(frame.payload.toString("utf8")) as { kind: string; room: string | null; nonce: string | null; clientTs: number | null };
-      if (text.kind === "pong" && text.nonce !== null) { this.unanswered.delete(text.nonce); pass = !dropPongs; }
-      if (text.kind === "rooms") pass = !dropRooms;
-      frames.push({ kind: text.kind, room: text.room, nonce: text.nonce, clientTs: text.clientTs, dropped: !pass });
-      if (pass) this.toBrowserTexts.push(frame.payload.toString("utf8"));
+    if (frame.opcode === OPCODE.binary) {
+      const message = liveFrame(frame.payload);
+      if (message.kind === "pong" && message.nonce !== undefined) { this.unanswered.delete(message.nonce); pass = !dropPongs; }
+      if (message.kind === "rooms") pass = !dropRooms;
+      frames.push({ kind: message.kind, room: message.room ?? null, nonce: message.nonce ?? null, clientTs: message.clientTs ?? null, dropped: !pass });
+      if (pass) this.toBrowserMessages.push(frame.payload);
     }
     this.changed();
     return pass;
@@ -479,6 +508,10 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   const pageSockets = new Map<Page, PageSocket[]>();
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
+    if (path.startsWith("/api/account/") || path.startsWith("/api/models/")) {
+      if (request.headers.accept !== UEBA_MEDIA_TYPE) { response.writeHead(406, { "Cache-Control": "no-store" }).end(); return; }
+      if (request.method === "POST" && request.headers["content-type"] !== UEBA_MEDIA_TYPE) { response.writeHead(415, { "Cache-Control": "no-store" }).end(); return; }
+    }
     if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full, accountHolds.answerFirst).catch(() => response.destroy()); return; }
     if (state.models !== null && (path === MODELS_PATH || path.startsWith(`${MODELS_PATH}/`))) {
       requests.push(path);
@@ -486,7 +519,7 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
       return;
     }
     if (path.startsWith("/api/")) { requests.push(path); forward(bridge!, request, response); return; }
-    if (request.method !== "GET") { json(response, 404, { code: "not-found", message: "unknown operation", reason: null }); return; }
+    if (request.method !== "GET") { reply(response, 404, failure("not-found", "unknown operation")); return; }
     file(root, response, path).catch(() => response.destroy());
   });
   server.on("upgrade", (request, socket, head) => {
@@ -539,16 +572,16 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   let requestIds = 0;
   const signal = () => new AbortController().signal;
   /**
-   * Nothing in transit between a page's socket and the harness: every text frame an open page socket sent has reached
-   * the harness's connection for it (matched by its first frame), every text frame the harness passed has been received
+   * Nothing in transit between a page's socket and the harness: every data frame an open page socket sent has reached
+   * the harness's connection for it (matched by its first frame), every data frame the harness passed has been received
    * by the page's socket, and a socket whose connection ended has ended in the page too.
    */
   const delivered = (): boolean => [...pages].every((page) => (pageSockets.get(page) ?? []).every((socket) => {
     if (socket.closed || socket.sent.length === 0) return true;
-    const connection = [...connections, ...ended].find((candidate) => candidate.fromBrowserTexts[0] === socket.sent[0]);
+    const connection = [...connections, ...ended].find((candidate) => candidate.fromBrowserMessages[0]?.equals(socket.sent[0]!));
     if (connection === undefined) return false;
     if (connection.ended) return false;
-    return connection.fromBrowserTexts.length === socket.sent.length && socket.received.length === connection.toBrowserTexts.length;
+    return connection.fromBrowserMessages.length === socket.sent.length && socket.received.length === connection.toBrowserMessages.length;
   }));
   const quiet = async (): Promise<void> => {
     let bound: ReturnType<typeof setTimeout> | undefined;
@@ -574,12 +607,12 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   };
   const watch = (page: Page, errors: string[]) => {
     pages.add(page);
-    // The page's own record of its sockets: the text frames it sent and received, and whether the socket ended.
+    // The page's own record of its sockets: the binary frames it sent and received, and whether the socket ended.
     page.on("websocket", (socket) => {
       const entry: PageSocket = { sent: [], received: [], closed: false };
       pageSockets.set(page, [...(pageSockets.get(page) ?? []), entry]);
-      socket.on("framesent", (frame) => { entry.sent.push(String(frame.payload)); traffic.notify(); });
-      socket.on("framereceived", (frame) => { entry.received.push(String(frame.payload)); traffic.notify(); });
+      socket.on("framesent", (frame) => { entry.sent.push(binary(frame.payload)); traffic.notify(); });
+      socket.on("framereceived", (frame) => { entry.received.push(binary(frame.payload)); traffic.notify(); });
       socket.on("close", () => { entry.closed = true; traffic.notify(); });
     });
     page.on("close", () => pages.delete(page));
@@ -600,8 +633,8 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
       return {
         answered: (at) => new Promise<Ping>((resolve, reject) => {
           const find = (): Ping | undefined => {
-            const pongs = new Set(socket.received.map((text) => JSON.parse(text) as { kind: string; nonce: string | null }).filter((frame) => frame.kind === "pong").map((frame) => frame.nonce));
-            return socket.sent.slice(from).map((text) => JSON.parse(text) as Ping & { kind: string }).find((ping) => ping.kind === "ping" && ping.clientTs >= at && pongs.has(ping.nonce));
+            const pongs = new Set(socket.received.map(liveFrame).filter((frame) => frame.kind === "pong").map((frame) => frame.nonce));
+            return socket.sent.slice(from).map(liveFrame).map(asPing).find((ping) => ping.clientTs >= at && pongs.has(ping.nonce));
           };
           const stop = (error: Error | null, ping: Ping | null) => { heard.delete(check); clearTimeout(bound); if (error !== null) reject(error); else resolve(ping!); };
           const check = () => {

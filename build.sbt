@@ -1,7 +1,7 @@
 scalaVersion := "3.9.0"
 organization := "dev.chronicle"
 version := "0.1.0"
-lazy val contractCoassembly = taskKey[File]("Coassemble seven current generated domains with exactly one canonical compiled runtime")
+lazy val contractCoassembly = taskKey[File]("Coassemble the service domains with exactly one canonical compiled runtime")
 lazy val verifySingleBaboonRuntime = taskKey[Unit]("Prove every Baboon runtime class has exactly one compiled classpath owner")
 lazy val verifyBaboonRuntime = taskKey[Unit]("Verify domain runtime sources against the one canonical runtime")
 lazy val baboonRuntime = project.in(file("shared/baboon-runtime")).settings(
@@ -29,6 +29,14 @@ def contractSettings = Seq(
     require(((baseDirectory.value.getParentFile / "scala") ** "*.scala").get().exists(f => !f.getName.startsWith("Baboon")), "missing generated domain sources")
   },
   Compile / compile := Def.uncached { (Compile / compile).dependsOn(verifyBaboonRuntime).value }
+)
+lazy val serviceContracts = project.in(file("shared/wire")).dependsOn(baboonRuntime).settings(
+  scalaVersion := "2.13.18",
+  scalacOptions += "-Xsource:3",
+  Compile / unmanagedSourceDirectories := {
+    val shared = baseDirectory.value.getParentFile
+    Seq("account-wire", "models-wire").map(shared / _ / "generated/scala")
+  }
 )
 lazy val contracts = project.in(file("chronicle/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val haystackContracts = project.in(file("haystack/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
@@ -103,6 +111,8 @@ lazy val serviceDependencies = catsBoundary ++ Seq(
   ("com.zaxxer" % "HikariCP" % "7.1.0").exclude("org.slf4j", "slf4j-api")
 )
 lazy val serviceSettings = scala3LibrarySettings ++ Seq(
+  // Scala 3 services consume Baboon contracts and their Scala 2.13 runtime.
+  allowMismatchScala := true,
   scalacOptions += "-Yretain-trees",
   Test / parallelExecution := false,
   libraryDependencies ++= serviceDependencies,
@@ -115,8 +125,6 @@ lazy val serviceSettings = scala3LibrarySettings ++ Seq(
   }
 )
 lazy val baboonAssemblySettings = Seq(
-  // Scala 3 services deliberately consume the Scala 2.13 generated-code boundary.
-  allowMismatchScala := true,
   verifySingleBaboonRuntime := Def.uncached {
     val converter = fileConverter.value
     val entries = (Compile / fullClasspath).value.map(entry => converter.toPath(entry.data).toFile).flatMap { entry =>
@@ -163,14 +171,14 @@ def isolateTestkit(extra: Configuration*): Seq[Setting[?]] = (Test +: extra).fla
   lane / testGrouping ~= TestGroups.isolateTestkit,
   lane / executeTests ~= TestGroups.requireComplete
 )}
-lazy val serviceRuntime = project.in(file("shared/service-runtime")).dependsOn(serviceTestkit % "test->compile").settings(serviceSettings).settings(
+lazy val serviceRuntime = project.in(file("shared/service-runtime")).dependsOn(baboonRuntime, serviceTestkit % "test->compile").settings(serviceSettings).settings(
   name := "service-runtime",
   libraryDependencies ++= Seq(("io.7mind.izumi" %% "distage-framework" % "1.2.25").exclude("io.circe" %% "circe-core"), backendZio)
 ).settings(isolateTestkit())
-lazy val serviceAuth = project.in(file("shared/service-auth")).dependsOn(serviceRuntime, losslessJson, serviceTestkit % "test->compile").settings(serviceSettings).settings(name := "service-auth").settings(isolateTestkit())
+lazy val serviceAuth = project.in(file("shared/service-auth")).dependsOn(serviceContracts, serviceRuntime, losslessJson, serviceTestkit % "test->compile").settings(serviceSettings).settings(name := "service-auth").settings(isolateTestkit())
 // Its test sources hold the contract suites of the retrieval index (ponygirls.retrieval.contract), which name the account
 // library's indexing policy: the modules that run them on a store take them by a test-to-test dependency.
-lazy val modelHttp = project.in(file("shared/model-http")).dependsOn(serviceRuntime, retrievalCore, serviceAuth % "test->compile", serviceTestkit % "test->compile").settings(serviceSettings).settings(name := "model-http").settings(isolateTestkit())
+lazy val modelHttp = project.in(file("shared/model-http")).dependsOn(serviceContracts, serviceRuntime, retrievalCore, serviceAuth % "test->compile", serviceTestkit % "test->compile").settings(serviceSettings).settings(name := "model-http").settings(isolateTestkit())
 lazy val retrievalCore = project.in(file("shared/retrieval-core")).settings(scala3LibrarySettings).settings(name := "retrieval-core", libraryDependencies ++= Seq("io.circe" %% "circe-core" % "0.14.17" cross CrossVersion.for3Use2_13, "io.circe" %% "circe-parser" % "0.14.17" cross CrossVersion.for3Use2_13))
 // The storage engine over ClickHouse's HTTP interface (the JDK's client: no library beyond the services').
 lazy val clickhouseRuntime = project.in(file("shared/clickhouse-runtime")).dependsOn(serviceRuntime).settings(serviceSettings).settings(name := "clickhouse-runtime")
@@ -309,13 +317,14 @@ lazy val developer = project.in(file("developer")).dependsOn(haystackServer, man
     (Test / definedTests).value.map(t => Tests.Group(t.name, Seq(t), Tests.SubProcess(fork)))
   }
 )
-lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, posixJni, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, serviceContracts, ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, posixJni, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",
   contractCoassembly := Def.uncached {
     val compiled = Seq(
       (baboonRuntime / Compile / compile).value,
+      (serviceContracts / Compile / compile).value,
       (contracts / Compile / compile).value,
       (haystackContracts / Compile / compile).value,
       (blabberContracts / Compile / compile).value,
@@ -325,6 +334,7 @@ lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, ontol
     )
     val roots = Seq(
       (baboonRuntime / Compile / classDirectory).value,
+      (serviceContracts / Compile / classDirectory).value,
       (contracts / Compile / classDirectory).value,
       (haystackContracts / Compile / classDirectory).value,
       (blabberContracts / Compile / classDirectory).value,
@@ -337,10 +347,11 @@ lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, ontol
     owners.foreach { case (name, found) => require(found.size == 1, "duplicate coassembled class: " + name) }
     val runtime = files.filter(_._2.startsWith("baboon/runtime/"))
     require(runtime.nonEmpty && runtime.forall(_._1.toPath.startsWith(roots.head.toPath)), "noncanonical compiled runtime owner")
-    Seq("chronicle/api/", "haystack/api/", "blabber/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
+    Seq("chronicle/api/", "haystack/api/", "blabber/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/",
+      "ponygirls/accounts/api/", "ponygirls/models/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
     val output = baseDirectory.value / "target" / "contracts-coassembly.jar"
     IO.zip(files.sortBy(_._2), output, Some(315532800000L))
-    streams.value.log.info("Coassembled all seven current domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
+    streams.value.log.info("Coassembled the service domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
     output
   }
 )

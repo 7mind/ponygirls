@@ -14,6 +14,7 @@
  */
 import assert from "node:assert/strict";
 import type { Response as PageResponse } from "playwright-core";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { header, raw } from "../lib/http.ts";
 import { loginCard, userButton } from "../lib/browser.ts";
 import type { Scenario, World } from "../lib/world.ts";
@@ -116,7 +117,7 @@ async function run(world: World, journal: Journal): Promise<void> {
       `sub.localhost:${world.env.ports.listener}`, `localhost.example:${world.env.ports.listener}`, "localhost:80"];
     for (const value of foreign) {
       for (const path of ["/", "/index.html", "/api/versions", "/api/account/v1/policy"]) {
-        const answer = await raw(world.env.ports.listener, "GET", path, { Host: value }, null);
+        const answer = await raw(world.env.ports.listener, "GET", path, { Host: value, ...(path.startsWith("/api/") ? { Accept: UEBA_MEDIA_TYPE } : {}) }, null);
         assert.equal(answer.status, 421, `Host ${value} ${path}: 421`);
       }
     }
@@ -124,8 +125,9 @@ async function run(world: World, journal: Journal): Promise<void> {
     const response = await page.goto(`http://127.0.0.1:${world.env.ports.listener}/`);
     assert.equal(response?.status(), 421, "Chromium at the listener's address as Host: 421");
     const controlFrom = Date.now();
-    const sentinel = await raw(world.env.ports.listener, "GET", "/api/versions", { Host: host }, null);
+    const sentinel = await raw(world.env.ports.listener, "GET", "/api/versions", { Host: host, Accept: UEBA_MEDIA_TYPE }, null);
     assert.equal(sentinel.status, 200, "the control request is admitted");
+    assert.deepEqual(header(sentinel, "Content-Type"), [UEBA_MEDIA_TYPE], "the proxy passed the negotiated version response");
     const deadline = Date.now() + CAPTURE_BOUND_MS;
     while (!watch.segments().some((segment) => segment.at >= controlFrom && segment.syn)) {
       if (Date.now() > deadline) throw new assert.AssertionError({ message: "the control request's connection to the backend's port was not captured" });

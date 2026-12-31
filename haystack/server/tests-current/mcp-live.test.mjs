@@ -4,11 +4,11 @@ import {once} from 'node:events';
 import WebSocket from 'ws';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import {fixture,api,encode,decode,document,rid,sleep} from './fixture.mjs';
+import {fixture,api,encode,binary,liveMessage,document,rid,sleep} from './fixture.mjs';
 
 const connectMcp=async f=>{const client=new Client({name:'haystack-current-test',version:'1.0.0'});await client.connect(new StreamableHTTPClientTransport(new URL(f.base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+f.tokens.bot}}}));return client;};
 const login=async f=>(await f.login()).headers.get('set-cookie').split(';')[0];
-const open=async(f,cookie,options={})=>{const socket=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:f.base,...(cookie?{Cookie:cookie}:{}),...options}});const messages=[];socket.on('message',data=>messages.push(decode(api.LiveFrame,JSON.parse(data.toString()))));socket.on('error',()=>{});await once(socket,'open');return {socket,messages};};
+const open=async(f,cookie,options={})=>{const socket=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:f.base,...(cookie?{Cookie:cookie}:{}),...options}});const messages=[];socket.on('message',(...args)=>messages.push(liveMessage(...args)));socket.on('error',()=>{});await once(socket,'open');return {socket,messages};};
 const waitFor=async(predicate,ms=1000)=>{const end=Date.now()+ms;while(Date.now()<end){if(predicate())return;await sleep(10);}assert.fail('event deadline exceeded');};
 const close=async socket=>{if(socket.readyState===WebSocket.CLOSED)return;const closed=once(socket,'close');socket.close();await closed;};
 
@@ -58,7 +58,7 @@ describe('current generated WS invalidations heartbeat and session security',()=
  it('generated ping echoes finite clock/nonce and HTTP+MCP commits invalidate once, never replay/conflict',async()=>{
   const cookie=await login(f);const live=await open(f,cookie);const client=await connectMcp(f);
   try{
-   live.socket.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'nonce',1.5,undefined))));await waitFor(()=>live.messages.some(x=>x.kind==='pong'));const pong=live.messages.find(x=>x.kind==='pong');assert.equal(pong.nonce,'nonce');assert.equal(pong.clientTs,1.5);assert.ok(pong.serverTs>0);
+   live.socket.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'nonce',1.5,undefined)));await waitFor(()=>live.messages.some(x=>x.kind==='pong'));const pong=live.messages.find(x=>x.kind==='pong');assert.equal(pong.nonce,'nonce');assert.equal(pong.clientTs,1.5);assert.ok(pong.serverTs>0);
    const id=rid();assert.equal((await f.put('live:http',document(),0,id)).status,200);await waitFor(()=>live.messages.filter(x=>x.kind==='changed').length===1);assert.equal(live.messages.at(-1).key,'live:http');assert.equal(live.messages.at(-1).revision,1);
    await f.put('live:http',document(),0,id);await f.put('live:http',document(),0,rid());await sleep(100);assert.equal(live.messages.filter(x=>x.kind==='changed').length,1);
    await client.callTool({name:'put',arguments:{key:'live:mcp',document_json:document(),expected_revision:0,request_id:rid()}});await waitFor(()=>live.messages.filter(x=>x.kind==='changed').length===2);
@@ -68,9 +68,20 @@ describe('current generated WS invalidations heartbeat and session security',()=
   const rejected=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:'http://evil.test'}});rejected.on('error',()=>{});const response=await new Promise(resolve=>rejected.once('unexpected-response',(_,r)=>{r.resume();resolve(r.statusCode);}));assert.equal(response,403);rejected.terminate();
   for(const headers of [{},{Authorization:'Bearer '+f.tokens.alice},{Cookie:'__Host-haystack='+f.tokens.alice}]){const socket=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Origin:f.base,...headers}});socket.on('error',()=>{});const [code]=await once(socket,'close');assert.equal(code,4401);}
  });
- it('invalid JSON/heartbeat/binary/oversized frames close permanently, no content leak',async()=>{
-  const cookie=await login(f);
-  for(const [payload,code,binary] of [['{',1007,false],[JSON.stringify({kind:'ping'}),1007,false],['binary',1003,true],['x'.repeat(1025),1009,false]]){const live=await open(f,cookie);const closed=once(live.socket,'close');live.socket.send(payload,{binary});assert.equal((await closed)[0],code);}
+ it('text, malformed UEBA, invalid heartbeats and oversized frames close permanently, no content leak',async()=>{
+  const cookie=await login(f);const ping=new api.LiveFrame('ping',undefined,undefined,'nonce',12.5,undefined);
+  const valid=binary(api.LiveFrame,ping);const legacy=JSON.stringify(encode(api.LiveFrame,ping));
+  const nonfinite=Buffer.from(valid);nonfinite.writeDoubleLE(NaN,nonfinite.length-9);
+  for(const [payload,code] of [
+   ['{',1003],[JSON.stringify({kind:'ping'}),1003],[legacy,1003],['x'.repeat(1025),1009],
+   [Buffer.from('binary'),1007],[Buffer.from(legacy),1007],[valid.slice(0,-1),1007],[Buffer.concat([valid,valid]),1007],
+   [binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,undefined,undefined,undefined)),1007],
+   [binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'x'.repeat(65),1,undefined)),1007],
+   [nonfinite,1007],[Buffer.alloc(1025),1009]
+  ]){
+   const live=await open(f,cookie);const closed=once(live.socket,'close');live.socket.send(payload);
+   assert.equal((await closed)[0],code);assert.deepEqual(live.messages,[]);
+  }
  });
  it('per-token live capacity is8, failed handshakes and closed sockets release it, and overflow is retryable1013 without evicting established sessions',async()=>{
   const cookie=await login(f);const established=[];try{
@@ -79,7 +90,7 @@ describe('current generated WS invalidations heartbeat and session security',()=
     const failed=await f.call('/api/v1/live',undefined,{method:'GET',headers:{Host:'127.0.0.1:'+f.port,Origin:f.base,Cookie:cookie,Connection:'Upgrade',Upgrade:'websocket',...extra}});assert.equal(failed.status,400);assert.equal(failed.headers.get('cache-control'),'no-store');
    }
    for(let i=0;i<12;i++){
-    const live=await open(f,cookie);live.socket.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'lifetime-'+i,123,undefined))));
+    const live=await open(f,cookie);live.socket.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'lifetime-'+i,123,undefined)));
     await waitFor(()=>live.messages.some(value=>value.kind==='pong'&&value.nonce==='lifetime-'+i));await close(live.socket);
    }
    for(let i=0;i<8;i++)established.push(await open(f,cookie));
@@ -88,7 +99,7 @@ describe('current generated WS invalidations heartbeat and session security',()=
   }finally{await Promise.all(established.map(live=>close(live.socket)));}
  });
  it('logout/login session replacement and loaded-token revocation close sockets4401',async()=>{
-  const cookie=await login(f);const live=await open(f,cookie);let closed=once(live.socket,'close');await f.call('/api/v1/logout',{}, {headers:{Origin:f.base,Cookie:cookie}});assert.equal((await closed)[0],4401);
+  const cookie=await login(f);const live=await open(f,cookie);let closed=once(live.socket,'close');await f.call('/api/v1/logout',undefined,{headers:{Origin:f.base,Cookie:cookie}});assert.equal((await closed)[0],4401);
   const secondCookie=await login(f);const second=await open(f,secondCookie);closed=once(second.socket,'close');await f.login({Cookie:secondCookie});assert.equal((await closed)[0],4401);
   const third=await open(f,await login(f));closed=once(third.socket,'close');await f.reload(auth=>{auth.users=auth.users.filter(u=>u.id!=='alice');});await f.put('live:after-revocation');assert.equal((await closed)[0],4401);assert.equal(third.messages.filter(x=>x.kind==='changed').length,0);
  });
@@ -105,8 +116,8 @@ describe('mixed HTTP authority cookies',()=>{
  });
  it('mixed-authority live sessions select only the current cookie and reject cross-authority Origin',async()=>{
   for(const [host,origin,name,other] of [[`haystack.test:${f.port}`,`http://haystack.test:${f.port}`,'haystack-dev','__Host-haystack'],['haystack.test:8445','https://haystack.test:8445','__Host-haystack','haystack-dev']]){
-   const cookie=(await f.login({Host:host,Origin:origin})).headers.get('set-cookie').split(';')[0]+'; '+other+'=not-the-session';const live=await open(f,cookie,{Host:host,Origin:origin});const pong=once(live.socket,'message');live.socket.send(JSON.stringify(encode(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'mixed',123,undefined))));assert.equal(decode(api.LiveFrame,JSON.parse(String((await pong)[0]))).nonce,'mixed');
-   const closed=once(live.socket,'close');const logout=await f.call('/api/v1/logout',{}, {headers:{Host:host,Origin:origin,Cookie:cookie}});assert.equal(logout.status,200);assert.equal((await closed)[0],4401);
+   const cookie=(await f.login({Host:host,Origin:origin})).headers.get('set-cookie').split(';')[0]+'; '+other+'=not-the-session';const live=await open(f,cookie,{Host:host,Origin:origin});const pong=once(live.socket,'message');live.socket.send(binary(api.LiveFrame,new api.LiveFrame('ping',undefined,undefined,'mixed',123,undefined)));assert.equal(liveMessage(...await pong).nonce,'mixed');
+   const closed=once(live.socket,'close');const logout=await f.call('/api/v1/logout',undefined,{headers:{Host:host,Origin:origin,Cookie:cookie}});assert.equal(logout.status,200);assert.equal((await closed)[0],4401);
    const wrong=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Host:host,Origin:origin,Cookie:other+'='+f.tokens.alice}});wrong.on('error',()=>{});assert.equal((await once(wrong,'close'))[0],4401);
   }
   const cross=new WebSocket(f.base.replace('http:','ws:')+'/api/v1/live',{headers:{Host:`haystack.test:${f.port}`,Origin:'https://haystack.test:8445',Cookie:'haystack-dev='+f.tokens.alice}});cross.on('error',()=>{});assert.equal(await new Promise(resolve=>cross.once('unexpected-response',(_,response)=>{response.resume();resolve(response.statusCode);})),403);cross.terminate();

@@ -19,6 +19,7 @@ import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountJson, IndexingChoice, IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.runtime.RuntimeFailure
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -60,6 +61,14 @@ final class PostgresModelsMountTest extends ContractSuite {
   private val SessionCookie = "__Host-haystack="
   /** The route of a handler that cannot wait, which either credential reads. */
   private val Whoami = "/api/v1/whoami"
+
+  private final case class Answer(path: String, response: Response[IO]) {
+    export response.{status, headers}
+    def model: IO[Json] = response.body.compile.to(Array).map { bytes =>
+      assertEquals(headers.headers.filter(_.name == CIString("Content-Type")).map(_.value), List(Ueba.MediaType))
+      ModelsWire.decodeResponse(path, status.code, bytes).fold(throw _, identity)
+    }
+  }
 
   /** A wall clock and a sleep that the case moves: a sleeper wakes when the clock has reached its time, and not
     * before; one that is cancelled is no sleeper any more. */
@@ -138,29 +147,31 @@ final class PostgresModelsMountTest extends ContractSuite {
       ()
     }
     def search(text: String): IO[RetrievalPage] = TestQueries(retrieval).search(text, RetrievalMode.Semantic, Some("p"), false, 0, 20)
-    private def asked(method: Method, target: String, credential: Option[Header.Raw]): IO[Response[IO]] = WebSocketBuilder2[IO].flatMap { ws =>
-      http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), "application/json")) ++ credential)
-        .foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) => request.putHeaders(header)))
+    private def asked(method: Method, target: String, credential: Option[Header.Raw]): IO[Answer] = WebSocketBuilder2[IO].flatMap { ws =>
+      val uri = Uri.unsafeFromString(target)
+      val headers = List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), Ueba.MediaType)) ++ credential
+      http.routes(ws).orNotFound(headers.foldLeft(Request[IO](method, uri))((request, header) => request.putHeaders(header)))
+        .map(response => Answer(uri.path.renderString, response))
     }
     private val cookie = Header.Raw(CIString("Cookie"), SessionCookie + session)
     /** The dashboard's request: a `GET` with the session's cookie and `Accept`, and nothing else. */
-    def signedIn(target: String): IO[Response[IO]] = asked(Method.GET, target, Some(cookie))
-    def posted(target: String): IO[Response[IO]] = asked(Method.POST, target, Some(cookie))
-    def token(target: String): IO[Response[IO]] = bearer(BotToken, target)
+    def signedIn(target: String): IO[Answer] = asked(Method.GET, target, Some(cookie))
+    def posted(target: String): IO[Answer] = asked(Method.POST, target, Some(cookie))
+    def token(target: String): IO[Answer] = bearer(BotToken, target)
     /** A request with the bearer token `secret` and no cookie. */
-    def bearer(secret: String, target: String): IO[Response[IO]] = asked(Method.GET, target, Some(Header.Raw(CIString("Authorization"), "Bearer " + secret)))
+    def bearer(secret: String, target: String): IO[Answer] = asked(Method.GET, target, Some(Header.Raw(CIString("Authorization"), "Bearer " + secret)))
     /** A token the signed-in user issues for themselves, as the account page issues one: its secret. */
     def issued: IO[String] = accounts.resolve(RequestHeaders(Host, cookie = Vector(SessionCookie + session)))
       .flatMap(owner => accounts.issue(owner, "terminal", Vector("api"), Vector(AccountJson.actor("alice")))).map(_.secret)
     /** A request with the session's cookie under a value that no session has: a well-formed secret, the session's own
       * with its first character changed. */
-    def forged(target: String): IO[Response[IO]] =
+    def forged(target: String): IO[Answer] =
       asked(Method.GET, target, Some(Header.Raw(CIString("Cookie"), SessionCookie + (if (session.head == 'A') 'B' else 'A') + session.tail)))
-    def signedOut(target: String): IO[Response[IO]] = asked(Method.GET, target, None)
+    def signedOut(target: String): IO[Answer] = asked(Method.GET, target, None)
     /** An answer of the view to the signed-in user. */
-    def answer(target: String): IO[Json] = signedIn(target).flatMap(response => response.as[String].map { text =>
-      assertEquals(response.status, Status.Ok, text)
-      io.circe.parser.parse(text).fold(throw _, identity)
+    def answer(target: String): IO[Json] = signedIn(target).flatMap(response => response.model.map { body =>
+      assertEquals(response.status, Status.Ok, body.noSpaces)
+      body
     })
   }
   /** A start of a server with the configuration `config` over the case's store, in the order of `Main.serveOwned`,
@@ -206,13 +217,13 @@ final class PostgresModelsMountTest extends ContractSuite {
     member(history, "calls").asArray.getOrElse(fail("calls is no array")).find(entry => member(entry, "role") == Json.fromString("embedding") && member(entry, "purpose") == Json.fromString(purpose))
   private def number(json: Json, path: String*): Long = member(json, path*).as[Long].fold(throw _, identity)
   /** The status of a refusal, its code as the routes of Haystack write a failure, and its `Cache-Control` headers. */
-  private def refusal(response: Response[IO]): IO[(Status, String, List[String])] = response.as[String].map { text =>
-    if (response.status.isSuccess) fail(s"expected a refusal, answered ${response.status.code}: ${text.take(200)}")
-    (response.status, Wire.decode(api.Failure.codecJson, io.circe.parser.parse(text).fold(throw _, identity)).code, response.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value))
+  private def refusal(response: Answer): IO[(Status, String, List[String])] = response.model.map { body =>
+    if (response.status.isSuccess) fail(s"expected a refusal, answered ${response.status.code}: ${body.noSpaces.take(200)}")
+    (response.status, Wire.decode(api.Failure.codecJson, body).code, response.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value))
   }
   private val NoStore = List("no-store")
   /** A refusal that does not renew the session: a refusal is no answer of the view. */
-  private def unrenewed(response: Response[IO]): IO[(Status, String, List[String])] = {
+  private def unrenewed(response: Answer): IO[(Status, String, List[String])] = {
     assertEquals(response.headers.get(CIString("Set-Cookie")).map(_.head.value), None, "a refusal sets no cookie")
     refusal(response)
   }

@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeBoolean, decodeOption, decodeString, decodeUUID}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package ontology.api {
@@ -38,6 +40,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[CurationAttemptSummary] = CurationAttemptSummary_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[CurationAttemptSummary] = CurationAttemptSummary_UEBACodec.instance
   }
   
   object CurationAttemptSummary_JsonCodec extends BaboonJsonCodec.BaseGenerated[CurationAttemptSummary, BaboonJsonCodec[CurationAttemptSummary]] {
@@ -97,5 +100,284 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[CurationAttemptSummary]] = Lazy(CurationAttemptSummary_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[CurationAttemptSummary]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[CurationAttemptSummary] = LazyInstance.value
+  }
+  
+  
+  object CurationAttemptSummary_UEBACodec extends BaboonBinCodec.BaseGenerated[CurationAttemptSummary, BaboonBinCodec[CurationAttemptSummary]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: CurationAttemptSummary): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // attemptId: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.attemptId)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // baseGeneration: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.baseGeneration)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // frontier: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.frontier)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // previousCoveredFrontier: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.previousCoveredFrontier)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // state: ontology.api/:#CurationAttemptState
+              val before = writeMemoryStream.size()
+              CurationAttemptState_UEBACodec.instance.encode(ctx, fakeWriter, value.state)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // inputDigest: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.inputDigest.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.inputDigest.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // lastOrdinal: #opt[#i32]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.lastOrdinal.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeInt(value.lastOrdinal.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(5, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // lastStage: #opt[ontology.api/:#CurationAuditStage]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.lastStage.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                CurationAuditStage_UEBACodec.instance.encode(ctx, fakeWriter, value.lastStage.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(2, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // terminalCode: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.terminalCode.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.terminalCode.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // auditUncertain: #bit
+              val before = writeMemoryStream.size()
+              fakeWriter.writeBoolean(value.auditUncertain)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // claimedAt: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.claimedAt)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // deadlineAt: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.deadlineAt)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // finishedAt: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.finishedAt.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.finishedAt.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeUid(writer, value.attemptId)
+        writer.writeLong(value.baseGeneration)
+        writer.writeLong(value.frontier)
+        writer.writeLong(value.previousCoveredFrontier)
+        CurationAttemptState_UEBACodec.instance.encode(ctx, writer, value.state)
+        if (value.inputDigest.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.inputDigest.get)
+        }
+        if (value.lastOrdinal.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeInt(value.lastOrdinal.get)
+        }
+        if (value.lastStage.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          CurationAuditStage_UEBACodec.instance.encode(ctx, writer, value.lastStage.get)
+        }
+        if (value.terminalCode.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.terminalCode.get)
+        }
+        writer.writeBoolean(value.auditUncertain)
+        BaboonBinTools.writeString(writer, value.claimedAt)
+        BaboonBinTools.writeString(writer, value.deadlineAt)
+        if (value.finishedAt.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.finishedAt.get)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, CurationAttemptSummary] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          CurationAttemptSummary(
+            attemptId = BaboonBinTools.readUid(wire),
+            baseGeneration = wire.readLong(),
+            frontier = wire.readLong(),
+            previousCoveredFrontier = wire.readLong(),
+            state = CurationAttemptState_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            inputDigest = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire))),
+            lastOrdinal = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(wire.readInt())),
+            lastStage = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(CurationAuditStage_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            terminalCode = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire))),
+            auditUncertain = _root_.ponygirls.wire.Ueba.flag(wire),
+            claimedAt = _root_.ponygirls.wire.Ueba.string(wire),
+            deadlineAt = _root_.ponygirls.wire.Ueba.string(wire),
+            finishedAt = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire)))
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // inputDigest: #opt[#str]
+      // lastOrdinal: #opt[#i32]
+      // lastStage: #opt[ontology.api/:#CurationAuditStage]
+      // terminalCode: #opt[#str]
+      // claimedAt: #str
+      // deadlineAt: #str
+      // finishedAt: #opt[#str]
+      7
+    }
+  
+    def baboonDomainVersion: String = CurationAttemptSummary.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = CurationAttemptSummary.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = CurationAttemptSummary.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[CurationAttemptSummary]] = Lazy(CurationAttemptSummary_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[CurationAttemptSummary]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[CurationAttemptSummary] = LazyInstance.value
   }
 }

@@ -5,7 +5,7 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { writeFile, rename, appendFile } from "node:fs/promises";
 export { ownedDatabase } from "./database.mjs";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import { PutRequest, PutResult, DocumentPayload, GetRequest, Item, HistoryRequest, HistoryResult } from "../../generated/typescript/haystack/api/index.ts";
 
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -65,7 +65,7 @@ export async function startServer(configFile, port, logFile) {
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Server exited: ${child.exitCode ?? child.signalCode}\n${output}`);
       try {
-        if (ownReady && (await fetch(`http://127.0.0.1:${port}/api/v1/health`, { signal: AbortSignal.timeout(1000) })).ok) return child;
+        if (ownReady && (await fetch(`http://127.0.0.1:${port}/api/v1/health`, { headers: { Accept: UEBA_MEDIA_TYPE }, signal: AbortSignal.timeout(1000) })).ok) return child;
       } catch {}
       await delay(50);
     }
@@ -80,20 +80,19 @@ export async function stopServer(child) {
   child.kill("SIGTERM"); await exited; clearTimeout(deadline);
 }
 export function publicClient(base, token) {
-  const context = BaboonCodecContext.Default;
   async function call(path, codec, request, resultCodec) {
     const response = await fetch(`${base}${path}`, { method: "POST", signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "application/json", "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(codec.encode(context, request)) });
-    const text = await response.text();
-    assert.equal(response.status, 200, `${path}: ${text}`);
-    return resultCodec.decode(context, JSON.parse(text));
+      headers: { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE, "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${token}` },
+      body: encodeUeba(codec, request) });
+    assert.equal(response.status, 200, `${path}: HTTP ${response.status}`);
+    assert.equal(response.headers.get("Content-Type"), UEBA_MEDIA_TYPE);
+    return decodeUeba(resultCodec, new Uint8Array(await response.arrayBuffer()));
   }
   return {
     put({ key, documentJson, expectedRevision, requestId }) {
-      return call("/api/v1/put", PutRequest.jsonCodec(), new PutRequest(key, new DocumentPayload(documentJson), expectedRevision, requestId), PutResult.jsonCodec());
+      return call("/api/v1/put", PutRequest.binCodec(), new PutRequest(key, new DocumentPayload(documentJson), expectedRevision, requestId), PutResult.binCodec());
     },
-    history(key) { return call("/api/v1/history", HistoryRequest.jsonCodec(), new HistoryRequest(key), HistoryResult.jsonCodec()); },
-    get(key, revision) { return call("/api/v1/get", GetRequest.jsonCodec(), new GetRequest(key, revision), Item.jsonCodec()); },
+    history(key) { return call("/api/v1/history", HistoryRequest.binCodec(), new HistoryRequest(key), HistoryResult.binCodec()); },
+    get(key, revision) { return call("/api/v1/get", GetRequest.binCodec(), new GetRequest(key, revision), Item.binCodec()); },
   };
 }

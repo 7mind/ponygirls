@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire, management } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -24,19 +25,19 @@ const check = async (name, run) => {
     page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
     page.on("console", (message) => { if (/Content Security Policy/i.test(message.text())) problems.push("console: " + message.text()); });
     page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
+    await installWire(page);
     await page.addInitScript(() => {
       window.__shell = { violations: [], listCalls: 0, searchCalls: 0, failNextAppend: false, holdFirstPage: false, releaseFirstPage: null };
       document.addEventListener("securitypolicyviolation", (event) => window.__shell.violations.push(event.violatedDirective));
       const original = window.fetch.bind(window);
-      window.fetch = (url, options) => {
-        let command = null;
-        try { command = JSON.parse(options?.body || "null")?.command ?? null; } catch (_) { command = null; }
+      window.fetch = async (url, options) => {
+        const { command, unavailable } = await window.__manureCurrent(url, options);
         if (command?.Search) window.__shell.searchCalls++;
         if (command?.ListArtifacts) {
           window.__shell.listCalls++;
           if (command.ListArtifacts.query.cursor != null && window.__shell.failNextAppend) {
             window.__shell.failNextAppend = false;
-            return Promise.resolve(new Response(JSON.stringify({ requestId: JSON.parse(options.body).requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }), { status: 503, headers: { "Content-Type": "application/json" } }));
+            return unavailable();
           }
         }
         const response = original(url, options);
@@ -253,8 +254,7 @@ await check("delete confirms in an in-app dialog with Cancel focused; Escape can
   await page.getByRole("menuitem", { name: "Delete…" }).click();
   await confirm.getByRole("button", { name: "Delete artifact" }).click();
   await rowCount(page, 0);
-  const status = (await page.request.post(input.base + "/api/current", { headers: { Origin: input.base },
-    data: { requestId: crypto.randomUUID(), apiVersion: "1.0.0", command: { GetArtifact: { artifactId: input.victim } } } })).status();
+  const { status } = await management(page, input.base, { GetArtifact: { artifactId: input.victim } });
   assert.equal(status, 404);
 });
 

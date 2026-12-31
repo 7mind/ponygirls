@@ -11,6 +11,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { MODELS_REQUEST_TIMEOUT_MS, formatDay } from "../../../shared/models-web/models-client.js";
+import { encodeModelsResponse, UEBA_MEDIA_TYPE } from "../../../shared/models-web/models-ueba.js";
+import { posted } from "./wire.mjs";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
 
 let raw = "";
@@ -98,8 +100,8 @@ async function open(server, route, { viewport, clock, view }) {
     window.modelsViolations = [];
     document.addEventListener("securitypolicyviolation", (event) => window.modelsViolations.push(`${event.violatedDirective}: ${event.blockedURI}`));
   });
-  const refusal = (status, code, retryAfterSeconds) => (intercepted) => intercepted.fulfill({ status, contentType: "application/json",
-    body: JSON.stringify({ requestId: NIL_REQUEST_ID, result: { Error: { failure: { code, message: code, retryAfterSeconds } } } }) });
+  const refusal = (status, code, retryAfterSeconds) => (intercepted) => intercepted.fulfill({ status, contentType: UEBA_MEDIA_TYPE,
+    body: Buffer.from(encodeModelsResponse(MODELS_API, status, { requestId: NIL_REQUEST_ID, result: { Error: { failure: { code, message: code, retryAfterSeconds } } } })) });
   const gate = Promise.withResolvers();
   if (view === "none") await context.route(`**${MODELS_API}`, refusal(404, "NotFound", null));
   else if (view === "refused") await context.route(`**${MODELS_API}`, refusal(503, "Unavailable", 5));
@@ -113,14 +115,16 @@ async function open(server, route, { viewport, clock, view }) {
   const asked = [];
   const listed = [];
   const capabilities = new Set();
-  const command = (request, name) => new URL(request.url()).pathname === "/api/current" && (request.postData() ?? "").includes(`"${name}"`);
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("request", (request) => {
     const { pathname } = new URL(request.url());
     if (pathname === MODELS_API) asked.push("summary");
     else if (pathname.startsWith(`${MODELS_API}/`)) asked.push(pathname.slice(MODELS_API.length + 1));
-    else if (command(request, "ListArtifacts")) listed.push(request.postData());
-    else if (command(request, "GetCapabilities")) capabilities.add(request);
+    else if (pathname === "/api/current") {
+      const command = posted(request)?.command;
+      if (command?.ListArtifacts) listed.push(JSON.stringify(command.ListArtifacts));
+      else if (command?.GetCapabilities) capabilities.add(request);
+    }
   });
   for (const ended of ["requestfinished", "requestfailed"]) page.on(ended, (request) => capabilities.delete(request));
   const capabilitiesAnswered = async () => {

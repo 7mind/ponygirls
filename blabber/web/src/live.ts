@@ -10,15 +10,18 @@
  * change of the room shown) does not invalidate the one before it. A socket that ends is opened again after a back-off
  * that doubles from `firstRetryMs`; after `attempts` failures in a row the page gives up and is offline until the person
  * reconnects (or the browser reports that the network is back). 4401 ends the socket for good: the listener decides
- * whether the session ended or another account signed in. A frame the page cannot understand (not exactly a
- * `LiveFrame`, or a kind it does not know) is taken as a `rooms` hint.
+ * whether the session ended or another account signed in. Only binary messages are accepted; a binary hint the page
+ * cannot understand is taken as a `rooms` hint.
  */
-import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { BaboonCodecContext, decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
-import { CODEC_CONTEXT } from "./wire.ts";
 
 export const CLOSE_SIGNED_OUT = 4401;
 const CLOSE_NORMAL = 1000;
+// Browser WebSocket.close only admits 1000 and the application range 3000–4999.
+const CLOSE_UNSUPPORTED = 4003;
+const MAX_FRAME_BYTES = 65_536; // Config.MaxLiveFrameBytes
 const SOCKET_OPEN = 1;
 
 /** What the connection is doing; `nextAttemptAt` is when a reconnect starts (`null` while one is opening). */
@@ -46,8 +49,8 @@ export const LIVE_TIMING: LiveTiming = Object.freeze({ pingMs: 10_000, pongMs: 5
 /** The part of a browser `WebSocket` the connection uses. */
 export interface SocketLike {
   readonly readyState: number;
-  send(text: string): void;
-  close(code: number): void;
+  send(bytes: Uint8Array<ArrayBuffer>): void;
+  close(code: number, reason?: string): void;
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: ((event: { code: number }) => void) | null;
@@ -77,16 +80,17 @@ export interface LiveListener {
   heartbeat(at: number): void;
 }
 
-/** A frame of the server, read strictly: exactly the six members of `LiveFrame`, each of its type (`blabber/api-shapes`).
- * `null` for anything else. */
-export function readFrame(text: string): LiveFrame | null {
-  let json: unknown;
-  try { json = JSON.parse(text); } catch { return null; }
-  return conforms(SHAPES.LiveFrame, json) ? LiveFrame_JsonCodec.instance.decode(CODEC_CONTEXT, json) : null;
+/** A single compact `LiveFrame` with finite timestamps, or `null` for a malformed hint. */
+export function readFrame(bytes: Uint8Array): LiveFrame | null {
+  if (bytes.byteLength > MAX_FRAME_BYTES) return null;
+  try {
+    const frame = decodeUeba(LiveFrame.binCodec(), bytes);
+    return conforms(SHAPES.LiveFrame, LiveFrame.jsonCodec().encode(BaboonCodecContext.Default, frame)) ? frame : null;
+  } catch { return null; }
 }
 
-export function pingText(nonce: string, clientTs: number, room: string | null): string {
-  return JSON.stringify(LiveFrame_JsonCodec.instance.encode(CODEC_CONTEXT, new LiveFrame("ping", nonce, clientTs, undefined, room ?? undefined, undefined)));
+export function pingBytes(nonce: string, clientTs: number, room: string | null): Uint8Array<ArrayBuffer> {
+  return encodeUeba(LiveFrame.binCodec(), new LiveFrame("ping", nonce, clientTs, undefined, room ?? undefined, undefined));
 }
 
 export class LiveConnection {
@@ -157,7 +161,8 @@ export class LiveConnection {
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
-      const frame = typeof event.data === "string" ? readFrame(event.data) : null;
+      if (!(event.data instanceof ArrayBuffer)) { this.lost(socket, CLOSE_UNSUPPORTED); return; }
+      const frame = readFrame(new Uint8Array(event.data));
       // A frame the page cannot understand: the contract's comment on LiveFrame says nothing of one. Frames are hints, so
       // it is taken as the widest hint, read whoami and rooms again; the socket stays.
       if (frame === null || !this.frame(frame)) this.listener.rooms();
@@ -199,7 +204,7 @@ export class LiveConnection {
       const sent = this.runtime.now();
       const nonce = this.runtime.nonce();
       this.awaited.push({ nonce, sent, deadline });
-      socket.send(pingText(nonce, sent, this.shown));
+      socket.send(pingBytes(nonce, sent, this.shown));
     } catch {
       this.runtime.clearTimeout(deadline);
       this.lost(socket);
@@ -209,9 +214,9 @@ export class LiveConnection {
   }
 
   /** The socket ended or failed: close it and try again after the back-off, or give up. */
-  private lost(socket: SocketLike): void {
+  private lost(socket: SocketLike, closeCode = CLOSE_NORMAL): void {
     if (this.socket !== socket) return;
-    this.drop();
+    this.drop(closeCode);
     this.failures++;
     if (this.failures >= this.timing.attempts) { this.set({ kind: "offline" }); return; }
     const base = Math.min(this.timing.maxRetryMs, this.timing.firstRetryMs * 2 ** (this.failures - 1));
@@ -220,14 +225,14 @@ export class LiveConnection {
     this.retryTimer = this.runtime.setTimeout(() => { this.retryTimer = null; this.connect(); }, delay);
   }
 
-  private drop(): void {
+  private drop(closeCode = CLOSE_NORMAL): void {
     const socket = this.socket;
     this.socket = null;
     for (const ping of this.awaited.splice(0)) this.runtime.clearTimeout(ping.deadline);
     this.clear("ping"); this.clear("open"); this.clear("retry");
     if (socket !== null) {
       socket.onopen = null; socket.onmessage = null; socket.onclose = null;
-      try { socket.close(CLOSE_NORMAL); } catch { /* a socket that never opened may refuse; it is dropped either way */ }
+      try { socket.close(closeCode, closeCode === CLOSE_UNSUPPORTED ? "binary UEBA required" : undefined); } catch { /* a socket that never opened may refuse; it is dropped either way */ }
     }
   }
 

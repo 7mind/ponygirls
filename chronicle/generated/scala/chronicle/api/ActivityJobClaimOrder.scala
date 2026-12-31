@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeBoolean, decodeOption, decodeString, decodeUUID}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package chronicle.api {
@@ -30,6 +32,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ActivityJobClaimOrder] = ActivityJobClaimOrder_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ActivityJobClaimOrder] = ActivityJobClaimOrder_UEBACodec.instance
   }
   
   object ActivityJobClaimOrder_JsonCodec extends BaboonJsonCodec.BaseGenerated[ActivityJobClaimOrder, BaboonJsonCodec[ActivityJobClaimOrder]] {
@@ -73,5 +76,180 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ActivityJobClaimOrder]] = Lazy(ActivityJobClaimOrder_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ActivityJobClaimOrder]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ActivityJobClaimOrder] = LazyInstance.value
+  }
+  
+  
+  object ActivityJobClaimOrder_UEBACodec extends BaboonBinCodec.BaseGenerated[ActivityJobClaimOrder, BaboonBinCodec[ActivityJobClaimOrder]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ActivityJobClaimOrder): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // jobId: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.jobId)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // waitingSince: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.waitingSince.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.waitingSince.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // bulk: #opt[#bit]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.bulk.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeBoolean(value.bulk.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(2, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // waiting: #opt[chronicle.api/:#ActivityJobWaiting]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.waiting.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                ActivityJobWaiting_UEBACodec.instance.encode(ctx, fakeWriter, value.waiting.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // ahead: #opt[#i64]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.ahead.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeLong(value.ahead.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(9, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeUid(writer, value.jobId)
+        if (value.waitingSince.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.waitingSince.get)
+        }
+        if (value.bulk.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeBoolean(value.bulk.get)
+        }
+        if (value.waiting.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          ActivityJobWaiting_UEBACodec.instance.encode(ctx, writer, value.waiting.get)
+        }
+        if (value.ahead.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeLong(value.ahead.get)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ActivityJobClaimOrder] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          ActivityJobClaimOrder(
+            jobId = BaboonBinTools.readUid(wire),
+            waitingSince = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire))),
+            bulk = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.flag(wire))),
+            waiting = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(ActivityJobWaiting_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            ahead = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(wire.readLong()))
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // waitingSince: #opt[#str]
+      // bulk: #opt[#bit]
+      // waiting: #opt[chronicle.api/:#ActivityJobWaiting]
+      // ahead: #opt[#i64]
+      4
+    }
+  
+    def baboonDomainVersion: String = ActivityJobClaimOrder.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ActivityJobClaimOrder.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ActivityJobClaimOrder.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ActivityJobClaimOrder]] = Lazy(ActivityJobClaimOrder_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ActivityJobClaimOrder]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ActivityJobClaimOrder] = LazyInstance.value
   }
 }

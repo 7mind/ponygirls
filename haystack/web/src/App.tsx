@@ -8,6 +8,7 @@ import { LiveProvider, useLiveUpdates } from "./Live";
 import { Masthead, SignedOutMasthead, type Identity, type NavState } from "./Masthead";
 import { adoptItem, closeEdit, isModelsHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, readAddress, type ModelsView, type Origin, type Route } from "./router";
 import { MODELS_REQUEST_TIMEOUT_MS } from "models-web/models-client.js";
+import { decodeAccountResponse, UEBA_MEDIA_TYPE } from "account-web/account-ueba.js";
 
 type ListRoute = Extract<Route, { name: "list" }>;
 type SearchRoute = Extract<Route, { name: "search" }>;
@@ -92,11 +93,12 @@ function navigate(previous: View, route: Route, position: Position, nextId: () =
 
 // Users is offered to administrators only; servers without GET /profile (404) have no administrators to offer it to.
 async function readAdmin(userId: string): Promise<boolean> {
-  let response: Response;
-  try { response = await fetch(ACCOUNT_PROFILE_PATH, { headers: { Accept: "application/json" } }); } catch { return false; }
-  if (!response.ok) return false;
-  const body: unknown = await response.json().catch(() => null);
-  if (typeof body !== "object" || body === null) return false;
+  let body: object;
+  try {
+    const response = await fetch(ACCOUNT_PROFILE_PATH, { headers: { Accept: UEBA_MEDIA_TYPE } });
+    if (!response.ok || response.headers.get("Content-Type")?.toLowerCase() !== UEBA_MEDIA_TYPE) return false;
+    body = decodeAccountResponse("GET", ACCOUNT_PROFILE_PATH, response.status, new Uint8Array(await response.arrayBuffer()));
+  } catch { return false; }
   const { admin, user } = body as { admin?: unknown; user?: unknown };
   return admin === true && typeof user === "object" && user !== null && (user as { id?: unknown }).id === userId;
 }
@@ -116,7 +118,7 @@ async function readModelsView(): Promise<boolean> {
   const deadline = new AbortController();
   const timer = window.setTimeout(() => deadline.abort(), MODELS_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(MODELS_PATH, { headers: { Accept: "application/json" }, signal: deadline.signal });
+    const response = await fetch(MODELS_PATH, { headers: { Accept: UEBA_MEDIA_TYPE }, signal: deadline.signal });
     return response.status !== NO_SUCH_OPERATION;
   } catch { return true; } finally { window.clearTimeout(timer); }
 }

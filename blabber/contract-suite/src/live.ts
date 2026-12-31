@@ -5,10 +5,9 @@
  * transport or a WebSocket over TCP, `websocket.ts`). Frames are hints: none carries a fact that the ordinary routes do
  * not give, so a client that misses one catches up with `history` and `rooms`.
  */
-import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { BlabberFailure, CLIENT_CODE } from "./client.ts";
-import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
-import { CODEC_CONTEXT } from "./operations.ts";
 
 export const LIVE_PATH = "/api/v1/live";
 
@@ -20,9 +19,9 @@ export const LIVE_CLOSE = {
   peerClosed: 1000,
   /** The server's heartbeat was not answered. */
   heartbeatMissed: 1001,
-  /** A frame that is not text. */
+  /** An unsupported frame, including a legacy text frame. */
   unsupported: 1003,
-  /** A text frame that is not a valid ping. */
+  /** A binary frame that is not a valid ping. */
   invalid: 1007,
   /** A fragmented message. */
   fragmented: 1009,
@@ -37,31 +36,31 @@ export type ServerCloseCode = Exclude<LiveCloseCode, typeof LIVE_CLOSE.abnormal>
 
 export const LIVE_KIND = { ping: "ping", pong: "pong", room: "room", rooms: "rooms" } as const;
 
-/** What a socket's client learns, in order: a text frame of the server, or the end of the socket with its close code. */
+/** What a socket's client learns, in order: a binary frame of the server, or the end of the socket with its close code. */
 export type LiveEvent = { kind: "frame"; frame: LiveFrame } | { kind: "closed"; code: number };
 
 /** The encoding of a client's ping (`room`: the room a visible tab shows, or none). */
-export function pingText(nonce: string, clientTs: number, room: string | undefined): string {
-  return JSON.stringify(LiveFrame_JsonCodec.instance.encode(CODEC_CONTEXT, new LiveFrame(LIVE_KIND.ping, nonce, clientTs, undefined, room, undefined)));
+export function pingBytes(nonce: string, clientTs: number, room: string | undefined): Uint8Array {
+  return encodeUeba(LiveFrame.binCodec(), new LiveFrame(LIVE_KIND.ping, nonce, clientTs, undefined, room, undefined));
 }
 
-/** A server's text frame, read strictly: exactly the six members of `LiveFrame`, each of its type or null
- * (`blabber/api-shapes`). */
-export function readServerFrame(text: string): LiveFrame {
-  const json: unknown = JSON.parse(text);
-  if (!conforms(SHAPES.LiveFrame, json)) throw new Error(`a live frame has exactly the members of LiveFrame, each of its type, got ${text}`);
-  return LiveFrame_JsonCodec.instance.decode(CODEC_CONTEXT, json);
+/** One complete `LiveFrame`; timestamps, when given, must be finite. */
+export function readServerFrame(bytes: Uint8Array): LiveFrame {
+  const frame = decodeUeba(LiveFrame.binCodec(), bytes);
+  if ([frame.clientTs, frame.serverTs].some((ts) => ts !== undefined && !Number.isFinite(ts))) throw new Error("a nonfinite timestamp");
+  return frame;
 }
 
 /** The client end of one socket as the contract suite drives it; a browser sends only pings and answers the heartbeat. */
 export interface LiveClient {
   /** Sends a ping; `room` names the room a visible tab shows (the socket's presence report, ruling R31). */
   ping(nonce: string, clientTs: number, room: string | undefined): void;
-  /** Sends one text frame as given; `final` false sends a fragment. */
-  sendText(text: string, final: boolean): void;
-  /** Sends these whole text frames in one write of the transport, so that they arrive together. */
-  sendBurst(texts: readonly string[]): void;
-  sendBinary(): void;
+  /** Sends one binary frame as given; `final` false sends a fragment. */
+  sendBinary(bytes: Uint8Array, final: boolean): void;
+  /** Sends these whole binary frames in one write of the transport, so that they arrive together. */
+  sendBurst(frames: readonly Uint8Array[]): void;
+  /** A legacy frame, for refusal cases only. */
+  sendText(text: string): void;
   /** Sends a continuation frame without a fragment before it. */
   sendContinuation(): void;
   /** Whether the server's control pings are answered (a browser always answers them). Initially they are. */
@@ -88,9 +87,9 @@ export interface LiveClient {
 
 /** The client's outbound side of one socket, as its transport carries it. */
 export interface LiveWire {
-  text(text: string, final: boolean): void;
-  burst(texts: readonly string[]): void;
-  binary(): void;
+  binary(bytes: Uint8Array, final: boolean): void;
+  burst(frames: readonly Uint8Array[]): void;
+  text(text: string): void;
   continuation(): void;
   pong(payload: Uint8Array): void;
   close(code: number): void;
@@ -106,7 +105,7 @@ function turn(): Promise<void> {
 }
 
 /**
- * The client end of a socket over a `LiveWire`. The transport reports what arrives (`text`, `pinged`, `ended`); `quiet`,
+ * The client end of a socket over a `LiveWire`. The transport reports what arrives (`binary`, `pinged`, `closed`); `quiet`,
  * given by a world that observes the service, tells whether nothing is in flight for this socket and nothing owed.
  */
 export class LiveConnection implements LiveClient {
@@ -115,6 +114,7 @@ export class LiveConnection implements LiveClient {
   private readonly events: LiveEvent[] = [];
   private answering = true;
   private ended = false;
+  private failure: BlabberFailure | undefined;
   private delivered = false;
   private arrived: (() => void) | null = null;
   heartbeats = 0;
@@ -124,10 +124,23 @@ export class LiveConnection implements LiveClient {
     this.quiet = quiet;
   }
 
-  /** A text frame of the server arrived. */
-  text(text: string): void {
+  /** A binary frame of the server arrived. */
+  binary(bytes: Uint8Array): void {
     if (this.ended) throw new Error("a frame after the socket ended");
-    this.push({ kind: "frame", frame: readServerFrame(text) });
+    try {
+      this.push({ kind: "frame", frame: readServerFrame(bytes) });
+    } catch {
+      this.invalidFrame(LIVE_CLOSE.invalid);
+    }
+  }
+
+  /** A bad server frame is not a close received from the server. Fail the reader, even if it is already waiting. */
+  invalidFrame(code: number): void {
+    if (this.ended) return;
+    this.failure = new BlabberFailure(CLIENT_CODE.invalidResponse, `expected a complete binary UEBA live frame (${code})`, null, null, null);
+    this.wire.close(code);
+    this.closed(code);
+    this.wire.end();
   }
 
   /** A control ping of the server arrived. */
@@ -155,19 +168,19 @@ export class LiveConnection implements LiveClient {
   }
 
   ping(nonce: string, clientTs: number, room: string | undefined): void {
-    this.wire.text(pingText(nonce, clientTs, room), true);
+    this.wire.binary(pingBytes(nonce, clientTs, room), true);
   }
 
-  sendText(text: string, final: boolean): void {
-    this.wire.text(text, final);
+  sendBinary(bytes: Uint8Array, final: boolean): void {
+    this.wire.binary(bytes, final);
   }
 
-  sendBurst(texts: readonly string[]): void {
-    this.wire.burst(texts);
+  sendBurst(frames: readonly Uint8Array[]): void {
+    this.wire.burst(frames);
   }
 
-  sendBinary(): void {
-    this.wire.binary();
+  sendText(text: string): void {
+    this.wire.text(text);
   }
 
   sendContinuation(): void {
@@ -180,6 +193,7 @@ export class LiveConnection implements LiveClient {
 
   async next(): Promise<LiveEvent> {
     for (let turns = 0; ; turns += 1) {
+      if (this.failure !== undefined) throw this.failure;
       const event = this.events.shift();
       if (event !== undefined) {
         if (event.kind === "closed") this.delivered = true;
@@ -196,6 +210,7 @@ export class LiveConnection implements LiveClient {
   }
 
   drain(): LiveEvent[] {
+    if (this.failure !== undefined) throw this.failure;
     const taken = this.events.splice(0);
     if (taken.some((event) => event.kind === "closed")) this.delivered = true;
     return taken;
@@ -205,9 +220,11 @@ export class LiveConnection implements LiveClient {
     const quiet = this.quiet;
     if (quiet === null) throw new Error("this world cannot tell when a socket has settled");
     for (let turns = 0; !quiet(); turns += 1) {
+      if (this.failure !== undefined) throw this.failure;
       if (turns >= QUIET_TURNS) throw new Error("the socket did not settle");
       await turn();
     }
+    if (this.failure !== undefined) throw this.failure;
   }
 
   close(): void {

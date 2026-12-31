@@ -31,6 +31,8 @@ import { useMutations } from './mutations.ts';
 import { MutationNotice } from './MutationNotice.tsx';
 import { askModelsView } from './models-view.ts';
 import { MODELS_REQUEST_TIMEOUT_MS } from 'models-web/models-client.js';
+import { decodeAccountResponse } from 'account-web/account-ueba.js';
+import { acceptUeba, responseBytes } from './transport/http.ts';
 export function ErrorNotice({ children }: { children: React.ReactNode }) { return <div className="notice error" role="alert">{children}</div>; }
 export function formatDate(value: string | undefined): string { if (!value) return 'date unavailable'; const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); }
 type NavView = Exclude<View, 'session'>;
@@ -72,8 +74,9 @@ function useAccountAdmin(userId: string | null): boolean {
   useEffect(() => {
     if (userId === null) return;
     const controller = new AbortController();
-    void window.fetch(ACCOUNT_PROFILE_URL, { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: controller.signal })
-      .then(async response => response.ok ? await response.json() as unknown : null)
+    // Like the account module, prove same origin on opted-in HTTP where Fetch Metadata is absent.
+    void window.fetch(ACCOUNT_PROFILE_URL, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { ...acceptUeba, 'X-Account-Request': '1' }, signal: controller.signal })
+      .then(async response => response.ok ? decodeAccountResponse('GET', ACCOUNT_PROFILE_URL, response.status, await responseBytes(response)) : null)
       .then(profile => {
         const value = profile !== null && typeof profile === 'object' ? profile as { user?: { id?: unknown }; admin?: unknown } : null;
         setAdmin({ userId, admin: value !== null && value.user !== undefined && value.user.id === userId && value.admin === true });

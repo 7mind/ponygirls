@@ -81,7 +81,7 @@ export const CLIENT_CODE = {
   aborted: "aborted",
   /** The request did not complete. */
   network: "network",
-  /** A response that is not the contract's JSON. */
+  /** A response that is not the contract's UEBA. */
   invalidResponse: "invalid-response",
 } as const;
 

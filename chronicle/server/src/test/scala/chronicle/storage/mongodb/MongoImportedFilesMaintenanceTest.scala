@@ -616,10 +616,12 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
     * through the account interface, by a browser session of the owner. */
   private def issuedIngestToken(c: Config, owner: String): String = Using.resource(new Client(c, "")) { browser =>
     Using.resource(HttpClient.newHttpClient()) { http =>
-      val request = HttpRequest.newBuilder(URI.create(c.allowedOrigin + "/api/account/v1/tokens")).header("Origin", c.allowedOrigin)
-        .header("Cookie", browser.login(owner)).header("Content-Type", "application/json").header("X-Account-Actor", ponygirls.auth.AccountJson.actor(owner))
-        .POST(HttpRequest.BodyPublishers.ofString(Json.obj("name" -> Json.fromString("entrance"), "scopes" -> Json.arr(Json.fromString("Ingest"))).noSpaces)).build()
-      val reply = http.send(request, HttpResponse.BodyHandlers.ofString())
+      val path = "/api/account/v1/tokens"
+      val data = ponygirls.auth.http4s.AccountWire.encodeRequest("POST",path,Json.obj("name" -> Json.fromString("entrance"), "scopes" -> Json.arr(Json.fromString("Ingest"))))
+      val request = HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).header("Origin", c.allowedOrigin)
+        .header("Cookie", browser.login(owner)).header("Content-Type", chronicle.UebaClient.media).header("X-Account-Actor", ponygirls.auth.AccountJson.actor(owner))
+        .header("Accept",chronicle.UebaClient.media).POST(HttpRequest.BodyPublishers.ofByteArray(data)).build()
+      val reply = http.send(request, chronicle.UebaClient.handler(path,"POST"))
       assertEquals(reply.statusCode(), 200)
       Wire.parse(reply.body()).hcursor.get[String]("secret").toOption.get
     }

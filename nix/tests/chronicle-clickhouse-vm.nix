@@ -30,6 +30,31 @@ let
     embedding = { endpoint = "http://127.0.0.1:9/v1/embeddings"; model = "embedding-model"; revision = "vm-v1"; credentialFile = "${credentials}/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; sendDimensions = false;
       dimensions = 3; queryPrefix = "query: "; documentPrefix = "document: "; };
   };
+  # curl keeps the bearer and the HttpOnly cookie in private files. Only local fixture projections cross the
+  # text-only VM driver boundary; every HTTP body is encoded/decoded in the guest.
+  codec = import ./ueba-vm-client.nix {
+    inherit pkgs;
+    name = "chronicle-vm-codec";
+    service = "chronicle";
+    client = pkgs.writeText "chronicle-vm-codec.py" ''
+      from contextlib import closing
+      import json, sys
+      from ueba_fixture import UebaFixture
+      from ueba_vm_client import MAX_REPLY
+
+      name = sys.argv[1]
+      with closing(UebaFixture()) as wire:
+          if name == "LoginRequest":
+              body = {"login": "alice", "password": sys.stdin.read().strip()}
+              sys.stdout.buffer.write(wire.encode("chronicle", name, body))
+          elif name == "IngestRequest":
+              sys.stdout.buffer.write(wire.encode("chronicle", name, json.load(sys.stdin)))
+          else:
+              payload = sys.stdin.buffer.read(MAX_REPLY + 1)
+              assert len(payload) <= MAX_REPLY, "oversized guest response"
+              print(json.dumps(wire.decode("chronicle", name, payload)))
+    '';
+  };
   # The privileges of the store's user: its database's, and the catalogue and row-policy reads of its checked start.
   grants = [ "SELECT, INSERT, CREATE TABLE ON chronicle.*" "SHOW TABLES ON chronicle.*" "SELECT ON system.mutations"
     "SELECT ON system.detached_tables" "SELECT ON system.parts" "SELECT ON system.row_policies" "SHOW ROW POLICIES ON *.*" ];
@@ -41,7 +66,8 @@ let
       after = [ "clickhouse.service" ]; requires = [ "clickhouse.service" ]; wantedBy = [ "multi-user.target" ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
-        q() { ${pkgs.clickhouse}/bin/clickhouse client --query "$1"; }
+        # The credential-bearing CREATE USER statement must not be a client argument.
+        q() { printf '%s\n' "$1" | ${pkgs.clickhouse}/bin/clickhouse client; }
         until q 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
         q 'CREATE DATABASE IF NOT EXISTS chronicle ENGINE = Atomic'
         q "CREATE USER IF NOT EXISTS chronicle IDENTIFIED WITH sha256_password BY '$(cat ${passwordFile})'"
@@ -60,8 +86,8 @@ let
     if [ ! -e ${directory}/alice.pbkdf2 ]; then
       (umask 077; ${pkgs.openssl}/bin/openssl rand -hex 16 > ${directory}/login-password
        ${chroniclePackage}/bin/chronicle-server password-hash < ${directory}/login-password > ${directory}/alice.pbkdf2
-       printf '{"login":"alice","password":"%s"}' "$(cat ${directory}/login-password)" > ${directory}/login.json)
-      chown ${owner} ${directory}/login-password ${directory}/alice.pbkdf2 ${directory}/login.json
+       ${codec}/bin/chronicle-vm-codec LoginRequest < ${directory}/login-password > ${directory}/login.ueba)
+      chown ${owner} ${directory}/login-password ${directory}/alice.pbkdf2 ${directory}/login.ueba
     fi
   '';
   # The static token of the directory placement's uploads and the request header that carries it (curl reads it from
@@ -75,6 +101,7 @@ let
     fi
   '';
   vm = { lib, ... }: {
+    environment.systemPackages = [ codec ];
     virtualisation.useNixStoreImage = true;
     # Writable overlay is guest-owned tmpfs over the isolated EROFS disk image. No host store/dirs/devices are shared.
     virtualisation.writableStore = true;
@@ -126,7 +153,7 @@ let
         Unit.Description = "The ClickHouse database of Chronicle answers its user";
         Service = { Type = "oneshot"; RemainAfterExit = true; ExecStart = toString (pkgs.writeShellScript "clickhouse-chronicle-ready" ''
           # The last grant the administrator makes, held: the user exists and is granted.
-          until ${pkgs.curl}/bin/curl -sf -H "X-ClickHouse-User: chronicle" -H "X-ClickHouse-Key: $(cat ${home}/clickhouse-password)" \
+          until printf 'X-ClickHouse-Key: %s\n' "$(cat ${home}/clickhouse-password)" | ${pkgs.curl}/bin/curl -sf -H "X-ClickHouse-User: chronicle" -H @- \
             --data-binary 'CHECK GRANT ${lib.last grants}' 'http://127.0.0.1:8123/?database=chronicle' | grep -qx 1; do sleep 1; done
         ''); };
         Install.WantedBy = [ "default.target" ];
@@ -169,30 +196,36 @@ in pkgs.testers.runNixOSTest {
     def ctl(machine, user, args):
         return machine.succeed(as_user(machine, user, "systemctl " + ("--user " if user else "") + args)).strip()
 
-    def http(machine, path, data=None, read=None, write=None):
-        """The status of one POST to the server, from inside the guest. No secret is on the command line (the driver
-        echoes it): the body comes from a file, and the session cookie stays in curl's cookie jars."""
-        parts = ["curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:47330' -H 'Content-Type: application/json'"]
-        if data: parts.append("--data-binary @" + data)
+    origin = "-H 'Origin: http://127.0.0.1:47330'"
+    media = "application/x-baboon-ueba"
+
+    def http(machine, path, reply_type, data=None, read=None, write=None, bearer=None, method="POST"):
+        """The driver echoes commands, so login bodies, bearer headers and cookie jars stay in guest files."""
+        parts = ["umask 077; curl -sS --max-filesize 8M -o /root/reply.ueba -w '%{http_code} %{content_type}' -X", method,
+                 origin, "-H 'Accept: " + media + "'"]
+        if data: parts.append("-H 'Content-Type: " + media + "' --data-binary @" + data)
         if read: parts.append("-b " + read)
         if write: parts.append("-c " + write)
-        return int(machine.succeed(" ".join(parts) + " http://127.0.0.1:47330" + path))
+        if bearer: parts.append("-H @" + bearer)
+        answer = machine.succeed(" ".join(parts) + " http://127.0.0.1:47330" + path)
+        assert answer.strip() == "200 " + media, "unexpected " + path + " status or media type"
+        return json.loads(machine.succeed("chronicle-vm-codec " + reply_type + " < /root/reply.ueba"))
 
     def login(machine, base, jar):
-        assert http(machine, "/api/login", data=base + "/login.json", write=jar) == 200
+        http(machine, "/api/login", "LoginResponse", data=base + "/login.ueba", write=jar)
         # The session cookie, HttpOnly: curl's jar writes its line with the prefix `#HttpOnly_`.
         machine.succeed("grep -q '^#HttpOnly_127.0.0.1' " + jar)
         return jar
 
     def refreshed(machine, jar):
-        assert http(machine, "/api/session/refresh", read=jar) == 200
+        http(machine, "/api/session/refresh", "UserInfo", read=jar)
 
     def stamp(machine, user, unit, name):
         return int(ctl(machine, user, "show -P " + name + " " + unit))
 
     def serving(machine, user, unit):
         machine.wait_until_succeeds(as_user(machine, user, "systemctl " + ("--user " if user else "") + "is-active " + unit), timeout=1200)
-        machine.wait_until_succeeds("curl -sf http://127.0.0.1:47330/api/versions", timeout=1200)
+        machine.wait_until_succeeds("curl -sf -o /dev/null -H 'Accept: " + media + "' http://127.0.0.1:47330/api/versions", timeout=1200)
 
     def accept(machine, user, unit, readiness, owner, base):
         serving(machine, user, unit)
@@ -211,8 +244,6 @@ in pkgs.testers.runNixOSTest {
         refreshed(machine, first)
         login(machine, base, "/tmp/second.jar")
 
-    origin = "-H 'Origin: http://127.0.0.1:47330'"
-
     def upload(machine, base, name):
         """An ingest of one session by the static token: the body from a file, the bearer header from the private file
         curl reads it from. Its receipt and the upload's bytes."""
@@ -223,17 +254,15 @@ in pkgs.testers.runNixOSTest {
                     metadata=dict(title=name, project=None, workdir=None, gitRemote=None, gitBranch=None, gitCommit=None, producer="pi", model=None, startedAt=None, endedAt=None, tags=[]),
                     messages=[dict(id="u", parentId=None, role="user", text="vm " + name, timestamp=None, recordIndex=1)],
                     files=[dict(path="session.jsonl", sha256=sha, content=content)])
-        machine.succeed("printf '%s' " + shlex.quote(json.dumps(body)) + " > /tmp/" + name + ".json")
-        status = int(machine.succeed("curl -sS -o /tmp/" + name + ".receipt -w '%{http_code}' -X POST " + origin + " -H 'Content-Type: application/json' -H @" + base
-                                     + "/auth.header --data-binary @/tmp/" + name + ".json http://127.0.0.1:47330/api/ingest"))
-        assert status == 200, machine.succeed("cat /tmp/" + name + ".receipt")
-        return json.loads(machine.succeed("cat /tmp/" + name + ".receipt")), content
+        data = "/root/" + name + ".ueba"
+        machine.succeed("printf '%s' " + shlex.quote(json.dumps(body)) + " | chronicle-vm-codec IngestRequest > " + data)
+        return http(machine, "/api/ingest", "IngestReceipt", data=data, bearer=base + "/auth.header"), content
 
     def read_back(machine, jar, receipt, content):
         """The upload's bytes through a login's session, byte for byte."""
-        at = "http://127.0.0.1:47330/api/raw/" + receipt["sessionId"] + "/" + str(receipt["revision"])
-        manifest = json.loads(machine.succeed("curl -sSf " + origin + " -b " + jar + " " + at))
-        assert machine.succeed("curl -sSf " + origin + " -b " + jar + " " + at + "/" + str(manifest["files"][0]["index"])) == content
+        at = "/api/raw/" + receipt["sessionId"] + "/" + str(receipt["revision"])
+        manifest = http(machine, at, "RawManifest", read=jar, method="GET")
+        assert machine.succeed("curl -sSf " + origin + " -b " + jar + " http://127.0.0.1:47330" + at + "/" + str(manifest["files"][0]["index"])) == content
 
     def objects(machine, root):
         """The regular files below the directory, each with the SHA-256 of its bytes, by the guest's own listing (no link is followed)."""

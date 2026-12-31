@@ -14,6 +14,8 @@ import org.http4s.{Header, Method, Request, Response, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{IndexingPolicy, PasswordHasher}
+import ponygirls.auth.http4s.AccountFrames
+import ponygirls.wire.Ueba
 import ponygirls.runtime.{JdbcFailure, RuntimeFailure}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
@@ -41,17 +43,26 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
     SocketAddress(IpAddress.fromString("127.0.0.1").get, Port.fromInt(50000).get), secure = false)
 
   private final class Served(val storage: FailingStorage, val store: StoreUnderTest, http: Http, ws: WebSocketBuilder2[IO], val notified: Ref[IO, Vector[(String, Long)]]) {
-    def send(request: Request[IO]): IO[(Response[IO], String)] = http.routes(ws).orNotFound(request).flatMap(response => response.as[String].map(response -> _))
+    def send(request: Request[IO]): IO[(Response[IO], String)] = http.routes(ws).orNotFound(request).flatMap { response =>
+      val path = request.uri.path.renderString
+      val value = if (path == "/mcp") response.as[String]
+        else if (ApiClient.domain(path)) ApiClient.text(path, response)
+        else AccountFrames.result(request, response).map(_.noSpaces)
+      value.map(response -> _)
+    }
     def send(method: Method, path: String, body: Option[String], headers: (String, String)*): IO[(Response[IO], String)] = {
       val plain = Request[IO](method, Uri.unsafeFromString(path))
-      send(headers.foldLeft(body.fold(plain)(plain.withEntity(_)))((request, header) => request.putHeaders(Header.Raw(CIString(header._1), header._2))))
+      if (path.startsWith("/api/account/")) send(AccountFrames.request(method, path, body, headers*))
+      else {
+        val asked = if (ApiClient.domain(path)) ApiClient.request(plain, body.map(parsed)) else body.fold(plain)(plain.withEntity(_))
+        send(headers.foldLeft(asked)((request, header) => request.putHeaders(Header.Raw(CIString(header._1), header._2))))
+      }
     }
-    def put(body: String): IO[(Response[IO], String)] = send(Method.POST, "/api/v1/put", Some(body), Host, JsonBody, Bearer)
+    def put(body: String): IO[(Response[IO], String)] = send(Method.POST, "/api/v1/put", Some(body), Host, Bearer)
     /** A sign-in of a client of its own, so that no case meets another one's sign-in window. */
-    def signIn(client: String): IO[(Response[IO], String)] = send(Request[IO](Method.POST, Uri.unsafeFromString("/api/account/v1/login"))
-      .withEntity(s"""{"login":"alice","password":"$AlicePassword"}""")
-      .putHeaders(Header.Raw(CIString(Host._1), Host._2), Header.Raw(CIString(Origin._1), Origin._2), Header.Raw(CIString(JsonBody._1), JsonBody._2),
-        Header.Raw(CIString("X-Forwarded-For"), s"203.0.113.250, $client")).withAttribute(Request.Keys.ConnectionInfo, Proxied))
+    def signIn(client: String): IO[(Response[IO], String)] = send(AccountFrames.request(Method.POST, "/api/account/v1/login",
+      Some(s"""{"login":"alice","password":"$AlicePassword"}"""), Host, Origin, "Content-Type" -> Ueba.MediaType,
+      "X-Forwarded-For" -> s"203.0.113.250, $client").withAttribute(Request.Keys.ConnectionInfo, Proxied))
     def toldOf(key: String): IO[Vector[(String, Long)]] = notified.get.map(_.filter(_._1 == key))
   }
   private def check(name: String)(body: Served => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") { directory { dir =>
@@ -157,8 +168,8 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
   check("a read the store fails is answered by the failure's class, too-large for a unit beyond the store's size bound and unavailable for every other failure, and answers when it is made again: an item, a query of the index, the caller's own credential") { s =>
     val retrieve = Some(Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("store", api.RetrievalMode.Lexical, Some("p"), false, 0, 10)).noSpaces)
     val reads = Vector[(StorageOperation, String, Option[String], Seq[(String, String)])](
-      (StorageOperation.ItemRead, "/api/v1/get", getBody("p:read"), Seq(Host, JsonBody, Bearer)),
-      (StorageOperation.IndexRead, "/api/v1/retrieve", retrieve, Seq(Host, JsonBody, Bearer)))
+      (StorageOperation.ItemRead, "/api/v1/get", getBody("p:read"), Seq(Host, Bearer)),
+      (StorageOperation.IndexRead, "/api/v1/retrieve", retrieve, Seq(Host, Bearer)))
     for {
       _ <- s.put(putBody("p:read", 0, TestSupport.requestId())).map(answer => assertEquals(answer._1.status.code, 200))
       _ <- (for { (operation, path, body, headers) <- reads; (label, failure) <- today ++ classified } yield (operation, path, body, headers, label, failure)).traverse_ {
@@ -175,9 +186,9 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       cookie = "Cookie" -> signed._1.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_ != ';')
       _ <- (today ++ classified).traverse_ { (label, failure) => for {
         _ <- s.storage.failures.failNext(StorageOperation.AccountRead, failure, FailurePoint.Refused)
-        failed <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, JsonBody, cookie)
+        failed <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, cookie)
         _ = assertEquals(refusal(failed), answer(failure), label)
-        again <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, JsonBody, cookie)
+        again <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, cookie)
         _ = assertEquals(again._1.status.code, 200, label)
       } yield () }
     } yield ()
@@ -210,7 +221,7 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       // An issued token is looked up in the account storage at each check; a configured one is decided without it.
       signed <- s.signIn("198.51.100.2")
       cookie = "Cookie" -> signed._1.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_ != ';')
-      issued <- s.send(Method.POST, "/api/account/v1/tokens", Some("""{"name":"mcp","scopes":["api"]}"""), Host, Origin, JsonBody, cookie, "X-Account-Actor" -> ponygirls.auth.AccountJson.actor("alice"))
+      issued <- s.send(Method.POST, "/api/account/v1/tokens", Some("""{"name":"mcp","scopes":["api"]}"""), Host, Origin, "Content-Type" -> Ueba.MediaType, cookie, "X-Account-Actor" -> ponygirls.auth.AccountJson.actor("alice"))
       secret = parsed(issued._2).hcursor.get[String]("secret").toOption.getOrElse(fail("an issued token expected, got " + issued._1.status.code))
       healthy <- listed(secret)
       _ = assertEquals(healthy, (200, None))

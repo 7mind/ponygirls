@@ -109,7 +109,7 @@ bash -c "exec ${HAYSTACK_SERVER_COMMAND} \"\$@\"" haystack-server serve "$WORK/c
 SRVPID=$!
 READY=0
 for _ in $(seq 1 300); do
-  if grep -qx "haystack: ready" "$WORK/server.log" && curl -sf "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
+  if grep -qx "haystack: ready" "$WORK/server.log" && curl -sf -H 'Accept: application/x-baboon-ueba' "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1; then READY=1; break; fi
   if ! kill -0 "$SRVPID" 2>/dev/null; then break; fi
   sleep 0.2
 done
@@ -119,8 +119,8 @@ node --import ./scripts/register-generated.mjs --input-type=module - "$PORT" "$S
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { publicClient } from './web/tests-browser/native.mjs';
-import { BaboonCodecContext } from './generated/typescript/BaboonSharedRuntime.ts';
-import { GetRequest, Item } from './generated/typescript/haystack/api/index.ts';
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from './generated/typescript/BaboonSharedRuntime.ts';
+import { Failure, GetRequest, Item } from './generated/typescript/haystack/api/index.ts';
 const base = `http://127.0.0.1:${process.argv[2]}`;
 const token = (await readFile(process.argv[3], 'utf8')).trimEnd();
 const client = publicClient(base, token);
@@ -131,9 +131,15 @@ const rows = [
   ['demo:old',doc({title:'Buried one',status:'archived',importance:'low'})],
 ];
 for (let i=0;i<rows.length;i++) {
-  const response = await fetch(`${base}/api/v1/get`, { method:'POST', signal:AbortSignal.timeout(15000), headers:{'Content-Type':'application/json','X-Haystack-Version':'1.0.0',Authorization:`Bearer ${token}`}, body:JSON.stringify(GetRequest.jsonCodec().encode(BaboonCodecContext.Default,new GetRequest(rows[i][0],undefined))) });
-  if (response.status === 404) await client.put({key:rows[i][0],documentJson:rows[i][1],expectedRevision:0,requestId:`0193e8d5-6f5c-7a1b-8c2d-${String(501+i).padStart(12,'0')}`});
-  else { assert.equal(response.status,200,'preview seed lookup failed'); Item.jsonCodec().decode(BaboonCodecContext.Default,await response.json()); }
+  const response = await fetch(`${base}/api/v1/get`, { method:'POST', signal:AbortSignal.timeout(15000),
+    headers:{Accept:UEBA_MEDIA_TYPE,'Content-Type':UEBA_MEDIA_TYPE,'X-Haystack-Version':'1.0.0',Authorization:`Bearer ${token}`},
+    body:encodeUeba(GetRequest.binCodec(),new GetRequest(rows[i][0],undefined)) });
+  assert.equal(response.headers.get('Content-Type'), UEBA_MEDIA_TYPE);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (response.status === 404) {
+    assert.equal(decodeUeba(Failure.binCodec(), bytes).code, 'not-found');
+    await client.put({key:rows[i][0],documentJson:rows[i][1],expectedRevision:0,requestId:`0193e8d5-6f5c-7a1b-8c2d-${String(501+i).padStart(12,'0')}`});
+  } else { assert.equal(response.status,200,'preview seed lookup failed'); decodeUeba(Item.binCodec(), bytes); }
 }
 JS
 echo

@@ -98,7 +98,7 @@ export class MemoryClock implements Clock {
 }
 
 export class MemoryConnection implements Connection {
-  readonly sent: string[] = [];
+  readonly sent: Uint8Array[] = [];
   readonly events: Events;
   private state: "connecting" | "open" | "closed" = "connecting";
   /** What a slow network has not taken yet. */
@@ -111,9 +111,9 @@ export class MemoryConnection implements Connection {
   }
   isOpen(): boolean { return this.state === "open"; }
   buffered(): number { return this.pending; }
-  send(text: string): void {
+  send(data: Uint8Array): void {
     if (!this.isOpen()) throw new Error("Connection is not open");
-    this.sent.push(text);
+    this.sent.push(data);
   }
   close(): void {
     if (this.state === "closed") return;

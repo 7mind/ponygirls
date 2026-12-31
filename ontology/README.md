@@ -60,6 +60,12 @@ Configuration is strict JSON with every field explicit, including null options. 
 
 Credential hash files contain exactly 64 lowercase SHA-256 hex characters with one optional newline. The cursor-key file contains 32 random bytes encoded as 64 lowercase hex characters, again with one optional newline. Model credentials are separate runtime file references. No environment expansion or secret fallback is provided. Source sharing must be explicitly enabled in the selected curator profile; disabled sharing does not fall back to another model/profile.
 
+## HTTP compatibility
+
+Upgrade the server, dashboard and Pi sidecar together. `/api/v1/*` uses one compact Baboon UEBA value per body, without outer type metadata. Send `Accept: application/x-baboon-ueba` even for GETs. POSTs require the same `Content-Type` without parameters. The route selects the request and success types; application errors return `Failure`. Unsupported `Accept` and request media types yield empty, non-cacheable 406 and 415 responses respectively, before executing the operation. Clients do not fall back to JSON.
+
+`GET /api/v1/versions` returns `VersionInfo` without a request version header. Send `X-Ontology-Version: 0.1.0` on other API requests. The transport change leaves the domain version, stored JSON, canonical payloads, digests and replay identities unchanged. `/mcp` remains JSON-RPC. With locked web dependencies installed, `ontology/scripts/generate.sh` regenerates the codecs and paired TypeScript/Scala examples from `models/ontology.baboon` in the pinned shell.
+
 Authenticated `GET /api/v1/limits` advertises the configured query page bound without creating graph state. The dashboard sizes browse/search requests against that bound and retains explicit pagination; exact-history inspection uses one record per page.
 
 An explicit `webRoot` serves a built dashboard. HTTP development mode requires a literal loopback bind and matching canonical HTTP origin/port. Other HTTPS publication requires deployment-layer TLS; configuration validation does not establish network exposure or authorization to deploy.

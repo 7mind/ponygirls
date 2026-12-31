@@ -1,12 +1,14 @@
 package ontology
 
-import baboon.runtime.shared.BaboonJsonCodec
+import baboon.runtime.shared.{BaboonBinCodec, BaboonJsonCodec}
 import io.circe.Json
 import munit.FunSuite
 import ontology.api.*
 import ontology.domain.Fault
 import ontology.http.CompiledToolSchemas
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.Base64
+import ponygirls.wire.Ueba
 import scala.util.Using
 
 final class WireSchemaSuite extends FunSuite {
@@ -15,9 +17,19 @@ final class WireSchemaSuite extends FunSuite {
     val text = Using.resource(stream)(value => new String(value.readAllBytes(), UTF_8))
     io.circe.parser.parse(text).fold(throw _, identity)
   }
-  private def roundtrip[A](codec: BaboonJsonCodec[A], input: Json): Unit = {
+  private def roundtrip[A](codec: BaboonJsonCodec[A], input: Json, bytes: Array[Byte]): Unit = {
     val decoded = Wire.decode(codec, input)
     assertEquals(Wire.encode(codec, decoded), input)
+    val id = codec.baboonTypeIdentifier
+    def crossCheck[B](binary: BaboonBinCodec[B]): Unit = {
+      val received = Ueba.decode(binary, bytes).fold(error => fail("TypeScript UEBA not readable: " + id, error), identity)
+      assert(received == decoded, "TypeScript and Scala values differ: " + id)
+      assertEquals(Ueba.encode(binary, received).toList, bytes.toList, id)
+    }
+    BaboonCodecsUeba.find(id).value match {
+      case binary: BaboonBinCodec[?] => crossCheck(binary)
+      case _ => fail("not a binary codec: " + id)
+    }
   }
   test("actual TypeScript codec fixtures validate and roundtrip through Scala codecs") {
     val fixtures = resource("ontology-wire-fixtures.json").asArray.get
@@ -26,8 +38,10 @@ final class WireSchemaSuite extends FunSuite {
     fixtures.foreach { fixture =>
       val id = fixture.hcursor.get[String]("scalaTypeId").toOption.get
       val input = fixture.hcursor.downField("scalaWire").focus.get
+      val bytes = Base64.getDecoder.decode(fixture.hcursor.get[String]("ueba").toOption.get)
+      assert(bytes.length <= Wire.MaxBodyBytes)
       BaboonCodecsJson.find(id).value match {
-        case codec: BaboonJsonCodec[?] => roundtrip(codec, input)
+        case codec: BaboonJsonCodec[?] => roundtrip(codec, input, bytes)
         case _ => fail("not a JSON codec: " + id)
       }
     }

@@ -5,7 +5,7 @@ import haystack.api
 import haystack.auth.{AccountService, Auth, AuthFixtures, ImperativeRuntime}
 import haystack.storage.{ContractSuite, TestSupport}
 import haystack.storage.postgres.PostgresStorage
-import io.circe.Json
+import ponygirls.wire.Ueba
 import java.sql.{Connection, DriverManager}
 import java.time.Clock
 import org.http4s.{Header, Method, Request, Uri}
@@ -35,7 +35,7 @@ final class PostgresTimeBoundsHttpTest extends ContractSuite {
   /** `limits` with every time bound out of reach: a case gives the one it is about. */
   private def outOfReach(limits: JdbcLimits): JdbcLimits = limits.copy(queueTimeout = OutOfReach, connectTimeout = OutOfReach,
     statementTimeout = OutOfReach, lockTimeout = OutOfReach, idleTransactionTimeout = OutOfReach, socketTimeout = OutOfReach)
-  private val headers = List("Host" -> "ts.test:8445", "Content-Type" -> "application/json", "Authorization" -> ("Bearer " + AliceToken))
+  private val headers = List("Host" -> "ts.test:8445", "Content-Type" -> Ueba.MediaType, "Accept" -> Ueba.MediaType, "Authorization" -> ("Bearer " + AliceToken))
   /** What a read is answered: the status, the failure's code and message, `Retry-After`. */
   private type Answer = (Int, Option[(String, String)], Option[String])
   private val Unavailable: Answer = (503, Some(("unavailable", "unavailable")), None)
@@ -45,11 +45,11 @@ final class PostgresTimeBoundsHttpTest extends ContractSuite {
   /** The routes of a server over a database with the item `p:held`, and the session with which a case holds the
     * items' table. */
   private final class Served(http: Http, ws: WebSocketBuilder2[IO], other: Connection) {
-    private val request = headers.foldLeft(Request[IO](Method.POST, Uri.unsafeFromString("/api/v1/get")).withEntity(Wire.encode(api.GetRequest.codecJson, api.GetRequest("p:held", None)).noSpaces))(
+    private val request = headers.foldLeft(Request[IO](Method.POST, Uri.unsafeFromString("/api/v1/get")).withEntity(Ueba.encode(api.GetRequest.codecUeba, api.GetRequest("p:held", None))))(
       (request, header) => request.putHeaders(Header.Raw(CIString(header._1), header._2)))
     /** A read of the item through the routes: what it is answered, and how long that took. */
-    val read: IO[(Answer, FiniteDuration)] = IO.defer(http.routes(ws).orNotFound(request)).flatMap(response => response.as[String].map { text =>
-      val failure = Option.when(response.status.code != 200)(Wire.decode(api.Failure.codecJson, io.circe.parser.parse(text).getOrElse(Json.Null))).map(failure => failure.code -> failure.message)
+    val read: IO[(Answer, FiniteDuration)] = IO.defer(http.routes(ws).orNotFound(request)).flatMap(response => response.body.compile.to(Array).map { bytes =>
+      val failure = Option.when(response.status.code != 200)(Ueba.decode(api.Failure.codecUeba, bytes).fold(throw _, identity)).map(failure => failure.code -> failure.message)
       (response.status.code, failure, response.headers.get(CIString("Retry-After")).map(_.head.value))
     }).timed.map(_.swap)
     /** The read on a fiber of its own. */

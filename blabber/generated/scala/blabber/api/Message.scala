@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeList, decodeOption, decodeString}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package blabber.api {
   final case class Message(
@@ -36,6 +38,7 @@ package blabber.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.2.0", "prefix-compact" -> "0.2.0", "prefix-any-mode" -> "0.2.0", "identical" -> "0.2.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[Message] = Message_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[Message] = Message_UEBACodec.instance
   }
   
   object Message_JsonCodec extends BaboonJsonCodec.BaseGenerated[Message, BaboonJsonCodec[Message]] {
@@ -93,5 +96,294 @@ package blabber.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Message]] = Lazy(Message_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Message]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Message] = LazyInstance.value
+  }
+  
+  
+  object Message_UEBACodec extends BaboonBinCodec.BaseGenerated[Message, BaboonBinCodec[Message]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Message): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // room: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.room)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // seq: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.seq)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // kind: blabber.api/:#MessageKind
+              val before = writeMemoryStream.size()
+              MessageKind_UEBACodec.instance.encode(ctx, fakeWriter, value.kind)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // actor: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.actor)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // sender: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.sender.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.sender.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // senderKind: #opt[blabber.api/:#ParticipantKind]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.senderKind.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                ParticipantKind_UEBACodec.instance.encode(ctx, fakeWriter, value.senderKind.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(2, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // agent: #opt[blabber.api/:#AgentInfo]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.agent.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                AgentInfo_UEBACodec.instance.encode(ctx, fakeWriter, value.agent.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // event: #opt[blabber.api/:#SystemEvent]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.event.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                SystemEvent_UEBACodec.instance.encode(ctx, fakeWriter, value.event.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(2, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // to: #lst[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.to.size)
+              value.to.foreach {
+                i =>
+                  BaboonBinTools.writeString(fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // body: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.body)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // replyTo: #opt[#i32]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.replyTo.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeInt(value.replyTo.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(5, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // createdAt: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.createdAt)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeString(writer, value.room)
+        writer.writeInt(value.seq)
+        MessageKind_UEBACodec.instance.encode(ctx, writer, value.kind)
+        BaboonBinTools.writeString(writer, value.actor)
+        if (value.sender.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.sender.get)
+        }
+        if (value.senderKind.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          ParticipantKind_UEBACodec.instance.encode(ctx, writer, value.senderKind.get)
+        }
+        if (value.agent.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          AgentInfo_UEBACodec.instance.encode(ctx, writer, value.agent.get)
+        }
+        if (value.event.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          SystemEvent_UEBACodec.instance.encode(ctx, writer, value.event.get)
+        }
+        writer.writeInt(value.to.size)
+        value.to.foreach {
+          i =>
+            BaboonBinTools.writeString(writer, i)
+        }
+        BaboonBinTools.writeString(writer, value.body)
+        if (value.replyTo.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeInt(value.replyTo.get)
+        }
+        BaboonBinTools.writeString(writer, value.createdAt)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Message] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          Message(
+            room = _root_.ponygirls.wire.Ueba.string(wire),
+            seq = wire.readInt(),
+            kind = MessageKind_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            actor = _root_.ponygirls.wire.Ueba.string(wire),
+            sender = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire))),
+            senderKind = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(ParticipantKind_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            agent = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(AgentInfo_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            event = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(SystemEvent_UEBACodec.instance.decode(ctx, wire).toTry.get)),
+            to = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => _root_.ponygirls.wire.Ueba.string(wire)).toList,
+            body = _root_.ponygirls.wire.Ueba.string(wire),
+            replyTo = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(wire.readInt())),
+            createdAt = _root_.ponygirls.wire.Ueba.string(wire)
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // room: #str
+      // actor: #str
+      // sender: #opt[#str]
+      // senderKind: #opt[blabber.api/:#ParticipantKind]
+      // agent: #opt[blabber.api/:#AgentInfo]
+      // event: #opt[blabber.api/:#SystemEvent]
+      // to: #lst[#str]
+      // body: #str
+      // replyTo: #opt[#i32]
+      // createdAt: #str
+      10
+    }
+  
+    def baboonDomainVersion: String = Message.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = Message.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = Message.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Message]] = Lazy(Message_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Message]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Message] = LazyInstance.value
   }
 }

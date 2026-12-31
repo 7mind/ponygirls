@@ -1,31 +1,31 @@
 /**
  * The HTTP implementation of the client contract: generated DTOs through the
- * generated JSON codecs, a bearer token, no redirects.
+ * generated UEBA codecs, a bearer token, no redirects.
  *
  * The token comes from `readToken` for each request and is held by no field
  * of the client; the caller decides where it comes from (the extension: the
  * token its membership was made with). A response that repeats the token
  * is discarded whole: nothing of it reaches an error, a notice or the transcript.
  */
-import { BaboonCodecContext } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
-import { Ack, Ack_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Ack.js";
-import { AttachRequest, AttachRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
-import { AttachResult, AttachResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
-import { DetachRequest, DetachRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
-import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
-import { Identity, Identity_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Identity.js";
-import { HistoryRequest, HistoryRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
-import { HistoryResult, HistoryResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
-import { PostRequest, PostRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
-import { PostResult, PostResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
-import { PullRequest, PullRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
-import { PullResult, PullResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { RosterRequest, RosterRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { RosterResult, RosterResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
-import { SearchCapabilities, SearchCapabilities_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
-import { SearchRequest, SearchRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
-import { SearchResult, SearchResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
-import { VersionInfo, VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
+import { type BaboonBinCodec, BaboonCodecContext, type BaboonJsonCodec, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { Ack } from "@ponygirls/blabber-api/blabber/api/Ack.js";
+import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
+import { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
+import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
+import { Failure } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
+import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
+import { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
+import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
+import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
+import { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
+import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
+import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import { SearchCapabilities } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
+import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
+import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
+import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
 import { ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, SettingsError } from "./settings.ts";
@@ -57,9 +57,10 @@ export const ROUTES = {
   capabilities: "/api/v1/capabilities",
 } as const;
 
-interface Codec<T> {
-  encode(ctx: BaboonCodecContext, value: T): unknown;
-  decode(ctx: BaboonCodecContext, json: unknown): T;
+/** Scan all fields via the generated projection rather than depending on the DTO's private field layout. */
+interface Answer<T> {
+  binCodec(): BaboonBinCodec<T>;
+  jsonCodec(): BaboonJsonCodec<T>;
 }
 
 export interface HttpClientInit {
@@ -95,52 +96,55 @@ export class HttpBlabberClient implements BlabberClient {
   }
 
   versions(signal: AbortSignal): Promise<VersionInfo> {
-    return this.request("GET", ROUTES.versions, undefined, false, this.init.timing.requestDeadlineMs, signal, isVersionInfo, VersionInfo_JsonCodec.instance);
+    return this.request("GET", ROUTES.versions, undefined, false, this.init.timing.requestDeadlineMs, signal, isVersionInfo, VersionInfo);
   }
 
   whoami(signal: AbortSignal): Promise<Identity> {
-    return this.request("GET", ROUTES.whoami, undefined, true, this.init.timing.requestDeadlineMs, signal, isIdentity, Identity_JsonCodec.instance);
+    return this.request("GET", ROUTES.whoami, undefined, true, this.init.timing.requestDeadlineMs, signal, isIdentity, Identity);
   }
 
   attach(request: AttachRequest, signal: AbortSignal): Promise<AttachResult> {
-    return this.call(ROUTES.attach, AttachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAttachResult, AttachResult_JsonCodec.instance);
+    return this.call(ROUTES.attach, AttachRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isAttachResult, AttachResult);
   }
 
   detach(request: DetachRequest, signal: AbortSignal): Promise<Ack> {
-    return this.call(ROUTES.detach, DetachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAck, Ack_JsonCodec.instance);
+    return this.call(ROUTES.detach, DetachRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isAck, Ack);
   }
 
   post(request: PostRequest, signal: AbortSignal): Promise<PostResult> {
-    return this.call(ROUTES.post, PostRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isPostResult, PostResult_JsonCodec.instance);
+    return this.call(ROUTES.post, PostRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isPostResult, PostResult);
   }
 
   pull(request: PullRequest, signal: AbortSignal): Promise<PullResult> {
     const deadline = request.waitMs + this.init.timing.pollDeadlineSlackMs;
-    return this.call(ROUTES.pull, PullRequest_JsonCodec.instance, request, deadline, signal, isPullResult, PullResult_JsonCodec.instance);
+    return this.call(ROUTES.pull, PullRequest.binCodec(), request, deadline, signal, isPullResult, PullResult);
   }
 
   history(request: HistoryRequest, signal: AbortSignal): Promise<HistoryResult> {
-    return this.call(ROUTES.history, HistoryRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isHistoryResult, HistoryResult_JsonCodec.instance);
+    return this.call(ROUTES.history, HistoryRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isHistoryResult, HistoryResult);
   }
 
   roster(request: RosterRequest, signal: AbortSignal): Promise<RosterResult> {
-    return this.call(ROUTES.roster, RosterRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isRosterResult, RosterResult_JsonCodec.instance);
+    return this.call(ROUTES.roster, RosterRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isRosterResult, RosterResult);
   }
 
   search(request: SearchRequest, signal: AbortSignal): Promise<SearchResult> {
-    return this.call(ROUTES.search, SearchRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isSearchResult, SearchResult_JsonCodec.instance);
+    return this.call(ROUTES.search, SearchRequest.binCodec(), request, this.init.timing.requestDeadlineMs, signal, isSearchResult, SearchResult);
   }
 
   capabilities(signal: AbortSignal): Promise<SearchCapabilities> {
-    return this.request("GET", ROUTES.capabilities, undefined, true, this.init.timing.requestDeadlineMs, signal, isSearchCapabilities, SearchCapabilities_JsonCodec.instance);
+    return this.request("GET", ROUTES.capabilities, undefined, true, this.init.timing.requestDeadlineMs, signal, isSearchCapabilities, SearchCapabilities);
   }
 
-  private call<Q, R>(path: string, requestCodec: Codec<Q>, request: Q, deadlineMs: number, signal: AbortSignal, check: Check, responseCodec: Codec<R>): Promise<R> {
-    return this.request("POST", path, requestCodec.encode(BaboonCodecContext.Default, request), true, deadlineMs, signal, check, responseCodec);
+  private async call<Q, R>(path: string, requestCodec: BaboonBinCodec<Q>, request: Q, deadlineMs: number, signal: AbortSignal, check: Check, answer: Answer<R>): Promise<R> {
+    let body: Uint8Array<ArrayBuffer>;
+    try { body = encodeUeba(requestCodec, request); }
+    catch { throw clientFailure("invalid", "the request cannot be encoded"); }
+    return this.request("POST", path, body, true, deadlineMs, signal, check, answer);
   }
 
-  private async request<R>(method: "GET" | "POST", path: string, body: unknown, authenticated: boolean, deadlineMs: number,
-    signal: AbortSignal, check: Check, codec: Codec<R>): Promise<R> {
+  private async request<R>(method: "GET" | "POST", path: string, body: Uint8Array<ArrayBuffer> | undefined, authenticated: boolean, deadlineMs: number,
+    signal: AbortSignal, check: Check, answer: Answer<R>): Promise<R> {
     if (signal.aborted) throw clientFailure(CLIENT_CODE.aborted, "the request was cancelled");
     // The token lives for this one exchange: it is read now and held by no field.
     let token: string | null = null;
@@ -154,8 +158,8 @@ export class HttpBlabberClient implements BlabberClient {
       // The token may have changed since the settings were checked: nothing is sent to an address that carries it.
       if (endpointCarriesToken(this.init.endpoint, token)) throw clientFailure(CLIENT_CODE.invalidCredential, ENDPOINT_CARRIES_CREDENTIAL);
     }
-    const headers: Record<string, string> = { Accept: "application/json", [VERSION_HEADER]: PROTOCOL_VERSION };
-    if (method === "POST") headers["Content-Type"] = "application/json";
+    const headers: Record<string, string> = { Accept: UEBA_MEDIA_TYPE, [VERSION_HEADER]: PROTOCOL_VERSION };
+    if (method === "POST") headers["Content-Type"] = UEBA_MEDIA_TYPE;
     if (token !== null) headers.Authorization = `Bearer ${token}`;
     const deadline = new AbortController();
     const timer = this.init.scheduler.setTimeout(() => deadline.abort(), deadlineMs);
@@ -166,8 +170,7 @@ export class HttpBlabberClient implements BlabberClient {
       let response: Response;
       try {
         response = await this.init.fetch(`${this.init.endpoint}${path}`, {
-          method, headers, redirect: "manual", signal: AbortSignal.any([signal, deadline.signal]),
-          ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+          method, headers, body, redirect: "manual", signal: AbortSignal.any([signal, deadline.signal]),
         });
       } catch {
         throw interrupted();
@@ -184,11 +187,18 @@ export class HttpBlabberClient implements BlabberClient {
       if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (content.kind === "interrupted") throw interrupted();
       if (content.kind === "oversized") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response exceeds the size limit", status, null, null);
-      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null, null);
-      // Nothing of a response that repeats the credential is decoded, shown or stored.
-      if (token !== null && repeats(content.value, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null, null);
-      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null, null);
-      return codec.decode(BaboonCodecContext.Default, content.value);
+      const invalid = () => new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null, null);
+      if (content.kind !== "ueba") throw invalid();
+      let value: R;
+      let fields: unknown;
+      try {
+        value = decodeUeba(answer.binCodec(), content.bytes);
+        fields = answer.jsonCodec().encode(BaboonCodecContext.Default, value);
+      } catch { throw invalid(); }
+      // Nothing of a response that repeats the credential is shown or stored.
+      if (token !== null && repeats(fields, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null, null);
+      if (!check(fields)) throw invalid();
+      return value;
     } finally {
       this.init.scheduler.clearTimeout(timer);
     }
@@ -196,8 +206,8 @@ export class HttpBlabberClient implements BlabberClient {
 }
 
 type Content =
-  | { kind: "json"; value: unknown }
-  /** A body that is not JSON; nothing of it is used. */
+  | { kind: "ueba"; bytes: Uint8Array }
+  /** No typed body; nothing of it is used. */
   | { kind: "other" }
   | { kind: "oversized" }
   | { kind: "interrupted" };
@@ -210,6 +220,10 @@ async function readContent(response: Response): Promise<Content> {
       return { kind: "oversized" };
     }
     if (response.body === null) return { kind: "other" };
+    if (response.headers.get("content-type")?.toLowerCase() !== UEBA_MEDIA_TYPE) {
+      await response.body.cancel();
+      return { kind: "other" };
+    }
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -223,12 +237,7 @@ async function readContent(response: Response): Promise<Content> {
       }
       chunks.push(part.value);
     }
-    const text = new TextDecoder("utf-8").decode(Buffer.concat(chunks));
-    try {
-      return { kind: "json", value: JSON.parse(text) };
-    } catch {
-      return { kind: "other" };
-    }
+    return { kind: "ueba", bytes: Buffer.concat(chunks, size) };
   } catch {
     return { kind: "interrupted" };
   }
@@ -247,7 +256,7 @@ function carries(text: string, token: string): boolean {
   return text.replace(NOT_TOKEN_CHARACTERS, "").includes(token);
 }
 
-/** Whether any string or key of the response carries the token, JSON escapes resolved. Iterative: the nesting is the server's. */
+/** Whether any string or key of the projected response carries the token. */
 function repeats(value: unknown, token: string): boolean {
   const pending: unknown[] = [value];
   while (pending.length > 0) {
@@ -284,10 +293,11 @@ function failureOf(status: number, retryAfter: number | null, content: Content, 
   const plain = status === 403 ? "the server refused the request (HTTP 403)" : `HTTP ${status} without a usable failure body`;
   if (token === null) return local(status === 403 ? plain : `HTTP ${status}`);
   try {
-    if (content.kind !== "json") return local(plain);
-    if (repeats(content.value, token)) return local(`HTTP ${status}; the failure response repeated the credential and was discarded`);
-    if (!isFailure(content.value)) return local(plain);
-    const stated = Failure_JsonCodec.instance.decode(BaboonCodecContext.Default, content.value);
+    if (content.kind !== "ueba") return local(plain);
+    const stated = decodeUeba(Failure.binCodec(), content.bytes);
+    const fields = Failure.jsonCodec().encode(BaboonCodecContext.Default, stated);
+    if (repeats(fields, token)) return local(`HTTP ${status}; the failure response repeated the credential and was discarded`);
+    if (!isFailure(fields)) return local(plain);
     const message = sanitizeLine(stated.message, MAX_FAILURE_DETAIL_CHARS);
     const code = SERVER_CODE.test(stated.code) && !LOCAL_CODES.has(stated.code) ? stated.code : null;
     const reason = stated.reason !== undefined && SERVER_REASON.test(stated.reason) ? stated.reason : null;

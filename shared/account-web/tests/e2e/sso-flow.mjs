@@ -21,6 +21,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { ISSUER_CONTINUE, startIssuer } from './sso-issuer.mjs';
+import { UEBA_MEDIA_TYPE, decodeAccountResponse } from '../../account-ueba.js';
 
 const ACCOUNT_ROOT = '/api/account/v1';
 const PROVIDER = 'people';
@@ -148,6 +149,10 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
     const fragment = new URLSearchParams(`word=${returned[0].location.slice(1 + FRAGMENT.length)}`);
     return { word: fragment.get('word'), user: fragment.get('user'), from, exchanges };
   }
+  async function accountRead(response) {
+    assert.equal(await response.headerValue('content-type'), UEBA_MEDIA_TYPE);
+    return decodeAccountResponse('GET', new URL(response.url()).pathname, response.status(), await response.body());
+  }
   // The administrator's Users list, read again: the page's view, and what the server answered the page for it.
   async function openUsers(record) {
     const answered = record.page.waitForResponse(response => new URL(response.url()).pathname === `${ACCOUNT_ROOT}/admin/users` && response.request().method() === 'GET');
@@ -155,7 +160,7 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
     await userButton(record.page, admin.login).click();
     await record.page.getByRole('menuitem', { name: 'Users', exact: true }).click();
     await section(record.page, 'users').waitFor();
-    return (await (await answered).json()).users;
+    return (await accountRead(await answered)).users;
   }
 
   try {
@@ -197,7 +202,7 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
       assert.ok(!documents[0].sent.includes(session[0]), `the document of a return that another site started carries the session cookie (sent: ${documents[0].sent.join(', ')})`);
       const reads = own.slice(at + 1).filter(exchange => isRead(exchange, session[0]));
       assert.equal(reads[0].status, 200, 'the account read with the session cookie is answered');
-      assert.equal((await reads[0].response.json()).user.id, amberAccount, 'the account read answers the account of the sign-in');
+      assert.equal((await accountRead(reads[0].response)).user.id, amberAccount, 'the account read answers the account of the sign-in');
 
       observed.push(`start: ${line(before)}`, `callback (Sec-Fetch-Site ${(await callback.response.request().allHeaders())['sec-fetch-site']}): ${line(callback)}`,
         `stored: ${stored[0].name}; SameSite=${stored[0].sameSite}; HttpOnly=${stored[0].httpOnly}; Secure=${stored[0].secure}`,

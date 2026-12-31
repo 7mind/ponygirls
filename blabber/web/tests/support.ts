@@ -57,12 +57,12 @@ export class PageClock implements Clock {
  */
 export class Gate {
   private held = new Map<string, Array<() => void>>();
-  private holding = new Map<string, (body: string) => boolean>();
+  private holding = new Map<string, (body: Uint8Array) => boolean>();
   private answers = new Map<string, Array<() => void>>();
   private holdingAnswers = new Set<string>();
   private waiting = new Set<() => void>();
   hold(path: string): void { this.holding.set(path, () => true); }
-  holdWhere(path: string, where: (body: string) => boolean): void { this.holding.set(path, where); }
+  holdWhere(path: string, where: (body: Uint8Array) => boolean): void { this.holding.set(path, where); }
   /** Lets the held requests of `path` go on (and the later ones pass). */
   release(path: string): void {
     this.holding.delete(path);
@@ -100,7 +100,7 @@ export class Gate {
     });
   }
   /** For `browserFetch`'s `before`. */
-  readonly before = async (body: string, path: string): Promise<void> => {
+  readonly before = async (body: Uint8Array, path: string): Promise<void> => {
     const where = this.holding.get(path);
     if (where === undefined || !where(body)) return;
     await this.wait(this.held, path);
@@ -166,11 +166,11 @@ const requestId = (): string => `request-${++requestIds}`;
 
 /** A fetch of the person's browser: its cookie and the page's origin on every request. `before` runs first and may
  * hold the request or fail it as the network would; `after` may hold the answer (read whole) before it is handed over. */
-export function browserFetch(cookie: { value: string }, origin: string, before: (body: string, path: string) => Promise<void> = async () => undefined,
+export function browserFetch(cookie: { value: string }, origin: string, before: (body: Uint8Array, path: string) => Promise<void> = async () => undefined,
   after: (path: string) => Promise<void> = async () => undefined): typeof fetch {
   return async (input, init) => {
     const path = new URL(String(input)).pathname;
-    await before(typeof init?.body === "string" ? init.body : "", path);
+    await before(init?.body instanceof Uint8Array ? init.body : new Uint8Array(), path);
     const headers = new Headers(init?.headers);
     headers.set("Cookie", `blabber-dev=${cookie.value}`);
     headers.set("Origin", origin);
@@ -191,7 +191,7 @@ export function browserFetch(cookie: { value: string }, origin: string, before: 
 export function heedlessFetch(cookie: { value: string }, origin: string, gate: Gate): typeof fetch {
   return async (input, init) => {
     const path = new URL(String(input)).pathname;
-    await gate.before(typeof init?.body === "string" ? init.body : "", path);
+    await gate.before(init?.body instanceof Uint8Array ? init.body : new Uint8Array(), path);
     const headers = new Headers(init?.headers);
     headers.set("Cookie", `blabber-dev=${cookie.value}`);
     headers.set("Origin", origin);
@@ -265,14 +265,14 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
             setImmediate(() => socket.onclose?.({ code }));
           };
           const peer: LivePeer = {
-            text: (text) => setImmediate(() => { if (!ended) socket.onmessage?.({ data: text }); }),
+            binary: (bytes) => setImmediate(() => { if (!ended) socket.onmessage?.({ data: Uint8Array.from(bytes).buffer }); }),
             // The browser answers the server's control pings itself.
             ping: (payload) => setImmediate(() => { if (!ended) endpoint.pong(payload); }),
             close: (code) => finish(code),
             drop: () => finish(1006),
           };
           const endpoint = service.openLive(service.liveCaller({ kind: "cookie", session: person.cookie.value, actor: undefined }), peer);
-          socket.send = (text) => setImmediate(() => { if (!ended) endpoint.text(text, true); });
+          socket.send = (bytes) => setImmediate(() => { if (!ended) endpoint.binary(bytes, true); });
           socket.close = () => { if (ended) return; ended = true; (socket as { readyState: number }).readyState = 3; endpoint.close(); setImmediate(() => endpoint.ended()); };
           setImmediate(() => { if (ended) return; (socket as { readyState: number }).readyState = 1; socket.onopen?.(); announceOpen(); });
           return socket;

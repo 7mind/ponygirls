@@ -1,4 +1,19 @@
 // Test-only CDP network evidence capture.
+import { envelope } from './wire.mjs';
+
+// CDP's postData is text, not the bytes of a binary command. Keep only the allowlisted label, never fields:
+// credentials (tokens/passwords/grants) can travel inside the envelope.
+function commandName(request) {
+  if (request.method !== 'POST' || !request.postDataEntries?.length) return null;
+  try {
+    const bytes = Buffer.concat(request.postDataEntries.map(part => Buffer.from(part.bytes, 'base64')));
+    const parsed = envelope(new URL(request.url).pathname, bytes);
+    const name = Object.keys(parsed?.command ?? {})[0];
+    if (["Version","GetCapabilities","Login","Logout","Whoami","ListArtifacts","InitUpload","GetArtifact","PatchArtifact","DeleteArtifact","RotateExternalPassword","GetExternalPassword","GetManifest","GetUploadStatus","FinishUpload","CreateGrant","Search","Unlock","RedeemGrant"].includes(name)) return name;
+  } catch { /* No command label for forms or malformed frames. */ }
+  return null;
+}
+
 export function captureNetwork(cdp, ctx) {
   // CDP IDs are session-local and reused by redirects. These benign identities
   // join exact requests/responses without exposing envelope IDs or postData.
@@ -58,13 +73,6 @@ export function captureNetwork(cdp, ctx) {
       entry.origin = lowKey(req.headers, "origin") || null;
       entry.cookieNames = cookieNamesOf(req.headers);
       entry.headers = redact(req.headers);
-      // Record only an allowlisted variant label, never postData or fields.
-      // Passwords/tokens/grants can be in the envelope; none belongs in logs.
-      try {
-        const parsed = JSON.parse(req.postData || "null");
-        const name = parsed?.command && Object.keys(parsed.command).length === 1 ? Object.keys(parsed.command)[0] : null;
-        if (["Version","GetCapabilities","Login","Logout","Whoami","ListArtifacts","InitUpload","GetArtifact","PatchArtifact","DeleteArtifact","RotateExternalPassword","GetExternalPassword","GetManifest","GetUploadStatus","FinishUpload","CreateGrant","Search","Unlock","RedeemGrant"].includes(name)) entry.command = name;
-      } catch (_) { /* Non-JSON forms carry no command label. */ }
       delete entry.blockedCookieNames;
       // CDP flags identify redirect/cache hops without ExtraInfo. Queues
       // preserve protocol order even when extras precede the main events.
@@ -127,7 +135,9 @@ export function captureNetwork(cdp, ctx) {
     const entry = {url: request.url || "", method: request.method || "",
       sessionId, requestId: ev.requestId, redirectHop: s.hops.length,
       phase: ctx.networkPhase || null};
-    s.hops.push({request, entry});
+    const command = commandName(request);
+    if (command) entry.command = command;
+    s.hops.push({request: { url: request.url, headers: request.headers }, entry});
     ctx.requests.push(entry);
     reconcile(s);
   });

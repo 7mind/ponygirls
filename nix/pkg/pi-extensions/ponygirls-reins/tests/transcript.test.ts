@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BaboonCodecContext } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
-import { ClientFrame, ClientFrame_Publish, ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { ClientFrame_Publish, ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { readFrame, wire } from "./wire.ts";
 import type { Entry } from "@ponygirls/reins-api/reins/api/Entry.js";
 import { EntryKind } from "@ponygirls/reins-api/reins/api/EntryKind.js";
 import { Bridge, DRAINED_BYTES, TIMING } from "../src/bridge.ts";
@@ -259,7 +259,7 @@ function setup() {
   const clock = new MemoryClock(), transport = new MemoryTransport(), session = new MemorySession();
   const bridge = new Bridge(session, { transport, clock, credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }),
     project: () => ({ host: "machine", user: "ada", cwd: "~/repo", project: "repo", projectKey: "c".repeat(64), openInbox() { throw new Error("Unavailable inbox"); } }) });
-  const sent = (socket: MemoryConnection) => socket.sent.map(text => ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(text)));
+  const sent = (socket: MemoryConnection) => socket.sent.map(readFrame);
   const tails = (socket: MemoryConnection) => sent(socket).filter(frame => frame instanceof ClientFrame_Transcript)
     .map(frame => [frame.reset, texts(frame.entries)] as const);
   const open = () => { const socket = transport.sockets.at(-1)!; socket.accept(); return socket; };
@@ -336,7 +336,7 @@ test("a journal that cannot be read leaves the server with nothing of it and is 
   const socket = f.open();
   assert.ok(f.bridge.connection().presence?.prompts);
   assert.equal(f.bridge.status, "transcript-error");
-  socket.events.received(JSON.stringify({ Dispatch: { ticket: "1", command: { Prompt: { text: "still served" } } } }));
+  socket.events.received(wire("1", { Prompt: { text: "still served" } }));
   assert.deepEqual(f.session.prompts, ["still served"]);
   assert.deepEqual(f.tails(socket), []);
 

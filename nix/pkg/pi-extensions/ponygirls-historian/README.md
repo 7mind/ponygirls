@@ -291,6 +291,12 @@ switches the global scope off, which pauses upload for every session that no
 session or project switch decides, and retains pending items. It cannot retract a request
 already admitted or data already accepted by Chronicle.
 
+Chronicle and Historian must both support compact Baboon UEBA. `/api/ingest` accepts
+one `IngestRequest` and returns one `IngestReceipt` (`application/x-baboon-ueba`);
+there is no JSON fallback. The SQLite outbox keeps its original JSON representation.
+A retry converts the prepared request at send time, preserving its UUID, revision,
+summary, JSONL content and digests even if it was queued before the upgrade.
+
 Each queued payload has a stable UUID and at most three automatic delivery
 attempts, durably counted across reloads. Pending items remain bound to the endpoint,
 namespace and bearer fingerprint. OFF, a destination change or a different

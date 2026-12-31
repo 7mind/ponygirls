@@ -46,10 +46,13 @@ let
   };
 
   currentClient = pkgs.callPackage ../pkg/manure/client.nix { };
-  currentProbe = pkgs.writeShellScriptBin "manure-vm-current-client" ''
-    export PYTHONPATH=${currentClient}/lib/python
-    exec ${pkgs.python3}/bin/python3 ${./manure-vm-current-client.py} "$@"
-  '';
+  currentProbe = import ./ueba-vm-client.nix {
+    inherit pkgs;
+    name = "manure-vm-current-client";
+    client = ./manure-vm-current-client.py;
+    account = true;
+    pythonPath = [ "${currentClient}/lib/python" "/etc/manure-test" ];
+  };
 
   common = { config, ... }: {
     system.stateVersion = "26.11";
@@ -328,9 +331,12 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     # N1/M2: generated Version replaces the removed GET health route.
     # No current management DTO is handwritten; installed client/codecs own it.
     probe = "manure-vm-current-client "
+    media = "application/x-baboon-ueba"
+    curl = "curl -H 'Accept: " + media + "'"
     edge.succeed(probe + "version")
+    edge.succeed(probe + "refused-legacy")
     # Redirect transport is tested independently of the POST management method.
-    edge.succeed("curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://api.example.test/api/current | grep -q '301 https://api.example.test/api/current'")
+    edge.succeed(curl + " -s -o /dev/null -w '%{http_code} %{redirect_url}' http://api.example.test/api/current | grep -q '301 https://api.example.test/api/current'")
     edge.fail(probe + "version --base http://127.0.0.1:47329")
     edge.succeed(probe + "version --base http://127.0.0.1:47329 --expect-status 400 --expect-error BadHost")
     edge.succeed(probe + "version --base http://127.0.0.1:47329 --host api.example.test --expect-status 403 --expect-error TlsRequired")
@@ -374,8 +380,8 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     # — curl's own status lives there — exact codes via the SHARED status
     # guard through --status-file; a bare curl|grep would bless curl-000).
     edge.succeed("stat -c %s /var/log/nginx/manure-access.log > /tmp/off-canary")
-    edge.succeed("code=$(curl -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_QUERY_7f3a&password=CANARY_PW_9b1c' -H 'Referer: https://x.example/?q=CANARY_REFERER_4d2e' -A 'CANARY_UA_8c5f'); rc=$?; echo \"$code\" > /tmp/code-canary-api; test $rc -eq 0")
-    edge.succeed("code=$(curl -s -o /dev/null -w '%{http_code}' 'http://api.example.test/api/current/nope?tok=CANARY_REDIRECT_1a2b'); rc=$?; echo \"$code\" > /tmp/code-canary-rdr; test $rc -eq 0")
+    edge.succeed("code=$(" + curl + " -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_QUERY_7f3a&password=CANARY_PW_9b1c' -H 'Referer: https://x.example/?q=CANARY_REFERER_4d2e' -A 'CANARY_UA_8c5f'); rc=$?; echo \"$code\" > /tmp/code-canary-api; test $rc -eq 0")
+    edge.succeed("code=$(" + curl + " -s -o /dev/null -w '%{http_code}' 'http://api.example.test/api/current/nope?tok=CANARY_REDIRECT_1a2b'); rc=$?; echo \"$code\" > /tmp/code-canary-rdr; test $rc -eq 0")
     edge.succeed("sleep 1")
     edge.succeed("off=$(cat /tmp/off-canary); test -n \"$off\"; tail -c +$((off+1)) /var/log/nginx/manure-access.log > /tmp/canary-window.log")
     edge.succeed("PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log /tmp/canary-window.log --absent CANARY_QUERY_7f3a --absent CANARY_PW_9b1c --absent CANARY_REFERER_4d2e --absent CANARY_UA_8c5f --absent CANARY_REDIRECT_1a2b --present-substr 'GET /api/current/nope ' --present-substr ' 404 ' --present-substr ' 301 ' --status-file /tmp/code-canary-api --expect 404")
@@ -393,8 +399,8 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     edge.succeed("! grep -q 'manure-error.log' /tmp/nginx-T.log")
     edge.succeed("grep -E '^\\s*error_log' /tmp/nginx-T.log > /tmp/error-channels.log")
     edge.succeed("systemctl stop manure.service")
-    edge.succeed("for i in $(seq 1 30); do if curl -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_ERR502_5a6b' | grep -q 502; then break; fi; sleep 0.2; done")
-    edge.succeed("curl -sk 'https://api.example.test/api/current/nope?grant=CANARY_ERR502_5a6b' -o /dev/null -w '%{http_code}' | grep -q 502")
+    edge.succeed("for i in $(seq 1 30); do if " + curl + " -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_ERR502_5a6b' | grep -q 502; then break; fi; sleep 0.2; done")
+    edge.succeed(curl + " -sk 'https://api.example.test/api/current/nope?grant=CANARY_ERR502_5a6b' -o /dev/null -w '%{http_code}' | grep -q 502")
     edge.succeed("sleep 1")
     edge.succeed("journalctl -u nginx --no-pager > /tmp/j502-nginx.log")
     edge.succeed("journalctl -u manure --no-pager > /tmp/j502-manure.log")
@@ -425,14 +431,14 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     edge.succeed("if python3 -c \"f=open('/var/log/nginx/manure-access.log','a'); f.write('x'); f.flush()\" 2>/tmp/enospc.err; then echo 'UNEXPECTED-WRITE-SUCCESS' >&2; exit 1; fi; grep -q 'No space left' /tmp/enospc.err")
     edge.succeed("journalctl --show-cursor -n0 -u nginx --no-pager | tail -1 | sed 's/^-- cursor: //' > /tmp/cur-crit")
     edge.succeed("test -s /tmp/cur-crit")
-    edge.succeed("code=$(curl -sk -o /tmp/crit-api.json -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_CRITFULL_CC44'); rc=$?; echo \"$code\" > /tmp/code-crit-api; test $rc -eq 0")
-    edge.succeed("code=$(curl -s -o /dev/null -D /tmp/rdr-crit.hdrs -w '%{http_code}' 'http://api.example.test/api/current/nope?tok=CANARY_RDRCRIT_EE66'); rc=$?; echo \"$code\" > /tmp/code-crit-rdr; test $rc -eq 0")
+    edge.succeed("answer=$(" + curl + " -sk --max-filesize 8M -o /tmp/crit-api.ueba -w '%{http_code} %{content_type}' 'https://api.example.test/api/current/nope?grant=CANARY_CRITFULL_CC44'); rc=$?; echo \"$answer\" | cut -d' ' -f1 > /tmp/code-crit-api; test $rc -eq 0 && test \"$answer\" = '404 " + media + "'")
+    edge.succeed("code=$(" + curl + " -s -o /dev/null -D /tmp/rdr-crit.hdrs -w '%{http_code}' 'http://api.example.test/api/current/nope?tok=CANARY_RDRCRIT_EE66'); rc=$?; echo \"$code\" > /tmp/code-crit-rdr; test $rc -eq 0")
     edge.succeed("grep -q '^Location: ' /tmp/rdr-crit.hdrs")
     edge.succeed("sleep 1")
     edge.succeed("cursor=$(cat /tmp/cur-crit); test -n \"$cursor\"; journalctl --after-cursor=\"$cursor\" -u nginx --no-pager > /tmp/jcrit-nginx.log")
     edge.succeed("cursor=$(cat /tmp/cur-crit); test -n \"$cursor\"; journalctl --after-cursor=\"$cursor\" -u manure --no-pager > /tmp/jcrit-manure.log")
     edge.succeed("PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log /tmp/jcrit-nginx.log --log /tmp/jcrit-manure.log --absent CANARY_CRITFULL_CC44 --absent CANARY_RDRCRIT_EE66 --status-file /tmp/code-crit-api --expect 404")
-    edge.succeed(probe + "check-notfound --file /tmp/crit-api.json --status-file /tmp/code-crit-api")
+    edge.succeed(probe + "check-notfound --file /tmp/crit-api.ueba --status-file /tmp/code-crit-api")
     edge.succeed("PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log /tmp/jcrit-nginx.log --log /tmp/jcrit-manure.log --status-file /tmp/code-crit-rdr --expect 301")
     # All four Manure contexts (2 API locations + 2 redirects) disable the
     # unsafe native error channel; global diagnostics stay untouched.
@@ -452,7 +458,7 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     edge.succeed(probe + "version")
     edge.succeed("off=$(cat /tmp/off-restored); test -n \"$off\"; tail -c +$((off+1)) /var/log/nginx/manure-access.log > /tmp/restored-window.log")
     edge.succeed("PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log /tmp/restored-window.log --absent CANARY_CRITFULL_CC44 --absent CANARY_RDRCRIT_EE66 --present-substr 'POST /api/current ' --present-substr ' 200 '")
-    edge.succeed("code=$(curl -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_POSTRESTORE_DD55'); rc=$?; echo \"$code\" > /tmp/code-postrestore; test $rc -eq 0")
+    edge.succeed("code=$(" + curl + " -sk -o /dev/null -w '%{http_code}' 'https://api.example.test/api/current/nope?grant=CANARY_POSTRESTORE_DD55'); rc=$?; echo \"$code\" > /tmp/code-postrestore; test $rc -eq 0")
     edge.succeed("sleep 1")
     edge.succeed("PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log /var/log/nginx/manure-access.log --absent CANARY_POSTRESTORE_DD55 --present-substr 'GET /api/current/nope ' --status-file /tmp/code-postrestore --expect 404")
     # M2 uses the ACTUAL native service PID/executable and installed share
@@ -463,10 +469,11 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     # SAN trust (bounded): positive verifies correct SAN with --cacert
     # (no -k) + --resolve (no DNS changes); negative proves wrong SAN
     # fails verification (do NOT claim assurance from -sk/CERT_NONE).
-    edge.succeed(probe + "version-payload > /tmp/version-request.json")
-    edge.succeed("curl --cacert /srv/manure-test/cert.crt --resolve api.example.test:443:127.0.0.1 https://api.example.test/api/current -H 'Content-Type: application/json' --data-binary @/tmp/version-request.json > /tmp/version-san.json")
-    edge.succeed(probe + "check-version --file /tmp/version-san.json --request /tmp/version-request.json")
-    edge.fail("curl --cacert /srv/manure-test/cert.crt --resolve wrong.example:443:127.0.0.1 https://wrong.example/api/current")
+    edge.succeed(probe + "version-payload > /tmp/version-request.ueba")
+    answer = edge.succeed(curl + " --cacert /srv/manure-test/cert.crt --resolve api.example.test:443:127.0.0.1 https://api.example.test/api/current -H 'Content-Type: " + media + "' --data-binary @/tmp/version-request.ueba --max-filesize 8M -o /tmp/version-san.ueba -w '%{http_code} %{content_type}'")
+    assert answer.strip() == "200 " + media, "unexpected version status or media type"
+    edge.succeed(probe + "check-version --file /tmp/version-san.ueba --request /tmp/version-request.ueba")
+    edge.fail(curl + " --cacert /srv/manure-test/cert.crt --resolve wrong.example:443:127.0.0.1 https://wrong.example/api/current")
     # HM actual (MANDATORY: REAL generated adapter, not a mirror). The yolo
     # WRAPPER package under test is built from the SAME evaluated HM
     # composition as the asserts above (hmEval.home.packages carries
@@ -557,7 +564,7 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     edge.succeed(probe + "snapshot-status --output /srv/manure-hm-fetch")
     edge.succeed("rb=$(cat /srv/manure-hm-fetch/rb); tot=$(cat /srv/manure-hm-fetch/tot); test -n \"$rb\"; test -n \"$tot\"; test \"$rb\" -gt 0; test \"$rb\" -lt \"$tot\"")
     edge.succeed("nr=$(cat /srv/manure-hm-fetch/nr); test -n \"$nr\"; test \"$nr\" -gt 0")
-    edge.succeed("token=$(cat /srv/manure-test/token.raw); digest=$(sha256sum /srv/manure-test/token.raw | cut -d' ' -f1); test -n \"$token\"; test -n \"$digest\"; PYTHONPATH=/etc/manure-test python3 /etc/manure-test/manure-privacy-check.py --log ${hmCacheDir}/uploads/*.json --absent \"$token\" --absent \"$digest\"")
+    edge.succeed(probe + "check-cache --directory ${hmCacheDir}/uploads")
     edge.succeed("stat -c %s /var/log/nginx/manure-vm-chunks.log > /tmp/resume-chunk-offset")
     edge.succeed("aid=$(cat /srv/manure-hm-fetch/aid1); test -n \"$aid\"; yolo --disable=codegraph --ro-bind /tmp/hm-big.bin,/tmp/hm-big.bin --bind /srv/manure-hm-fetch,/srv/manure-hm-fetch pi -- manure upload /tmp/hm-big.bin --access internal --resume \"$aid\" --json > /srv/manure-hm-fetch/up2.json")
     edge.succeed("grep -q artifact_id /srv/manure-hm-fetch/up2.json")

@@ -14,10 +14,12 @@ import { startScriptedProvider } from "./fixtures/scripted-provider.mjs";
 import {
   ensureRunEnvironment,
   modelConfigFile,
-  parseResultLine,
+  parseResultFrame,
   requestFrame,
   runWorkerCli,
+  runSupervisor,
   spawnCollected,
+  stubWorkerRuntime,
   tempWorkspace,
   WORKER_CLI,
 } from "./helpers.mjs";
@@ -151,7 +153,7 @@ test("worker CLI emits one bound frame and exits zero on completion", async () =
       timeoutSeconds: 60,
     });
     assert.equal(result.code, 0);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.deepEqual(frame, { protocolVersion: "0.1.0", runId: RUN_ID, outcome: "Completed", failureCode: null });
   });
 });
@@ -159,14 +161,34 @@ test("worker CLI emits one bound frame and exits zero on completion", async () =
 test("worker CLI rejects invalid request frames with exit 2 and no output", async () => {
   const workspace = tempWorkspace("rites-cli-");
   const { path } = modelConfigFile("http://127.0.0.1:1/v1", "synthetic-secret");
+  const wrongVersion = requestFrame({});
+  wrongVersion.write('9.9.9', wrongVersion.indexOf(RunRequest.BaboonDomainVersion));
   for (const [label, stdin] of [
     ["garbage", Buffer.from("{\n")],
-    ["wrong version", Buffer.from(JSON.stringify({ ...JSON.parse(requestFrame({}).toString()), protocolVersion: "9.9.9" }) + "\n")],
+    ["legacy JSON", Buffer.from(JSON.stringify(fixtureRequest("Legacy input")) + "\n")],
+    ["wrong version", wrongVersion],
     ["multiple frames", Buffer.concat([requestFrame({}), requestFrame({})])],
   ]) {
     const result = await runWorkerCli({ stdin, modelConfigPath: path, workspace, timeoutSeconds: 60 });
     assert.equal(result.code, 2, label);
     assert.equal(result.stdout.byteLength, 0, label);
+  }
+});
+
+test("supervisor accepts fragmented binary output with embedded newlines but rejects legacy output", async () => {
+  const workspace = tempWorkspace("rites-stdout-");
+  const { path } = modelConfigFile("http://127.0.0.1:1/v1", "synthetic-secret");
+  const runId = "0a0a0a0a-1234-4123-8123-123456789abc";
+  for (const behavior of ["fragmented", "legacy"]) {
+    const result = await runSupervisor({
+      stdin: requestFrame({ runId }), modelConfigPath: path, workspace, timeoutSeconds: 30,
+      env: { RITES_WORKER_RUNTIME: stubWorkerRuntime(behavior) },
+    });
+    assert.equal(result.code, 0);
+    const frame = parseResultFrame(result.stdout);
+    assert.equal(frame.runId, runId);
+    assert.equal(frame.outcome, behavior === "fragmented" ? "Completed" : "Failed");
+    assert.equal(frame.failureCode, behavior === "fragmented" ? null : "worker-protocol");
   }
 });
 
@@ -190,7 +212,7 @@ test("worker CLI maps an invalid model config to Failed/invalid-config", async (
     timeoutSeconds: 60,
   });
   assert.equal(result.code, 0);
-  const frame = parseResultLine(result.stdout);
+  const frame = parseResultFrame(result.stdout);
   assert.equal(frame.outcome, "Failed");
   assert.equal(frame.failureCode, "invalid-config");
 });
@@ -213,7 +235,7 @@ test("worker CLI SIGTERM maps to Cancelled/aborted", async () => {
       new Promise((_, reject) => setTimeout(() => reject(new Error("worker ignored SIGTERM")), 30_000)),
     ]);
     assert.equal(result.code, 0);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Cancelled");
     assert.equal(frame.failureCode, "aborted");
     assert.equal(frame.runId, RUN_ID);
@@ -234,7 +256,7 @@ test("worker internal deadline maps to Cancelled/deadline before the hard timeou
     });
     const elapsed = Date.now() - started;
     assert.equal(result.code, 0);
-    const frame = parseResultLine(result.stdout);
+    const frame = parseResultFrame(result.stdout);
     assert.equal(frame.outcome, "Cancelled");
     assert.equal(frame.failureCode, "deadline");
     assert.ok(elapsed < 10_000, `deadline run took ${elapsed}ms`);
@@ -252,7 +274,7 @@ test("worker CLI keeps stdout free of diagnostics", async () => {
       timeoutSeconds: 60,
     });
     assert.equal(result.code, 0);
-    parseResultLine(result.stdout);
+    parseResultFrame(result.stdout);
   });
 });
 

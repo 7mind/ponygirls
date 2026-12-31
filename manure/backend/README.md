@@ -608,10 +608,24 @@ its existing Origin contract. Logout invalidates the server session and its
 content grants, not API tokens. Missing/malformed password references fail
 closed; `check-config` still does not open referenced files.
 
-Current generated artifact API: `POST /api/current` and raw chunk/file routes are
-in `../docs/current-api.md`. Server startup migrates the empty/current PostgreSQL
-schema only; NEVER imports SQLite. Live activation/rotation/deletion is not
-authorized by these files.
+The account and Models interfaces use their own shared Baboon types. Send `Accept: application/x-baboon-ueba` on
+these reads and writes and the same `Content-Type` on account POSTs (even `EmptyRequest` has a binary body).
+The method, target path and response status select the type, including the account error or Manure branch of the
+Models failure. Only the provider callback is a browser navigation; its redirect has no body. Neither control plane
+is available on a content host.
+
+Current generated artifact API ([`../docs/current-api.md`](../docs/current-api.md)): `POST /api/current`
+(`ClientEnvelope`) and `POST /__manure/current` under an artifact root (`ContentEnvelope`) take one compact
+Baboon UEBA value and answer `ServerEnvelope`. Use `application/x-baboon-ueba` for both `Accept` and
+`Content-Type`. Missing or incompatible `Accept` is 406, wrong body type is 415, both empty. The request size
+limit applies to the actual frame. Malformed or trailing bytes are `BadEnvelope` with the nil request id;
+`UnsupportedVersion` on a decoded envelope echoes its id. A chunk PUT still sends the raw bytes and their SHA-256,
+but requires the same `Accept` for its `ChunkReceipt` or error. File downloads and browser forms do not require
+this header. Artifact errors, including those on file routes, use `ServerEnvelope` in UEBA. Update the clients and
+server together: there is no JSON fallback or change to stored data, receipts or upload resumption.
+
+Server startup migrates the empty/current PostgreSQL schema only; NEVER imports SQLite. Live activation/rotation/
+deletion is not authorized by these files.
 
 Optional `embedding` object (absent/null means explicit lexical-only, no model
 client or model worker; semantic/hybrid requests return typed unavailable):

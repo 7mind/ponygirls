@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ByteRange implements BaboonGeneratedLatest {
     private readonly _start: bigint;
@@ -65,6 +65,9 @@ export class ByteRange implements BaboonGeneratedLatest {
     public static jsonCodec(): ByteRange_JsonCodec {
         return ByteRange_JsonCodec.instance
     }
+    public static binCodec(): ByteRange_UEBACodec {
+        return ByteRange_UEBACodec.instance
+    }
 }
 
 export class ByteRange_JsonCodec {
@@ -106,5 +109,74 @@ export class ByteRange_JsonCodec {
     public static lazyInstance = new Lazy(() => new ByteRange_JsonCodec())
     public static get instance(): ByteRange_JsonCodec {
         return ByteRange_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ByteRange_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ByteRange, writer: BaboonBinWriter): void {
+        if (this !== ByteRange_UEBACodec.lazyInstance.value) {
+            ByteRange_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.start);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.endExclusive);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI64(writer, value.start);
+            BinTools.writeI64(writer, value.endExclusive);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ByteRange {
+        if (this !== ByteRange_UEBACodec .lazyInstance.value) {
+            return ByteRange_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const start = BinTools.readI64(reader);
+        const endExclusive = BinTools.readI64(reader);
+        return new ByteRange(
+            start,
+            endExclusive,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ByteRange_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ByteRange_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/:#ByteRange'
+    public baboonTypeIdentifier() {
+        return ByteRange_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ByteRange_UEBACodec())
+    public static get instance(): ByteRange_UEBACodec {
+        return ByteRange_UEBACodec.lazyInstance.value
     }
 }

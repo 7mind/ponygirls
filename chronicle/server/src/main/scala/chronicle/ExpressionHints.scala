@@ -60,7 +60,7 @@ private[chronicle] final class CorpusExpressionHintIndex(store: ExpressionHintSt
   private val envelopeId=new UUID(0,0)
   private def matching(value: String,prefix: String): Boolean = value.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))
   private def hint(kind: ExpressionHintKind,label: String,insertion: String): ExpressionHint = ExpressionHint(kind,label,insertion,insertion.length)
-  private def encodedBytes(result: ExpressionHintsResult): Int = Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(envelopeId,Result.ExpressionHints(result))).noSpaces.getBytes(UTF_8).length
+  private def encodedBytes(result: ExpressionHintsResult): Int = ponygirls.wire.Ueba.encode(ServerEnvelope.codecUeba,ServerEnvelope(envelopeId,Result.ExpressionHints(result))).length
   def hints(reader: String,query: ExpressionHintQuery): ExpressionHintsResult = {
     Check(query.limit>=1 && query.limit<=ExpressionHintBounds.maximumHints,"invalid","invalid hint limit")
     val context=ExpressionHintContext.read(query.expression,query.caretUtf16,query.target)

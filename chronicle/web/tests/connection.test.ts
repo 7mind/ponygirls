@@ -127,14 +127,14 @@ test('BA: a late read response from the superseded socket cannot fulfill a new-g
 test('BA @regression: lifecycle verification does not fork periodic heartbeat chains', () => {
   const { manager, first, clock, page } = fixture(); first.alive();
   const send = first.send.bind(first);
-  first.send = data => { send(data); if (data.startsWith('ping ')) first.receive(data.replace('ping ', 'pong ')); };
+  first.send = data => { send(data); const text = new TextDecoder().decode(data); if (text.startsWith('ping ')) first.receive(text.replace('ping ', 'pong ')); };
   clock.advance(10); page.emit('online'); clock.advance(100);
   assert.equal(first.sent.filter(s => s.startsWith('ping ')).length, 4); manager.dispose();
 });
 test('BA @regression: heartbeat activity cannot cancel the request-timeout stale grace deadline', async () => {
   const { manager, first, clock } = fixture(); first.alive();
   const send = first.send.bind(first); let echo = true;
-  first.send = data => { send(data); if (echo && data.startsWith('ping ')) first.receive(data.replace('ping ', 'pong ')); };
+  first.send = data => { send(data); const text = new TextDecoder().decode(data); if (echo && text.startsWith('ping ')) first.receive(text.replace('ping ', 'pong ')); };
   clock.advance(25); const read = manager.request('hung-read', { mutation: false, receiptId: null }).catch(e => e);
   clock.advance(config.requestTimeout); echo = false;
   assert.equal(manager.stats().sockets[0]?.state, 'STALE');

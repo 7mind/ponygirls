@@ -245,6 +245,7 @@ final class MongoPurgeTest extends munit.FunSuite {
         "finishPrefix" -> (() => assert(!storage.finishPrefix(ticket, true, 0))))),
       classOf[SessionArchive] -> (Set("knownProfiles", "session", "publicationParent", "retire"), List(
         "ingest" -> (() => refuses("gone")(storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)))),
+        "indexingProgress" -> (() => assertEquals(storage.indexingProgress(owner), None)),
         "renew" -> (() => assert(!storage.renew(claim, 300))),
         "defer" -> (() => assert(!storage.defer(claim, 1))),
         "handoff" -> (() => assert(!storage.handoff(claim, IndexLane.Embedding))),

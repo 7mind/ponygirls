@@ -71,7 +71,7 @@ file (`allowInsecureHttp` is then false).
   a FIFO without a writer cannot stop Pi. It is held in memory by the
   membership it was read for (see "The token is bound to the membership"); it
   is never logged, shown or written to the journal. A response that carries the token in any string or
-  key, JSON escapes resolved, is discarded whole: the failure is then named
+  key of the decoded value is discarded whole: the failure is then named
   from the HTTP status with a text of the client's own. The comparison drops
   every character a token cannot contain, so a token with controls or
   separators put between its characters, which display would remove and so
@@ -882,7 +882,7 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
 |---|---|
 | `index.ts` | wiring: session lifecycle, events, delivery, commands |
 | `src/client.ts` | the client contract and `BlabberFailure` |
-| `src/http-client.ts`, `src/wire.ts` | the HTTP implementation: generated codecs, response checks, deadlines |
+| `src/http-client.ts`, `src/wire.ts` | the HTTP implementation: generated Baboon UEBA codecs, response checks, deadlines |
 | `src/settings.ts` | defaults file, environment overrides, endpoint and token rules |
 | `src/identity.ts` | the session's `AgentInfo`, the patterns, how others' reports are shown |
 | `src/policy.ts` | batching, the `triggerTurn` decision, the reported activity (pure) |

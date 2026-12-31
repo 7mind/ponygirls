@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
+import { failure, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { EPOCH, openWorld, PASSWORD, RESET_CODE, type World } from "./harness.ts";
 import { audit, lacks, main, message, roster, same, scene, shows, storage, until } from "./scenes.ts";
 
@@ -88,7 +89,7 @@ test("3d: the server ends the session (the socket closes with 4401, whoami answe
 test("3d: a request answered 401 ends the workspace as well", async () => {
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     await page.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
-    await page.route("**/api/v1/rooms", (route) => route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ code: "unauthorized", message: "sign in", reason: null }) }));
+    await page.route("**/api/v1/rooms", (route) => route.fulfill({ status: 401, contentType: UEBA_MEDIA_TYPE, body: failure("unauthorized", "sign in") }));
     await world.advance(60_000);
     await page.locator("form[data-account-login]").waitFor();
   });
@@ -236,7 +237,7 @@ test("U15-01: the credential ends (4401) while whoami waits or fails: the sign-i
       const held = new Promise<void>((resolve) => { release = resolve; });
       await page.route("**/api/v1/whoami", async (route) => {
         if (variant === "held") { await held; await route.continue(); return; }
-        await route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) });
+        await route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, headers: { "Retry-After": "5" }, body: failure("unavailable", "service unavailable") });
       });
       world.service.signOut(session!);
       await page.locator("form[data-account-login]").waitFor();
@@ -270,7 +271,7 @@ test("U15-02: identity answers out of order: an earlier read is aborted by a new
       await aborted;
       // Delivering its answer now changes nothing (an aborted request cannot be fulfilled; that is no failure here).
       await (answer === null
-        ? held.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ code: "unauthorized", message: "sign in", reason: null }) })
+        ? held.fulfill({ status: 401, contentType: UEBA_MEDIA_TYPE, body: failure("unauthorized", "sign in") })
         : held.fulfill({ response: answer })).catch(() => undefined);
       if (late === "401") assert.equal(await page.locator("form[data-account-login]").count(), 0, "still signed in");
       else assert.equal(await page.getByRole("heading", { name: "Rooms", level: 1 }).count(), 0, "no workspace after the sign-out");

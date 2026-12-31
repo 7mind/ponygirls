@@ -1,7 +1,7 @@
 model reins.api
 version "0.1.0"
 
-// GET /api/versions. Both WebSockets require subprotocol reins.<current>.
+// GET /api/versions. Both WebSockets require subprotocol reins.ueba.<current>.
 root data VersionInfo { current: str minimum: str }
 
 // A fresh opaque route for each connection, not a reusable session id.
@@ -113,3 +113,13 @@ enum NetworkState { Off Connecting Online Failed }
 // words and comes with Refused only.
 enum NetworkFailure { Unreachable Refused ApprovalPending MagicDnsOff HttpsOff NodeInvalid Timeout Internal }
 root data NetworkStatus { state: NetworkState url: str failure: opt[NetworkFailure] detail: opt[str] }
+
+// Private Unix socket only. The server supplies the authenticated owner.
+// A gateway can report a reason code not known to the web application.
+root data GatewayRequest { owner: str operation: NetworkRequest }
+root adt GatewayReply {
+  data Status { state: NetworkState url: str reason: opt[str] detail: opt[str] }
+  data Invalid {}
+  data Conflict {}
+  data Unavailable {}
+}

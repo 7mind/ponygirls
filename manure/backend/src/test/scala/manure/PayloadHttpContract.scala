@@ -48,14 +48,11 @@ abstract class PayloadHttpContract(leg: PayloadHttpContract.Leg) extends munit.F
     request.putHeaders(header("Authorization","Bearer " + running.ownerToken))
   private def submit(running: Running,value: wire.Command): IO[(UUID,Response[IO])] =
     val id = UUID.randomUUID()
-    val body = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(id,"1.0.0",value)).noSpaces
-    val req = authorized(request(Method.POST,"/api/current"),running).withEntity(body)
-      .putHeaders(header("Content-Type","application/json"))
+    val req = TestWire.post(authorized(request(Method.POST,"/api/current"),running),TestWire.command(id,value))
     running.services.http.app.run(req).map(id -> _)
   private def command(running: Running,value: wire.Command): IO[wire.Result] =
-    submit(running,value).flatMap { (id,response) => response.as[String].map { text =>
-      assertEquals(response.status,Status.Ok,clue(text))
-      val answer = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text))
+    submit(running,value).flatMap { (id,response) => TestWire.answer(response).map { answer =>
+      assertEquals(response.status,Status.Ok)
       assertEquals(answer.requestId,id)
       answer.result
     }}
@@ -68,12 +65,12 @@ abstract class PayloadHttpContract(leg: PayloadHttpContract.Leg) extends munit.F
     }
   private def put(running: Running,id: String,offset: Long,bytes: Array[Byte]): IO[Long] =
     val req = authorized(request(Method.PUT,s"/api/current/artifacts/$id/chunks?path=$path&offset=$offset"),running)
-      .withBodyStream(fs2.Stream.emits(bytes).covary[IO]).putHeaders(header("Content-Type","application/octet-stream"),
+      .withBodyStream(fs2.Stream.emits(bytes).covary[IO]).putHeaders(TestWire.accept,header("Content-Type","application/octet-stream"),
         header("Content-Length",bytes.length.toString),header("X-Chunk-SHA256",SecretCodec.sha256(bytes)))
-    running.services.http.app.run(req).flatMap(response => response.as[String].map { text =>
-      assertEquals(response.status,Status.Ok,clue(text))
-      CurrentWire.decode(wire.ChunkReceipt.codecJson,CurrentWire.parse(text)).receivedBytes
-    })
+    running.services.http.app.run(req).flatMap { response =>
+      assertEquals(response.status,Status.Ok)
+      TestWire.receipt(response).map(_.receivedBytes)
+    }
   private def finish(running: Running,id: String): IO[Unit] =
     command(running,wire.Command.FinishUpload(id)).map(result =>
       assertEquals(result,wire.Result.UploadFinished(id,wire.ArtifactState.Ready,s"$origin/view/$id"): wire.Result))
@@ -95,7 +92,7 @@ abstract class PayloadHttpContract(leg: PayloadHttpContract.Leg) extends munit.F
       made <- init(server,last,wire.Visibility.Internal)
       listed <- command(server,wire.Command.ListArtifacts(query))
       refused <- submit(server,wire.Command.ListArtifacts(query.copy(cursor=Some("!"))))
-      answer <- refused._2.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      answer <- TestWire.answer(refused._2)
       _ <- IO {
         listed match
           case wire.Result.Catalogue(page) => assertEquals(page.artifacts.map(_.artifactId),List(made.artifactId))

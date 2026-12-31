@@ -1,4 +1,4 @@
-import { BaboonDecoderFailure, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonDecoderFailure, BinTools, Lazy } from '../../BaboonSharedRuntime.js';
 export var CatalogueSort;
 (function (CatalogueSort) {
     CatalogueSort["Name"] = "Name";
@@ -57,5 +57,77 @@ export class CatalogueSort_JsonCodec {
     static lazyInstance = new Lazy(() => new CatalogueSort_JsonCodec());
     static get instance() {
         return CatalogueSort_JsonCodec.lazyInstance.value;
+    }
+}
+export class CatalogueSort_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== CatalogueSort_UEBACodec.lazyInstance.value) {
+            CatalogueSort_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        switch (value) {
+            case "Name":
+                BinTools.writeByte(writer, 0);
+                break;
+            case "CreatedAt":
+                BinTools.writeByte(writer, 1);
+                break;
+            case "ExpiresAt":
+                BinTools.writeByte(writer, 2);
+                break;
+            case "TotalBytes":
+                BinTools.writeByte(writer, 3);
+                break;
+            case "FileCount":
+                BinTools.writeByte(writer, 4);
+                break;
+            case "Visibility":
+                BinTools.writeByte(writer, 5);
+                break;
+            case "State":
+                BinTools.writeByte(writer, 6);
+                break;
+            case "Kind":
+                BinTools.writeByte(writer, 7);
+                break;
+            case "CreatedByUser":
+                BinTools.writeByte(writer, 8);
+                break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== CatalogueSort_UEBACodec.lazyInstance.value) {
+            return CatalogueSort_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Name";
+            case 1: return "CreatedAt";
+            case 2: return "ExpiresAt";
+            case 3: return "TotalBytes";
+            case 4: return "FileCount";
+            case 5: return "Visibility";
+            case 6: return "State";
+            case 7: return "Kind";
+            case 8: return "CreatedByUser";
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return CatalogueSort_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return CatalogueSort_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/:#CatalogueSort';
+    baboonTypeIdentifier() {
+        return CatalogueSort_UEBACodec.BaboonTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new CatalogueSort_UEBACodec());
+    static get instance() {
+        return CatalogueSort_UEBACodec.lazyInstance.value;
     }
 }

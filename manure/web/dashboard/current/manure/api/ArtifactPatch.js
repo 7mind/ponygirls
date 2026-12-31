@@ -1,6 +1,6 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
-import { ExpiryChange_JsonCodec } from './ExpiryChange.js';
-import { Visibility_JsonCodec } from './Visibility.js';
+import { BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy } from '../../BaboonSharedRuntime.js';
+import { ExpiryChange_JsonCodec, ExpiryChange_UEBACodec } from './ExpiryChange.js';
+import { Visibility_JsonCodec, Visibility_UEBACodec } from './Visibility.js';
 export class ArtifactPatch {
     _name;
     _visibility;
@@ -59,6 +59,9 @@ export class ArtifactPatch {
     static jsonCodec() {
         return ArtifactPatch_JsonCodec.instance;
     }
+    static binCodec() {
+        return ArtifactPatch_UEBACodec.instance;
+    }
 }
 export class ArtifactPatch_JsonCodec {
     encode(ctx, value) {
@@ -93,5 +96,118 @@ export class ArtifactPatch_JsonCodec {
     static lazyInstance = new Lazy(() => new ArtifactPatch_JsonCodec());
     static get instance() {
         return ArtifactPatch_JsonCodec.lazyInstance.value;
+    }
+}
+export class ArtifactPatch_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== ArtifactPatch_UEBACodec.lazyInstance.value) {
+            ArtifactPatch_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647)
+                    throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+                BinTools.writeI32(writer, before);
+                if (value.name === undefined) {
+                    BinTools.writeByte(buffer, 0);
+                }
+                else {
+                    BinTools.writeByte(buffer, 1);
+                    BinTools.writeString(buffer, value.name);
+                }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647)
+                    throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+                BinTools.writeI32(writer, before);
+                if (value.visibility === undefined) {
+                    BinTools.writeByte(buffer, 0);
+                }
+                else {
+                    BinTools.writeByte(buffer, 1);
+                    Visibility_UEBACodec.instance.encode(ctx, value.visibility, buffer);
+                }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!([2, 1].includes(length)))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647)
+                    throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+                BinTools.writeI32(writer, before);
+                ExpiryChange_UEBACodec.instance.encode(ctx, value.expiry, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        }
+        else {
+            BinTools.writeByte(writer, 0x00);
+            if (value.name === undefined) {
+                BinTools.writeByte(writer, 0);
+            }
+            else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.name);
+            }
+            if (value.visibility === undefined) {
+                BinTools.writeByte(writer, 0);
+            }
+            else {
+                BinTools.writeByte(writer, 1);
+                Visibility_UEBACodec.instance.encode(ctx, value.visibility, writer);
+            }
+            ExpiryChange_UEBACodec.instance.encode(ctx, value.expiry, writer);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== ArtifactPatch_UEBACodec.lazyInstance.value) {
+            return ArtifactPatch_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3)
+            throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const name = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        const visibility = (!BinTools.readBool(reader) ? undefined : Visibility_UEBACodec.instance.decode(ctx, reader));
+        const expiry = ExpiryChange_UEBACodec.instance.decode(ctx, reader);
+        return new ArtifactPatch(name, visibility, expiry);
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return ArtifactPatch_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return ArtifactPatch_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/:#ArtifactPatch';
+    baboonTypeIdentifier() {
+        return ArtifactPatch_UEBACodec.BaboonTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new ArtifactPatch_UEBACodec());
+    static get instance() {
+        return ArtifactPatch_UEBACodec.lazyInstance.value;
     }
 }

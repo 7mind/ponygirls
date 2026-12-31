@@ -1,0 +1,11 @@
+{
+  "scheme" : 3,
+  "locks" : {
+    "ponygirls.accounts.api" : [
+      {
+        "version" : "1.0.0",
+        "sigId" : "2d59b16364d47ebc6632576f1d5c9692f21859cb2baa2b4d1ebbf80b9cfb3aac"
+      }
+    ]
+  }
+}

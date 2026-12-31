@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package manure.api {
   sealed trait ArtifactKind
@@ -55,5 +55,49 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ArtifactKind]] = Lazy(ArtifactKind_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ArtifactKind]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ArtifactKind] = LazyInstance.value
+  }
+  
+  
+  object ArtifactKind_UEBACodec extends BaboonBinCodec.Base[ArtifactKind, BaboonBinCodec[ArtifactKind]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ArtifactKind): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ArtifactKind.File => writer.writeByte(0)
+        case ArtifactKind.Directory => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ArtifactKind] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ArtifactKind.File)
+        case 1 => Right(ArtifactKind.Directory)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ArtifactKind: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.0.0"
+    
+    def baboonDomainIdentifier: String = "manure.api"
+    
+    def baboonTypeIdentifier: String = "manure.api/:#ArtifactKind"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ArtifactKind]] = Lazy(ArtifactKind_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ArtifactKind]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ArtifactKind] = LazyInstance.value
   }
 }

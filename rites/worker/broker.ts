@@ -25,11 +25,11 @@ import { KILL_GRACE_MS } from "./bounds.js";
 import { TreeKiller } from "./kill.js";
 import type { RunEnvironment } from "./run-env.js";
 import { toolRunnerArgs } from "./sandbox.js";
+import { type BuiltinToolName, decodeToolResult, encodeToolRequest, MAX_TOOL_RESULT_BYTES } from "./tool-wire.js";
 
-const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
-export type BuiltinToolName = (typeof BUILTIN_TOOLS)[number];
+export type { BuiltinToolName } from "./tool-wire.js";
+const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const satisfies readonly BuiltinToolName[];
 
-const MAX_RESULT_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
 
 export function brokeredToolNames(): string[] {
@@ -88,6 +88,12 @@ export class ToolBroker {
     if (this.options.cancel.aborted) {
       return errorResult("run cancelled before tool execution");
     }
+    let frame: Uint8Array;
+    try {
+      frame = encodeToolRequest(builtin, params);
+    } catch {
+      return errorResult("invalid or oversized tool parameters");
+    }
     const remainingMs = this.options.deadlineAt - Date.now();
     if (remainingMs <= 0) {
       this.infraFailure = true;
@@ -121,7 +127,7 @@ export class ToolBroker {
     let stderrBytes = 0;
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > MAX_RESULT_BYTES) {
+      if (stdoutBytes > MAX_TOOL_RESULT_BYTES) {
         overflow = true;
         return;
       }
@@ -133,8 +139,7 @@ export class ToolBroker {
     child.stdin.on("error", () => {
       // The sandbox died before consuming the parameters.
     });
-    child.stdin.write(Buffer.from(JSON.stringify(params)));
-    child.stdin.end();
+    child.stdin.end(frame);
 
     const callCap = setTimeout(() => {
       handle.killer.fire();
@@ -162,32 +167,12 @@ export class ToolBroker {
       this.infraFailure = true;
       return errorResult("tool sandbox failed");
     }
-    const bytes = Buffer.concat(stdout);
-    const text = bytes.byteLength === 0 || bytes[bytes.byteLength - 1] === 0x0a
-      ? bytes.toString("utf8")
-      : `${bytes.toString("utf8")}\n`;
-    const lines = text.split("\n");
-    if (lines.length !== 2 || lines[1] !== "") {
-      this.infraFailure = true;
-      return errorResult("tool sandbox produced an unexpected output shape");
-    }
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(lines[0]);
+      return decodeToolResult(builtin, Buffer.concat(stdout));
     } catch {
       this.infraFailure = true;
       return errorResult("tool sandbox produced an invalid result");
     }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      this.infraFailure = true;
-      return errorResult("tool sandbox produced an invalid result");
-    }
-    const candidate = parsed as Record<string, unknown>;
-    if (!Array.isArray(candidate.content)) {
-      this.infraFailure = true;
-      return errorResult("tool sandbox produced an invalid result");
-    }
-    return parsed as AgentToolResult<unknown>;
   }
 
   cancelAll(): void {

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Specified codec vectors, not semantic-domain or service acceptance fixtures."""
+"""Local JSON projections shared by the Scala, TypeScript and Python UEBA codec tests."""
 from dataclasses import fields
 from pathlib import Path
 from types import UnionType
-from typing import get_args, get_origin, get_type_hints
+from typing import Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 import json
 import sys
@@ -16,7 +16,7 @@ REQUEST_ID = UUID('01234567-89ab-4def-8123-456789abcdef')
 
 def sample(t, field='', options=False):
     origin, args = get_origin(t), get_args(t)
-    if origin is UnionType: return sample(args[0], field, options) if options else None
+    if origin is UnionType or origin is Union: return sample(args[0], field, options) if options else None
     if origin is list:
         inner = args[0]
         if inner is p.ManifestEntry:

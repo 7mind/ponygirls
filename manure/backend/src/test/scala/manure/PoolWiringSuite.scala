@@ -45,10 +45,9 @@ final class PoolWiringSuite extends FunSuite:
         embedding=Some(BackendFixture.declared(EmbeddingEndpoint("http://127.0.0.1:1/embeddings","fixture","immutable",3,false,"","","cosine","/nonexistent-unused",
           5.seconds,1024,1,1024,4096),1,1,1,30,1.second)))
       assertEquals((config.databasePool.request,config.databasePool.background),(3,3))
-      val list = Request[IO](Method.POST,Uri.unsafeFromString("/api/current"))
-        .withEntity(CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(UUID.randomUUID(),"1.0.0",
-          wire.Command.ListArtifacts(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)))).noSpaces)
-        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"),Header.Raw(CIString("Authorization"),"Bearer "+f.token),Header.Raw(CIString("Content-Type"),"application/json"))
+      val list = TestWire.post(Request[IO](Method.POST,Uri.unsafeFromString("/api/current")),TestWire.command(UUID.randomUUID(),
+        wire.Command.ListArtifacts(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None))))
+        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"),Header.Raw(CIString("Authorization"),"Bearer "+f.token))
       (JdbcDatabase.resource(config.database,config.databasePool),CredentialGate.resource,cats.effect.Resource.eval(Semaphore[IO](1L))).tupled.use { (pool,credentials,gate) =>
         CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
           include(ManurePlugin)
@@ -73,10 +72,10 @@ final class PoolWiringSuite extends FunSuite:
             assertEquals(served.status,Status.Ok)
           }
           releaseRequests <- held(3)(f => pool.transaction(f))
-          refused <- services.http.app.run(list).flatMap(response => response.as[String].map((response,_))).guarantee(releaseRequests)
+          refused <- services.http.app.run(list).flatMap(response => TestWire.answer(response).map((response,_))).guarantee(releaseRequests)
           _ <- IO {
             assertEquals((refused._1.status,refused._1.headers.get(CIString("Retry-After")).map(_.head.value)),(Status.ServiceUnavailable,Some("5")))
-            assert(refused._2.toLowerCase.contains("unavailable"),refused._2)
+            assertEquals(refused._2.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unavailable)
           }
         yield () }
       }
@@ -91,9 +90,9 @@ final class PoolWiringSuite extends FunSuite:
       val config = f.config.copy(apiOrigin=ApiOrigin.parse(origin),port=47329,database=f.config.database.copy(limits=limits),
         databasePool=JdbcPoolSizing.partitioned(limits,None,None,0).toOption.get)
       def account(method: Method,path: String): Request[IO] = Request[IO](method,Uri.unsafeFromString("/api/account/v1" + path))
-        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
+        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"),TestWire.accept)
       def json(r: Request[IO],body: String): Request[IO] =
-        r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Origin"),origin))
+        TestWire.account(r,body).putHeaders(Header.Raw(CIString("Origin"),origin))
       (JdbcDatabase.resource(config.database,config.databasePool),CredentialGate.resource,cats.effect.Resource.eval(Semaphore[IO](1L))).tupled.use { (pool,credentials,gate) =>
         CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
           include(ManurePlugin)
@@ -108,7 +107,7 @@ final class PoolWiringSuite extends FunSuite:
         },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres) ++ ponygirls.storage.Files.activation(ponygirls.storage.Files.Filesystem)).use { services =>
           /** The status, the body and the Retry-After of an answer. */
           def answered(r: Request[IO]): IO[(Status,String,Option[String])] = services.http.app.run(r).flatMap(response =>
-            response.as[String].map(body => (response.status,body,response.headers.get(CIString("Retry-After")).map(_.head.value))))
+            ponygirls.auth.http4s.AccountFrames.result(r,response).map(body => (response.status,body.noSpaces,response.headers.get(CIString("Retry-After")).map(_.head.value))))
           for
             signedIn <- services.http.app.run(json(account(Method.POST,"/login"),"""{"login":"owner","password":"fixture-password"}"""))
             cookie = Header.Raw(CIString("Cookie"),signedIn.headers.get(CIString("Set-Cookie")).map(_.head.value.takeWhile(_ != ';')).getOrElse(""))

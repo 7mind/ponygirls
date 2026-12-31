@@ -4,12 +4,14 @@
 // activity-tables.mjs.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
+import { UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis, replyUeba, structuredRequest } from './fixture.mjs';
 import { Goal50Fixture, NOW } from './goal50-fixture.mjs';
 import { REINDEX_STATUS_POLL_MS } from '../src/reindex-status.ts';
 import { DESKTOP, PHONE, api, startRig, scene, main, region, navLink, row, detail, button, open, filter, idle, quiesce, largeFixture, scriptJobs, signIn } from './activity-scenes.mjs';
 
 const rig = await startRig('Activity maintenance');
+// A different UUID from every generated v4 request, still a valid binary identity.
+const WRONG_REQUEST = '00000000-0000-0000-0000-000000000000';
 // Synthetic accepted rebuild commands and separately observed finite cohorts (rebuild.mjs); no workers, database or providers run.
 class RebuildFixture extends Goal50Fixture {
   archiveRowCount = 3; holdStatus = false; statusReplies = []; statusError = null; statusTransform = result => result; statusCounts = [0n, 0n, 0n, 3n];
@@ -104,9 +106,10 @@ try {
     const posted = [];
     await page.route('**/api/maintenance/v1/profile-switch', async route => {
       const request = route.request();
-      if (request.method() === 'GET') return route.fulfill({ json: { ownerId, actor, currentProfile: current, targetProfile: target, selectionHash, backfillJobs: 0 } });
-      const body = request.postDataJSON(); posted.push({ body, actor: request.headers()['x-account-actor'] });
-      return route.fulfill({ json: { requestId: body.requestId, targetProfile: target, backfillJobs: 0 } });
+      const bytes = structuredRequest(request);
+      if (request.method() === 'GET') return replyUeba(route, 200, new api.ProfileSwitchPreview(ownerId, actor, current, target, selectionHash, 0));
+      const body = api.decodeUeba(api.ProfileSwitchRequest.binCodec(), bytes).toJSON(); posted.push({ body, actor: request.headers()['x-account-actor'] });
+      return replyUeba(route, 200, new api.ProfileSwitchReceipt(body.requestId, target, 0));
     });
     const trigger = button(page, 'Review profile switch');
     const dialog = page.getByRole('dialog', { name: 'Switch profile without backfill?' });
@@ -126,10 +129,11 @@ try {
     let posted = 0;
     await page.route('**/api/maintenance/v1/profile-switch', async route => {
       const request = route.request();
-      if (request.method() === 'GET') return route.fulfill({ json: { ownerId: fixture.user.id, actor: 'fixture-owner-actor', currentProfile: 'b'.repeat(64), targetProfile, selectionHash: 'c'.repeat(64), backfillJobs: 0 } });
-      const { requestId } = request.postDataJSON(); posted++;
+      const bytes = structuredRequest(request);
+      if (request.method() === 'GET') return replyUeba(route, 200, new api.ProfileSwitchPreview(fixture.user.id, 'fixture-owner-actor', 'b'.repeat(64), targetProfile, 'c'.repeat(64), 0));
+      const { requestId } = api.decodeUeba(api.ProfileSwitchRequest.binCodec(), bytes); posted++;
       fixture.receipts.set(requestId, new api.MutationReceipt(requestId, 'owner-profile-switch', undefined));
-      return route.fulfill({ json: { requestId, targetProfile, backfillJobs: 1 } });
+      return replyUeba(route, 200, new api.ProfileSwitchReceipt(requestId, targetProfile, 1));
     });
     await button(page, 'Review profile switch').click();
     const dialog = page.getByRole('dialog', { name: 'Switch profile without backfill?' });
@@ -338,7 +342,7 @@ try {
 
   await rig.run('an invalid cohort status stops observation until an explicit read-only check', async () => {
     for (const malformed of ['request', 'target', 'total', 'partition', 'negative']) {
-      const { context, page, fixture } = await rebuildScene(fixture => { fixture.statusTransform = result => malformed === 'request' ? result.with({ requestId: 'wrong' }) : malformed === 'target' ? result.with({ targetProfile: 'wrong' }) : malformed === 'total' ? result.with({ total: 4n, pending: 4n }) : malformed === 'partition' ? result.with({ pending: 2n }) : result.with({ failed: -1n, pending: 4n }); });
+      const { context, page, fixture } = await rebuildScene(fixture => { fixture.statusTransform = result => malformed === 'request' ? result.with({ requestId: WRONG_REQUEST }) : malformed === 'target' ? result.with({ targetProfile: 'wrong' }) : malformed === 'total' ? result.with({ total: 4n, pending: 4n }) : malformed === 'partition' ? result.with({ pending: 2n }) : result.with({ failed: -1n, pending: 4n }); });
       await applyRebuild(page); await progress(page).getByRole('alert').waitFor(); await advanceClock(page, REINDEX_STATUS_POLL_MS * 3);
       assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 1, `${malformed}: observation stopped`);
       fixture.statusTransform = result => result; await button(progress(page), 'Check rebuild status').click(); await observed(page, PENDING).waitFor();
@@ -612,7 +616,7 @@ try {
 
   await rig.run('a status that is not of the mass retry\'s cohort stops the reads until an explicit check, and no mass retry is repeated', async () => {
     for (const malformed of ['request', 'target', 'total', 'partition', 'negative']) {
-      const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusTransform = result => malformed === 'request' ? result.with({ requestId: 'wrong' }) : malformed === 'target' ? result.with({ targetProfile: 'wrong' }) : malformed === 'total' ? result.with({ total: 4n, pending: 4n }) : malformed === 'partition' ? result.with({ pending: 2n }) : result.with({ failed: -1n, pending: 4n }); });
+      const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusTransform = result => malformed === 'request' ? result.with({ requestId: WRONG_REQUEST }) : malformed === 'target' ? result.with({ targetProfile: 'wrong' }) : malformed === 'total' ? result.with({ total: 4n, pending: 4n }) : malformed === 'partition' ? result.with({ pending: 2n }) : result.with({ failed: -1n, pending: 4n }); });
       await applyMass(page); await massProgress(page).getByRole('alert').waitFor();
       assert.equal(await massProgress(page).getByRole('alert').innerText(), 'Unverified mass retry status identity, captured total or count partition. Status polling stopped. No mass retry was repeated.', malformed);
       assert.equal(await massProgress(page).getByRole('status').innerText(), 'Awaiting verified status; no completion is inferred.', `${malformed}: no count of an unverified status is shown`);

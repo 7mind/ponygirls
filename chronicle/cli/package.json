@@ -10,7 +10,7 @@
     "chronicle": "dist/cli/src/main.js"
   },
   "scripts": {
-    "build": "node scripts/schema.mjs --check && tsc",
+    "build": "node scripts/schema.mjs --check && tsc && node scripts/copy-account.mjs",
     "typecheck": "node scripts/schema.mjs --check && tsc --noEmit",
     "test": "npm run build && node --test dist/cli/test/*.test.js",
     "test:server": "bash scripts/test-server.sh"

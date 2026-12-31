@@ -144,12 +144,12 @@ class UnlockFlows:
         self.assertFalse([c for c in cookies
                           if c["name"] in ("__Host-mgrant", "mgrant-dev")],
                          "grant cookie set on failure")
-        # HTTP shapes: JSON failure is a password-invalid envelope.
+        # HTTP shapes: UEBA failure is a password-invalid envelope.
         jar = bf.TestHttp()
         bad = jar.current((content_url.rstrip("/")), bf.cp.ContentCommand_Unlock(({"password": wrong})["password"]), headers={"Origin": origin})
         self.assertEqual(bad.status, 401, bad.body[:300])
         self.assertEqual(bad.current_error_code(), "password-invalid")
-        self.assertNotIn(password, bad.body.decode(), "real password in fault")
+        self.assertNotIn(password.encode(), bad.body, "real password in fault")
         # Urlencoded failure is the same class over HTTP.
         form = {"password": wrong}
         body = urllib.parse.urlencode(form)
@@ -223,7 +223,7 @@ class UnlockFlows:
 
     def test_b3_unlock_assets_served_locked_else_404(self):
         # R3/F2: trusted sibling assets serve while locked; unknown
-        # paths are 404 JSON, never the password form. In built-in
+        # paths are 404 failures, never the password form. In built-in
         # fallback mode (no shell dir) there is nothing to serve, so
         # even the asset names 404 — also never the form.
         aid, _, content_url = self._external_artifact(name="ext-assets")
@@ -334,11 +334,11 @@ class UnlockFlows:
         bearer = {"Authorization": f"Bearer {self.fix.identity.token}"}
         listing = self.http.current((self.api), bf.cp.Command_ListArtifacts(bf.cp.CatalogueQuery("",False,None,None,bf.cp.CatalogueSort.CreatedAt,bf.cp.SortDirection.Desc,50,None,[],None,None)), headers=bearer)
         self.assertEqual(listing.status, 200, listing.body[:300])
-        self.assertNotIn(password, listing.body.decode())
+        self.assertNotIn(password.encode(), listing.body)
         info = self.http.current((self.api), bf.cp.Command_GetArtifact(aid), headers=bearer)
-        self.assertNotIn(password, info.body.decode())
+        self.assertNotIn(password.encode(), info.body)
         files = self.http.current((self.api), bf.cp.Command_GetManifest(aid), headers=bearer)
-        self.assertNotIn(password, files.body.decode())
+        self.assertNotIn(password.encode(), files.body)
 
 
 class ContentShellWithoutDashboardOrViewerCase(unittest.TestCase):
@@ -402,20 +402,17 @@ class UnlockRateLimitCase(UnlockFlows, unittest.TestCase):
         browser, not just over HTTP."""
         _, _, content_url = self._external_artifact(name="ext-bratelimit")
         wrong = bf.canonical_secret()
+        attempts = ','.join(bf.browser_post(bf.cp.ContentCommand_Unlock(wrong)) for _ in range(6))
         out = bf.run_steps([
             {"op": "goto", "url": content_url},
             {"op": "eval",
-             "fn": "(pw) => (async () => {"
+             "fn": "async () => {"
                     " const out = [];"
-                    " for (let i = 0; i < 6; i++) {"
-                    "   const r = await fetch('/__manure/current',"
-                    "     {method:'POST', credentials:'same-origin',"
-                    "      headers:{'Content-Type':'application/json'},"
-                    "      body: JSON.stringify({requestId:crypto.randomUUID(),apiVersion:'1.0.0',command:{Unlock:{password:pw}}})});"
+                    " for (const request of [" + attempts + "]) {"
+                    "   const r = await fetch('/__manure/current', request);"
                     "   out.push(r.status + ':' + (r.headers.get('retry-after') || '-'));"
                     " }"
-                    " return out.join(','); })()",
-             "arg": wrong},
+                    " return out.join(','); }"},
         ])
         results = [r for r in out if r.get("op") not in ("pageerrors", "dialogs",
                                                            "requests", "console")]

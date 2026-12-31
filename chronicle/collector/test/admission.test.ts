@@ -22,8 +22,10 @@ import { resolveRuntimePrivacy, FileSecretReader } from '../src/runtime-privacy.
 import { acceptingProgress, noGit, syntheticSecrets, lateClock } from './helpers.ts';
 import { CollectorPhase } from '../../generated/typescript/chronicle/api/CollectorPhase.js';
 import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
-import { IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { IngestRequest, IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { CollectorProgressUpdate } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
+import { CollectorProgressAck } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 
 const pi = readFileSync(new URL('fixtures/pi.jsonl', import.meta.url), 'utf8');
 const decode = (body: string) => IngestRequest_JsonCodec.instance.decode(BaboonCodecContext.Default, JSON.parse(body) as unknown);
@@ -255,13 +257,19 @@ test('GoodCommunication restrictive status is collection-read-only and keeps hum
 });
 
 test('GoodCommunication HTTP admission sends zero snapshot POSTs while held, then replays the exact original body', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'chronicle-admission-')); const bodies: string[] = []; let unavailable = true;
+  const home = mkdtempSync(join(tmpdir(), 'chronicle-admission-')); const bodies: Buffer[] = []; let unavailable = true;
   const server = createServer(async (request, response) => {
-    const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk)); const body = Buffer.concat(chunks).toString();
-    if (request.url === '/api/collector/progress') { response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ sequence: (JSON.parse(body) as { sequence: string }).sequence, accepted: true })); return; }
+    const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk)); const body = Buffer.concat(chunks);
+    assert.equal(request.headers.accept, UEBA_MEDIA_TYPE); assert.equal(request.headers['content-type'], UEBA_MEDIA_TYPE);
+    response.setHeader('Content-Type', UEBA_MEDIA_TYPE);
+    if (request.url === '/api/collector/progress') {
+      const update = decodeUeba(CollectorProgressUpdate.binCodec(), body);
+      response.end(encodeUeba(CollectorProgressAck.binCodec(), new CollectorProgressAck(update.sequence, true))); return;
+    }
     assert.equal(request.url, '/api/ingest'); bodies.push(body);
     if (unavailable) { response.writeHead(500); response.end(); return; }
-    const value = decode(body); response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ requestId: value.requestId, sessionId: randomUUID(), revision: value.expectedRevision + 1, jobId: randomUUID() }));
+    const value = decodeUeba(IngestRequest.binCodec(), body);
+    response.end(encodeUeba(IngestReceipt.binCodec(), new IngestReceipt(value.requestId, randomUUID(), value.expectedRevision + 1, randomUUID())));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); const address = server.address(); assert.ok(address !== null && typeof address !== 'string');
   const base = config(home, { endpoint: `http://127.0.0.1:${address.port}` }); const spool = new SqliteSpool(base.stateDir);
@@ -274,7 +282,9 @@ test('GoodCommunication HTTP admission sends zero snapshot POSTs while held, the
       try { assert.equal(error === null ? 0 : error.code, 1); const result = JSON.parse(stdout) as { pending: number; uploadFailures: number }; assert.equal(result.pending, 1); assert.equal(result.uploadFailures, 0); resolve(); } catch (cause) { reject(cause); }
     }));
     assert.equal(bodies.length, 1); assert.deepEqual(spool.queue(), [entry]);
-    unavailable = false; await run(base, 3); assert.deepEqual(bodies, [entry.payload, entry.payload]); assert.equal(spool.head(entry.sourceKey).revision, 1); assert.deepEqual(spool.dropped(), []);
+    unavailable = false; await run(base, 3);
+    const expected = Buffer.from(encodeUeba(IngestRequest.binCodec(), decode(entry.payload)));
+    assert.deepEqual(bodies, [expected, expected]); assert.equal(spool.head(entry.sourceKey).revision, 1); assert.deepEqual(spool.dropped(), []);
   } finally { spool.close(); await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error))); rmSync(home, { recursive: true }); }
 });
 

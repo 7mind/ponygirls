@@ -2,7 +2,8 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.api
-import haystack.http.{ServerUnderTest,Wire}
+import haystack.http.{ApiClient,ServerUnderTest}
+import ponygirls.wire.Ueba
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -20,11 +21,11 @@ abstract class QueryRequestHttpContract(adapter:StorageAdapter) extends Contract
       http=server.http
       ws<-WebSocketBuilder2[IO]
       route=if(path=="complete")"/api/v1/complete"else"/api/v1/query/analyze"
-      input=Request[IO](Method.POST,Uri.unsafeFromString(route)).withEntity(Wire.encode(api.QueryRequest.codecJson,api.QueryRequest(query,caret)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),Header.Raw(CIString("Content-Type"),"application/json"))
+      input=Request[IO](Method.POST,Uri.unsafeFromString(route)).withEntity(Ueba.encode(api.QueryRequest.codecUeba,api.QueryRequest(query,caret))).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),ApiClient.accept,ApiClient.contentType)
       response<-http.routes(ws).orNotFound(input)
-      body<-response.as[String]
+      body<-response.body.compile.to(Array)
       _=assertEquals(response.status,expected)
-      _=code.foreach { category=>val failure=Wire.decode(api.Failure.codecJson,Wire.parse(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));assertEquals(failure.code,category) }
+      _=code.foreach { category=>val failure=Ueba.decode(api.Failure.codecUeba,body).fold(throw _,identity);assertEquals(failure.code,category) }
     }yield()})
   }
   check("completion rejects4097 UTF16 query units even when caret only requests its short prefix") { request("sta"+" "*4094,3,expected=Status.BadRequest,code=Some("invalid-query")) }

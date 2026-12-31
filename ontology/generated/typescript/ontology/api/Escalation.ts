@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum Escalation {
     NoEscalation = "NoEscalation",
@@ -52,5 +52,52 @@ export class Escalation_JsonCodec {
     public static lazyInstance = new Lazy(() => new Escalation_JsonCodec())
     public static get instance(): Escalation_JsonCodec {
         return Escalation_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Escalation_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: Escalation, writer: BaboonBinWriter): void {
+        if (this !== Escalation_UEBACodec.lazyInstance.value) {
+            Escalation_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "NoEscalation": BinTools.writeByte(writer, 0); break;
+                case "HumanRequired": BinTools.writeByte(writer, 1); break;
+                case "Unresolved": BinTools.writeByte(writer, 2); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): Escalation {
+        if (this !== Escalation_UEBACodec .lazyInstance.value) {
+            return Escalation_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "NoEscalation" as Escalation;
+                case 1: return "HumanRequired" as Escalation;
+                case 2: return "Unresolved" as Escalation;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Escalation_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return Escalation_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#Escalation'
+    public baboonTypeIdentifier() {
+        return Escalation_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Escalation_UEBACodec())
+    public static get instance(): Escalation_UEBACodec {
+        return Escalation_UEBACodec.lazyInstance.value
     }
 }

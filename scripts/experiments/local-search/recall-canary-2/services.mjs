@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { namedArguments } from '../semantic-check/arguments.mjs';
+import { codec, mediaType } from '../../../ueba_fixture.mjs';
 import { ARTIFACTS, ARTIFACT_HOST, ARTIFACT_PAYLOAD, OTHER_ARTIFACTS, OTHER_HAYSTACK_PROJECT, OTHER_PROJECT_PATH, OTHER_RECORDS, OTHER_SESSIONS, RECORDS, SESSIONS } from './content.mjs';
 
 const REAL = resolve(import.meta.dirname, '../../../../nix/pkg/pi-extensions/ponygirls-recall/tests/real');
@@ -124,11 +125,15 @@ try {
     Object.assign(config.retrieval, { maxChunkBytes: 4096, embedding });
     writeFileSync(join(directory, 'haystack.json'), JSON.stringify(config), { mode: 0o600 });
     await startHaystack(join(directory, 'haystack.json'));
-    const headers = { 'Content-Type': 'application/json', 'X-Haystack-Version': '1.0.0', Authorization: `Bearer ${haystackToken.token}` };
+    const headers = { Accept: mediaType, 'Content-Type': mediaType, 'X-Haystack-Version': '1.0.0', Authorization: `Bearer ${haystackToken.token}` };
+    const request = await codec('haystack', 'PutRequest'), reply = await codec('haystack', 'PutResult');
     const put = async (project, { name, type, title, description, tags }) => {
       const document = JSON.stringify({ title, description, fields: {}, type, status: 'actual', importance: 'low', 'human-attention': 'cleared', links: [], tags });
-      const response = await fetch(`${haystackBase}/api/v1/put`, { method: 'POST', headers, body: JSON.stringify({ key: `${project}:${name}`, document: { json: document }, expectedRevision: 0, requestId: requestId() }) });
-      assert.equal(response.status, 200, `put ${name}: ${await response.text()}`);
+      const key = `${project}:${name}`;
+      const response = await fetch(`${haystackBase}/api/v1/put`, { method: 'POST', headers, body: request.encode({ key, document: { json: document }, expectedRevision: 0, requestId: requestId() }) });
+      assert.equal(response.status, 200, `put ${name}`);
+      assert.equal(response.headers.get('Content-Type'), mediaType);
+      assert.equal(reply.decode(new Uint8Array(await response.arrayBuffer())).key, key);
     };
     for (const item of RECORDS) await put(PROJECT_NAME, item);
     for (const item of OTHER_RECORDS) await put(OTHER_HAYSTACK_PROJECT, item);
@@ -156,10 +161,14 @@ try {
     config.embedding = REAL_EMBEDDING ? { endpoint: OPERATION_URL, manifestUrl: MANIFEST_URL, credentialFile: KEY_FILE, timeoutSeconds: 60, maxResponseBytes: 4194304 }
       : { ...config.embedding, endpoint: `${stub}/embeddings`, credentialFile: emptyKey, dimensions: STUB_DIMENSIONS };
     await startServer('the Chronicle server', executable, ['serve', writePrivate(join(directory, 'chronicle.json'), JSON.stringify(config))], /./);
-    await until('the Chronicle server answers', async () => { try { return (await fetch(`${chronicleBase}/api/versions`)).status === 200 ? true : null; } catch { return null; } });
+    await until('the Chronicle server answers', async () => { try { return (await fetch(`${chronicleBase}/api/versions`, { headers: { Accept: mediaType } })).status === 200 ? true : null; } catch { return null; } });
+    const request = await codec('chronicle', 'IngestRequest'), receipt = await codec('chronicle', 'IngestReceipt');
     const ingest = async (item, project) => {
-      const response = await fetch(`${chronicleBase}/api/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${chronicleToken.token}` }, body: JSON.stringify(ingestRequest(item, project)) });
-      assert.equal(response.status, 200, `ingest ${item.name}: ${await response.text()}`);
+      const value = ingestRequest(item, project);
+      const response = await fetch(`${chronicleBase}/api/ingest`, { method: 'POST', headers: { Accept: mediaType, 'Content-Type': mediaType, Authorization: `Bearer ${chronicleToken.token}` }, body: request.encode(value) });
+      assert.equal(response.status, 200, `ingest ${item.name}`);
+      assert.equal(response.headers.get('Content-Type'), mediaType);
+      assert.equal(receipt.decode(new Uint8Array(await response.arrayBuffer())).requestId, value.requestId);
     };
     for (const item of SESSIONS) await ingest(item, PROJECT);
     for (const item of OTHER_SESSIONS) await ingest(item, OTHER_PROJECT_PATH);

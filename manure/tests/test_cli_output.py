@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from current_fixture import ueba_reply
 from manure import current_protocol as p
 from test_cli_resume import run_cli
 from test_current_client import AID, CONTENT, ORIGIN, PASSWORD, TOKEN, CurrentTransport
@@ -66,8 +67,8 @@ class CliOutputTests(unittest.TestCase):
     def test_empty_list_and_pagination_are_explicit(self):
         cursor = 'opaque-cursor'
         def page(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
-            return 200, {}, p.dumps(p.ServerEnvelope(request.requestId,
+            request = p.decode_ueba(p.ClientEnvelope, body)
+            return ueba_reply(200, p.ServerEnvelope(request.requestId,
                 p.Result_Catalogue(p.CataloguePage([], cursor))))
         self.transport.override = page
         out = self.invoke('list', '--limit', '1')
@@ -95,8 +96,8 @@ class CliOutputTests(unittest.TestCase):
         artifact = p.Artifact(**{**original.__dict__, 'expiresAt': '2026-12-01T00:00:00Z',
             'tags': [], 'hostname': None, 'projectPath': None, 'contentUrl': ''})
         def info(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
-            return 200, {}, p.dumps(p.ServerEnvelope(request.requestId, p.Result_ArtifactInfo(artifact)))
+            request = p.decode_ueba(p.ClientEnvelope, body)
+            return ueba_reply(200, p.ServerEnvelope(request.requestId, p.Result_ArtifactInfo(artifact)))
         self.transport.override = info
         out = self.invoke('info', AID)
         self.assertIn('Expires: 2026-12-01T00:00:00Z', out)
@@ -114,8 +115,8 @@ class CliOutputTests(unittest.TestCase):
                 self.assertIn('Size: ' + expected + '\n', self.invoke('info', AID))
         artifact = self.transport.artifact()
         def page(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
-            return 200, {}, p.dumps(p.ServerEnvelope(request.requestId,
+            request = p.decode_ueba(p.ClientEnvelope, body)
+            return ueba_reply(200, p.ServerEnvelope(request.requestId,
                 p.Result_Catalogue(p.CataloguePage([artifact, artifact], None))))
         self.transport.override = page
         self.assertIn('2 artifacts', self.invoke('list'))
@@ -210,14 +211,14 @@ class CliOutputTests(unittest.TestCase):
     def test_search_catalogue_routes_the_shared_expression_and_pagination(self):
         cursor = 'catalogue-next'
         def page(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
+            request = p.decode_ueba(p.ClientEnvelope, body)
             self.assertIsInstance(request.command, p.Command_ListArtifacts)
             query = request.command.query
             self.assertEqual((query.query, query.limit, query.cursor), ('report.md', 2, 'previous'))
             self.assertEqual((query.sort, query.direction), (p.CatalogueSort.Name, p.SortDirection.Asc))
             self.assertEqual(query.tags, ['release'])
             self.assertEqual((query.hostname, query.projectPath), ('build-host', '/work/project'))
-            return 200, {}, p.dumps(p.ServerEnvelope(request.requestId,
+            return ueba_reply(200, p.ServerEnvelope(request.requestId,
                 p.Result_Catalogue(p.CataloguePage([self.transport.artifact()], cursor))))
         self.transport.override = page
         expression = 'report.md tag:release hostname:build-host project:/work/project sort:name direction:asc'
@@ -236,13 +237,13 @@ class CliOutputTests(unittest.TestCase):
                     [p.SearchEvidence(p.EvidenceField.ManifestPath, 'nested/report.md',
                         'report\ntext\x1b[31m', 0.125)], 0.25)], 2**63-1, scope, 1000, None, 0)
                 def reply(method, url, headers, body):
-                    request = p.decode(p.ClientEnvelope, p.loads(body))
+                    request = p.decode_ueba(p.ClientEnvelope, body)
                     self.assertIsInstance(request.command, p.Command_Search)
                     query = request.command.query
                     self.assertEqual((query.query, query.mode, query.limit),
                                      ('report', p.SearchMode(mode.capitalize()), 2))
                     self.assertEqual(query.filter.tags, ['release'])
-                    return 200, {}, p.dumps(p.ServerEnvelope(request.requestId, p.Result_SearchResults(page)))
+                    return ueba_reply(200, p.ServerEnvelope(request.requestId, p.Result_SearchResults(page)))
                 self.transport.override = reply
                 expression = 'mode:' + mode + ' report tag:release'
                 out = self.invoke('search', expression, '--limit', '2')
@@ -263,11 +264,11 @@ class CliOutputTests(unittest.TestCase):
         for expression in ['mode:catalogue report', 'mode:lexical report']:
             with self.subTest(expression=expression):
                 def reply(method, url, headers, body):
-                    request = p.decode(p.ClientEnvelope, p.loads(body))
+                    request = p.decode_ueba(p.ClientEnvelope, body)
                     result = (p.Result_Catalogue(p.CataloguePage([], None))
                               if isinstance(request.command, p.Command_ListArtifacts) else
                               p.Result_SearchResults(p.SearchPage([], 0, p.SearchCountScope.ExactMatches, None, None, 0)))
-                    return 200, {}, p.dumps(p.ServerEnvelope(request.requestId, result))
+                    return ueba_reply(200, p.ServerEnvelope(request.requestId, result))
                 self.transport.override = reply
                 out = self.invoke('search', expression)
                 self.assertIn('No artifacts found.' if expression == 'mode:catalogue report' else 'No search hits.', out)
@@ -308,9 +309,9 @@ class CliOutputTests(unittest.TestCase):
 
     def test_search_unavailable_is_an_error_not_a_catalogue_fallback(self):
         def failure(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
+            request = p.decode_ueba(p.ClientEnvelope, body)
             self.assertIsInstance(request.command, p.Command_Search)
-            return 503, {}, p.dumps(p.ServerEnvelope(request.requestId,
+            return ueba_reply(503, p.ServerEnvelope(request.requestId,
                 p.Result_Error(p.Failure(p.ErrorCode.SearchUnavailable, 'private-' + TOKEN, None))))
         self.transport.override = failure
         for suffix in [[], ['--json']]:
@@ -347,8 +348,8 @@ class CliOutputTests(unittest.TestCase):
 
     def test_errors_keep_exit_codes_stderr_and_empty_stdout_in_both_modes(self):
         def failure(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
-            return 401, {}, p.dumps(p.ServerEnvelope(request.requestId,
+            request = p.decode_ueba(p.ClientEnvelope, body)
+            return ueba_reply(401, p.ServerEnvelope(request.requestId,
                 p.Result_Error(p.Failure(p.ErrorCode.Unauthorized, 'canary-' + TOKEN, None))))
         self.transport.override = failure
         for suffix in [[], ['--json']]:

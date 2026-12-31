@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page, Route } from "playwright-core";
+import { failure, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { openWorld, type World } from "./harness.ts";
@@ -18,7 +19,6 @@ before(async () => { world = await openWorld(); });
 after(async () => { await world.close(); });
 
 const SAY = "**/api/v1/say";
-const failure = (code: string, message: string, reason: string | null) => JSON.stringify({ code, message, reason });
 
 /** Holds the page's `say` requests until `release`; they then reach the service. */
 async function holdSays(page: Page): Promise<() => void> {
@@ -285,7 +285,7 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
     await composer(page).getByRole("button", { name: "Choose the room: everyone in x-room" }).click();
     same(await text(composer(page).locator(".to-chips")), "Room: everyone in x-room", "the room, chosen explicitly");
     // Refusals the page itself prevents, answered by the server: by code first, then reason; else the server's message.
-    const answered: Array<[number, string, Record<string, string>, string]> = [
+    const answered: Array<[number, Buffer, Record<string, string>, string]> = [
       [413, failure("too-large", "body too large", null), {}, "Too large: 5 bytes; a message may have at most 8,192 bytes."],
       [400, failure("invalid", "a reply to a direct message can only be addressed to its participants", "reply-audience"), {}, "a reply to a direct message can only be addressed to its participants"],
       [409, failure("conflict", "a refusal this page does not know", "a-reason-of-tomorrow"), {}, "a refusal this page does not know"],
@@ -293,7 +293,7 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
       [429, failure("rate-limited", "too many posts", null), { "Retry-After": "34" }, "Rate limit: 20 messages per minute. You can send again in 34 s."],
     ];
     for (const [status, body, headers, words] of answered) {
-      await page.route(SAY, (route) => route.fulfill({ status, contentType: "application/json", headers, body }));
+      await page.route(SAY, (route) => route.fulfill({ status, contentType: UEBA_MEDIA_TYPE, headers, body }));
       await write(page, "small");
       await shows(composerError(page), words, `the words of ${status}`);
       same(await textArea(page).inputValue(), "small", "the text came back");
@@ -319,7 +319,7 @@ test("rate-limited for every trigger: during Retry-After, Retry of a message not
     await write(page, "not confirmed first");
     await pendingIn(page, "uncertain").waitFor();
     await page.unroute(SAY);
-    await page.route(SAY, (route) => route.fulfill({ status: 429, contentType: "application/json", headers: { "Retry-After": "20" }, body: failure("rate-limited", "too many posts", null) }));
+    await page.route(SAY, (route) => route.fulfill({ status: 429, contentType: UEBA_MEDIA_TYPE, headers: { "Retry-After": "20" }, body: failure("rate-limited", "too many posts", null) }));
     await write(page, "then refused");
     await composerError(page).waitFor();
     const retry = pendingIn(page, "uncertain").getByRole("button", { name: /^Retry/ });
@@ -386,10 +386,10 @@ test("invalid-response: a say answered with a body that is not its result, or a 
   await world.join("alice", "askew-room");
   await scene(world, "alice", "#/room/askew-room", async ({ page }) => {
     await composer(page).waitFor();
-    const bodies: Array<[number, string]> = [[200, JSON.stringify({ seq: "not a number" })], [409, JSON.stringify({ code: "conflict", message: "no reason member" })]];
+    const bodies: Array<[number, Buffer]> = [[200, Buffer.of(0, 1)], [409, failure("conflict", "no reason member").subarray(0, -1)]];
     for (const [index, [status, body]] of bodies.entries()) {
       // The service acts on the request; its answer is replaced by one of the wrong shape.
-      await page.route(SAY, async (route) => { await route.fetch(); await route.fulfill({ status, contentType: "application/json", body }); });
+      await page.route(SAY, async (route) => { await route.fetch(); await route.fulfill({ status, contentType: UEBA_MEDIA_TYPE, body }); });
       await write(page, `askew ${index}`);
       const uncertain = pendingIn(page, "uncertain");
       await uncertain.waitFor();
@@ -402,7 +402,7 @@ test("invalid-response: a say answered with a body that is not its result, or a 
       same(new Set(says(world, "alice", "askew-room").slice(index * 2).map((request) => request.requestId)).size, 1, "the retry with the same request id");
     }
     // A join answered with a body of the wrong shape: no answer the page can read, never a refusal.
-    await page.route("**/api/v1/join", (route) => route.fulfill({ status: 200, contentType: "application/json", body: "{}" }));
+    await page.route("**/api/v1/join", (route) => route.fulfill({ status: 200, contentType: UEBA_MEDIA_TYPE, body: Buffer.of(0) }));
     await page.evaluate(() => { location.hash = "#/rooms"; });
     const form = page.getByRole("form", { name: "Join or create a room" });
     await fillIn(form.getByLabel("Room id"), "askew-join");

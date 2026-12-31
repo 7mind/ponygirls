@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {NetworkFailure, NetworkFailure_JsonCodec} from './NetworkFailure.js'
-import {NetworkState, NetworkState_JsonCodec} from './NetworkState.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {NetworkFailure, NetworkFailure_JsonCodec, NetworkFailure_UEBACodec} from './NetworkFailure.js'
+import {NetworkState, NetworkState_JsonCodec, NetworkState_UEBACodec} from './NetworkState.js'
 
 export class NetworkStatus implements BaboonGeneratedLatest {
     private readonly _state: NetworkState;
@@ -83,6 +83,9 @@ export class NetworkStatus implements BaboonGeneratedLatest {
     public static jsonCodec(): NetworkStatus_JsonCodec {
         return NetworkStatus_JsonCodec.instance
     }
+    public static binCodec(): NetworkStatus_UEBACodec {
+        return NetworkStatus_UEBACodec.instance
+    }
 }
 
 export class NetworkStatus_JsonCodec {
@@ -128,5 +131,124 @@ export class NetworkStatus_JsonCodec {
     public static lazyInstance = new Lazy(() => new NetworkStatus_JsonCodec())
     public static get instance(): NetworkStatus_JsonCodec {
         return NetworkStatus_JsonCodec.lazyInstance.value
+    }
+}
+
+export class NetworkStatus_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: NetworkStatus, writer: BaboonBinWriter): void {
+        if (this !== NetworkStatus_UEBACodec.lazyInstance.value) {
+            NetworkStatus_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                NetworkState_UEBACodec.instance.encode(ctx, value.state, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.url);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.failure === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                NetworkFailure_UEBACodec.instance.encode(ctx, value.failure, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!([2, 1].includes(length))) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.detail === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.detail);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            NetworkState_UEBACodec.instance.encode(ctx, value.state, writer);
+            BinTools.writeString(writer, value.url);
+            if (value.failure === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                NetworkFailure_UEBACodec.instance.encode(ctx, value.failure, writer);
+            }
+            if (value.detail === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.detail);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): NetworkStatus {
+        if (this !== NetworkStatus_UEBACodec .lazyInstance.value) {
+            return NetworkStatus_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const state = NetworkState_UEBACodec.instance.decode(ctx, reader);
+        const url = BinTools.readString(reader);
+        const failure = (!BinTools.readBool(reader) ? undefined : NetworkFailure_UEBACodec.instance.decode(ctx, reader));
+        const detail = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        return new NetworkStatus(
+            state,
+            url,
+            failure,
+            detail,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return NetworkStatus_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return NetworkStatus_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#NetworkStatus'
+    public baboonTypeIdentifier() {
+        return NetworkStatus_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new NetworkStatus_UEBACodec())
+    public static get instance(): NetworkStatus_UEBACodec {
+        return NetworkStatus_UEBACodec.lazyInstance.value
     }
 }

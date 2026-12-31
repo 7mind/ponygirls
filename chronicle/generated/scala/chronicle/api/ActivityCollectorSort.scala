@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package chronicle.api {
   sealed trait ActivityCollectorSort
@@ -115,5 +115,89 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ActivityCollectorSort]] = Lazy(ActivityCollectorSort_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ActivityCollectorSort]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ActivityCollectorSort] = LazyInstance.value
+  }
+  
+  
+  object ActivityCollectorSort_UEBACodec extends BaboonBinCodec.Base[ActivityCollectorSort, BaboonBinCodec[ActivityCollectorSort]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ActivityCollectorSort): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ActivityCollectorSort.CollectorId => writer.writeByte(0)
+        case ActivityCollectorSort.Phase => writer.writeByte(1)
+        case ActivityCollectorSort.Freshness => writer.writeByte(2)
+        case ActivityCollectorSort.ReceivedAt => writer.writeByte(3)
+        case ActivityCollectorSort.ArchiveHeads => writer.writeByte(4)
+        case ActivityCollectorSort.HeadsWithoutTargetJob => writer.writeByte(5)
+        case ActivityCollectorSort.CurrentTotal => writer.writeByte(6)
+        case ActivityCollectorSort.CurrentQueued => writer.writeByte(7)
+        case ActivityCollectorSort.CurrentRunning => writer.writeByte(8)
+        case ActivityCollectorSort.CurrentFailed => writer.writeByte(9)
+        case ActivityCollectorSort.CurrentComplete => writer.writeByte(10)
+        case ActivityCollectorSort.CurrentActiveRunning => writer.writeByte(11)
+        case ActivityCollectorSort.CurrentExpiredRunning => writer.writeByte(12)
+        case ActivityCollectorSort.CurrentUnleasedRunning => writer.writeByte(13)
+        case ActivityCollectorSort.HistoricalTotal => writer.writeByte(14)
+        case ActivityCollectorSort.HistoricalQueued => writer.writeByte(15)
+        case ActivityCollectorSort.HistoricalRunning => writer.writeByte(16)
+        case ActivityCollectorSort.HistoricalFailed => writer.writeByte(17)
+        case ActivityCollectorSort.HistoricalComplete => writer.writeByte(18)
+        case ActivityCollectorSort.HistoricalActiveRunning => writer.writeByte(19)
+        case ActivityCollectorSort.HistoricalExpiredRunning => writer.writeByte(20)
+        case ActivityCollectorSort.HistoricalUnleasedRunning => writer.writeByte(21)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ActivityCollectorSort] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ActivityCollectorSort.CollectorId)
+        case 1 => Right(ActivityCollectorSort.Phase)
+        case 2 => Right(ActivityCollectorSort.Freshness)
+        case 3 => Right(ActivityCollectorSort.ReceivedAt)
+        case 4 => Right(ActivityCollectorSort.ArchiveHeads)
+        case 5 => Right(ActivityCollectorSort.HeadsWithoutTargetJob)
+        case 6 => Right(ActivityCollectorSort.CurrentTotal)
+        case 7 => Right(ActivityCollectorSort.CurrentQueued)
+        case 8 => Right(ActivityCollectorSort.CurrentRunning)
+        case 9 => Right(ActivityCollectorSort.CurrentFailed)
+        case 10 => Right(ActivityCollectorSort.CurrentComplete)
+        case 11 => Right(ActivityCollectorSort.CurrentActiveRunning)
+        case 12 => Right(ActivityCollectorSort.CurrentExpiredRunning)
+        case 13 => Right(ActivityCollectorSort.CurrentUnleasedRunning)
+        case 14 => Right(ActivityCollectorSort.HistoricalTotal)
+        case 15 => Right(ActivityCollectorSort.HistoricalQueued)
+        case 16 => Right(ActivityCollectorSort.HistoricalRunning)
+        case 17 => Right(ActivityCollectorSort.HistoricalFailed)
+        case 18 => Right(ActivityCollectorSort.HistoricalComplete)
+        case 19 => Right(ActivityCollectorSort.HistoricalActiveRunning)
+        case 20 => Right(ActivityCollectorSort.HistoricalExpiredRunning)
+        case 21 => Right(ActivityCollectorSort.HistoricalUnleasedRunning)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ActivityCollectorSort: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.9.0"
+    
+    def baboonDomainIdentifier: String = "chronicle.api"
+    
+    def baboonTypeIdentifier: String = "chronicle.api/:#ActivityCollectorSort"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ActivityCollectorSort]] = Lazy(ActivityCollectorSort_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ActivityCollectorSort]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ActivityCollectorSort] = LazyInstance.value
   }
 }

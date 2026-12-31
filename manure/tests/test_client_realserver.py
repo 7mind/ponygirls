@@ -11,6 +11,7 @@ this live-service matrix (cookies, grants, pagination, TTL, stdio).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import tempfile
@@ -39,7 +40,16 @@ def _make_server(tmp: str):
 
 
 def _content_payload(command):
-    return cp.dumps(cp.ContentEnvelope(uuid4(),cp.API_VERSION,command))
+    return cp.encode_ueba(cp.ContentEnvelope(uuid4(), cp.API_VERSION, command))
+
+
+def _post_content(connection, payload, origin):
+    connection.request('POST', '/__manure/current', body=payload,
+                       headers={'Accept': cp.UEBA_MEDIA_TYPE, 'Content-Type': cp.UEBA_MEDIA_TYPE,
+                                'Origin': origin, 'Content-Length': str(len(payload))})
+    response = connection.getresponse()
+    assert response.getheader('Content-Type') == cp.UEBA_MEDIA_TYPE
+    return response
 
 
 class _LocalhostResolver:
@@ -73,6 +83,38 @@ class _LocalhostResolver:
 
 
 class TestRealServer(unittest.TestCase):
+    def test_legacy_requests_are_refused_before_delete_or_chunk_commit(self):
+        from manure.client import ManureClient
+        with tempfile.TemporaryDirectory() as td:
+            server, token = _make_server(td)
+            try:
+                c = ManureClient(server.effective_api_origin, token=token, cache_dir=Path(td) / 'cache')
+                chunk = b'\x00\xffunchanged bytes'
+                digest = hashlib.sha256(chunk).hexdigest()
+                artifact = c.init_upload('pending', 'file', 'internal', [
+                    {'path': 'f', 'kind': 'file', 'size': len(chunk), 'sha256': digest}])['artifact_id']
+                old = cp.dumps(cp.ClientEnvelope(uuid4(), cp.API_VERSION, cp.Command_DeleteArtifact(artifact)))
+                for method, path, body, headers, expected in [
+                    ('POST', '/api/current', old, {'Content-Type': 'application/json'}, 406),
+                    ('POST', '/api/current', old, {'Accept': cp.UEBA_MEDIA_TYPE, 'Content-Type': 'application/json'}, 415),
+                    ('PUT', f'/api/current/artifacts/{artifact}/chunks?path=f&offset=0', chunk,
+                     {'Content-Type': 'application/octet-stream', 'X-Chunk-Sha256': digest}, 406),
+                ]:
+                    with self.subTest(method=method, status=expected):
+                        connection = http.client.HTTPConnection('127.0.0.1', server.bound_port, timeout=10)
+                        try:
+                            connection.request(method, path, body, {'Authorization': 'Bearer ' + token, **headers})
+                            response = connection.getresponse()
+                            self.assertEqual((response.status, response.read()), (expected, b''))
+                            self.assertIn('no-store', response.getheader('Cache-Control', ''))
+                        finally:
+                            connection.close()
+                self.assertEqual(c.get_upload_status(artifact)['files'][0]['received_bytes'], 0)
+                self.assertEqual(c.put_chunk(artifact, 'f', 0, chunk)['received_bytes'], len(chunk))
+                self.assertEqual(c.publish(artifact)['state'], 'ready')
+            finally:
+                server.close()
+
     def test_mcp_search_expression_catalogue_and_lexical_path_real_server(self):
         from manure.client import ManureClient
         from test_mcp_protocol import run_mcp_exchange
@@ -254,11 +296,7 @@ class TestRealServer(unittest.TestCase):
                 with _LocalhostResolver():
                     conn = _hc.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
                     payload = _content_payload(cp.ContentCommand_RedeemGrant(grant["grant"]))
-                    conn.request("POST", "/__manure/current", body=payload,
-                                 headers={"Content-Type": "application/json",
-                                          "Origin": base,
-                                          "Content-Length": str(len(payload))})
-                    resp = conn.getresponse()
+                    resp = _post_content(conn, payload, base)
                     self.assertEqual(resp.status, 200, msg=resp.read()[:200])
                     cookie = resp.getheader("Set-Cookie")
                     self.assertIsNotNone(cookie)
@@ -267,11 +305,7 @@ class TestRealServer(unittest.TestCase):
                     # Wrong grant value is isolated.
                     conn2 = _hc.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
                     bad = _content_payload(cp.ContentCommand_RedeemGrant("bogus-grant-value"))
-                    conn2.request("POST", "/__manure/current", body=bad,
-                                  headers={"Content-Type": "application/json",
-                                           "Origin": base,
-                                           "Content-Length": str(len(bad))})
-                    resp2 = conn2.getresponse()
+                    resp2 = _post_content(conn2, bad, base)
                     self.assertEqual(resp2.status, 403)
                     resp2.read()
                     conn2.close()
@@ -514,11 +548,7 @@ class TestRealServer(unittest.TestCase):
                 with _LocalhostResolver():
                     conn = _hc.HTTPConnection(parsedA.hostname, parsedA.port, timeout=30)
                     payload = _content_payload(cp.ContentCommand_RedeemGrant(gA["grant"]))
-                    conn.request("POST", "/__manure/current", body=payload,
-                                 headers={"Content-Type": "application/json",
-                                          "Origin": base,
-                                          "Content-Length": str(len(payload))})
-                    resp = conn.getresponse()
+                    resp = _post_content(conn, payload, base)
                     self.assertEqual(resp.status, 200)
                     cookieA = resp.getheader("Set-Cookie")
                     self.assertIsNotNone(cookieA)
@@ -571,11 +601,7 @@ class TestRealServer(unittest.TestCase):
                 with _LocalhostResolver():
                     conn = _hc.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
                     payload = _content_payload(cp.ContentCommand_Unlock(old_pw))
-                    conn.request("POST", "/__manure/current", body=payload,
-                                 headers={"Content-Type": "application/json",
-                                          "Origin": cog,
-                                          "Content-Length": str(len(payload))})
-                    resp = conn.getresponse()
+                    resp = _post_content(conn, payload, cog)
                     self.assertEqual(resp.status, 200)
                     old_cookie = resp.getheader("Set-Cookie")
                     self.assertIsNotNone(old_cookie)
@@ -608,11 +634,7 @@ class TestRealServer(unittest.TestCase):
                     # Old password revoked.
                     conn2 = _hc.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
                     payload_old = _content_payload(cp.ContentCommand_Unlock(old_pw))
-                    conn2.request("POST", "/__manure/current", body=payload_old,
-                                  headers={"Content-Type": "application/json",
-                                           "Origin": cog,
-                                           "Content-Length": str(len(payload_old))})
-                    resp2 = conn2.getresponse()
+                    resp2 = _post_content(conn2, payload_old, cog)
                     self.assertEqual(resp2.status, 401)
                     resp2.read()
                     conn2.close()
@@ -633,20 +655,12 @@ class TestRealServer(unittest.TestCase):
                 with _LocalhostResolver():
                     conn3 = _hc.HTTPConnection(parsedi.hostname, parsedi.port, timeout=30)
                     payi = _content_payload(cp.ContentCommand_RedeemGrant(gi["grant"]))
-                    conn3.request("POST", "/__manure/current", body=payi,
-                                  headers={"Content-Type": "application/json",
-                                           "Origin": base,
-                                           "Content-Length": str(len(payi))})
-                    resp3 = conn3.getresponse()
+                    resp3 = _post_content(conn3, payi, base)
                     self.assertEqual(resp3.status, 200)
                     resp3.read()
                     conn3.close()
                     conn4 = _hc.HTTPConnection(parsedi.hostname, parsedi.port, timeout=30)
-                    conn4.request("POST", "/__manure/current", body=payi,
-                                  headers={"Content-Type": "application/json",
-                                           "Origin": base,
-                                           "Content-Length": str(len(payi))})
-                    resp4 = conn4.getresponse()
+                    resp4 = _post_content(conn4, payi, base)
                     self.assertEqual(resp4.status, 403)
                     resp4.read()
                     conn4.close()

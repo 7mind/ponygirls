@@ -4,13 +4,13 @@ let
   hashes = import ./hashes.nix;
   accountWeb = lib.fileset.toSource {
     root = ../../../shared/account-web;
-    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
+    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account-ueba.js ../../../shared/account-web/account.css ];
   };
   # The dashboards' shared Models view, which the section Models of Activity mounts: its three files, served beside
   # the account module's. The dashboard's own bundle takes one constant of models-client.js (web/vite.config.ts).
   modelsWeb = lib.fileset.toSource {
     root = ../../../shared/models-web;
-    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models-ueba.js ../../../shared/models-web/models.css ];
   };
   uiWeb = callPackage ../ui-web.nix { };
 in
@@ -41,7 +41,7 @@ buildNpmPackage {
   checkPhase = ''
     runHook preCheck
     cd web
-    UI_WEB_ROOT=${uiWeb} npm test
+    ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm test
     cd ..
     runHook postCheck
   '';

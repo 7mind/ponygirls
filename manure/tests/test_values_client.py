@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from current_fixture import ueba_reply
 from manure import current_protocol as p
 from manure.client import JsonText, ManureClient, ManureError, ReusedConnectionClosed, dumps_json
 from test_cli_resume import run_cli
@@ -55,7 +56,7 @@ class ValuesTransport(CurrentTransport):
     def values_command(self, method, url, headers, body):
         if method != 'POST' or not url.endswith('/api/current'):
             return None
-        request = p.decode(p.ClientEnvelope, p.loads(body))
+        request = p.decode_ueba(p.ClientEnvelope, body)
         command = request.command
         self.sent.append(command)
         status = 200
@@ -81,7 +82,7 @@ class ValuesTransport(CurrentTransport):
             result = p.Result_EditHistory(p.EditPage(page, page[-1].revision if more else None))
         else:
             return None
-        return status, {}, p.dumps(p.ServerEnvelope(request.requestId, result))
+        return ueba_reply(status, p.ServerEnvelope(request.requestId, result))
 
 
 class ValuesClientTests(unittest.TestCase):
@@ -217,7 +218,7 @@ class ValuesClientTests(unittest.TestCase):
         closed = []
 
         def close_first(method, url, headers, body):
-            command = p.decode(p.ClientEnvelope, p.loads(body)).command
+            command = p.decode_ueba(p.ClientEnvelope, body).command
             if type(command) not in closed:
                 closed.append(type(command))
                 raise ReusedConnectionClosed()
@@ -238,8 +239,8 @@ class ValuesClientTests(unittest.TestCase):
         result = self.client.upload_path(source, 'public', fresh=True, editable=True)
         self.assertIs(result['editable'], True)
         self.assertTrue(self.transport.editable)
-        order = [('SetEditable' if b and b'"SetEditable"' in b else 'InitUpload' if b and b'"InitUpload"' in b else method)
-                 for method, _, _, b in self.transport.requests]
+        order = [p.decode_ueba(p.ClientEnvelope, body).command._variant if method == 'POST' else method
+                 for method, _, _, body in self.transport.requests]
         self.assertEqual(order[:3], ['InitUpload', 'SetEditable', 'PUT'])
         self.assertEqual(sum(isinstance(command, p.Command_SetEditable) for command in self.transport.sent), 1)
 

@@ -85,7 +85,7 @@ abstract class DeclaredIdsContract(leg: StorageLeg) extends ChatSuite {
       _ = assertEquals((ids("bob"), ids("newcomer")), (false, false))
       old <- routes.get("/api/v1/whoami", Some(Accounts.Bob))
       renewed <- routes.get("/api/v1/whoami", Some(fresh))
-      _ = assertEquals((old.status, renewed.status, renewed.as(blabber.api.Identity.codecJson).displayName), (401, 200, "Robert"))
+      _ = assertEquals((old.status, renewed.status, renewed.as(blabber.api.Identity.codecUeba).displayName), (401, 200, "Robert"))
     } yield ()
   }
 

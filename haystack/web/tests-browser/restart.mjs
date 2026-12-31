@@ -11,8 +11,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { writePasswordHash } from "./credentials.mjs";
-import { Failure } from "../../generated/typescript/haystack/api/Failure.ts";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { Failure, SearchRequest, SearchSort } from "../../generated/typescript/haystack/api/index.ts";
+import { BaboonCodecContext, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { decodeAccountResponse } from "./wire.mjs";
 import { readProxyConfig, validateProxyConfig } from "./proxy-config.mjs";
 import { freePort, ownedDatabase, configFor, atomicConfig, startServer, assertPortAvailable } from "./native.mjs";
 
@@ -134,7 +135,10 @@ try {
     if (diagnostic.responses.length < 200) {
       const entry = { path: new URL(response.url()).pathname, status: response.status(), contentType: response.headers()["content-type"] };
       diagnostic.responses.push(entry);
-      if (entry.path === "/api/account/v1/login" && entry.status >= 400) try { entry.code = (await response.json()).error.code; } catch { entry.code = "not-account-json-failure"; }
+      if (entry.path === "/api/account/v1/login" && entry.status >= 400 && entry.contentType === UEBA_MEDIA_TYPE) {
+        try { entry.code = decodeAccountResponse("POST", entry.path, entry.status, await response.body()).error.code; }
+        catch { entry.code = "not-account-failure"; }
+      }
     }
   });
   page.on("pageerror", (error) => { if (diagnostic.pageErrors.length < 20) diagnostic.pageErrors.push(error.message); });
@@ -161,15 +165,20 @@ try {
   await stop(backend);
   assert.equal(backend.exitCode, 0, "backend shutdown must be clean");
   const shell = await ctx.request.get(base);
-  const who = await ctx.request.get(`${base}/api/v1/whoami`);
+  const who = await ctx.request.get(`${base}/api/v1/whoami`, { headers: { Accept: UEBA_MEDIA_TYPE } });
   console.log(`Backend stopped: shell ${shell.status()}, API ${who.status()}`);
   assert.equal(shell.status(), 200, "UI shell must survive a stopped backend");
   for (const [method, endpoint] of [["get", "/api/v1/whoami"], ["post", "/api/v1/search"], ["post", "/mcp"], ["post", "/mcp/"]]) {
-    const response = await ctx.request[method](`${base}${endpoint}`, { data: {} });
+    const mcp = endpoint.startsWith("/mcp");
+    const response = await ctx.request[method](`${base}${endpoint}`, mcp ? { data: {} } : method === "get" ? { headers: { Accept: UEBA_MEDIA_TYPE } } : {
+      headers: { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE },
+      data: Buffer.from(encodeUeba(SearchRequest.binCodec(), new SearchRequest("", undefined, 20, undefined, new SearchSort("key", "asc")))),
+    });
     assert.equal(response.status(), 503, `${endpoint} must report service unavailable`);
     assert.equal(response.headers()["cache-control"], "no-store");
     assert.equal(response.headers()["set-cookie"], undefined);
-    assert.equal(Failure.jsonCodec().decode(BaboonCodecContext.Default, await response.json()).code, "unavailable");
+    if (mcp) assert.equal(Failure.jsonCodec().decode(BaboonCodecContext.Default, await response.json()).code, "unavailable");
+    else assert.equal((await response.body()).byteLength, 0, "an offline proxy is not a service error DTO");
   }
   await page.reload();
   await page.getByRole("alert").filter({ hasText: "Server unreachable" }).waitFor();

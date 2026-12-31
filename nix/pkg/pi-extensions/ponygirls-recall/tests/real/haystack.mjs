@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { HAYSTACK } from '../../src/haystack.ts';
+import { codec, mediaType } from '../../../../../../scripts/ueba_fixture.mjs';
 import { HAYSTACK_CASES, verifyHaystack } from '../remote-cases.mjs';
 import { embeddingStub, finish, freePort, newToken, ownedDatabase, piSession, recordCases, scratch, serverExecutable, startServer, until, writeFixture, writePrivate } from './support.mjs';
 
@@ -53,10 +54,13 @@ try {
   const executable = serverExecutable('haystack');
   await startServer('the Haystack server', executable, ['serve', join(directory, 'config.json')], /^haystack: ready$/m);
 
-  const headers = { 'Content-Type': 'application/json', 'X-Haystack-Version': VERSION, Authorization: `Bearer ${token}` };
+  const headers = { Accept: mediaType, 'Content-Type': mediaType, 'X-Haystack-Version': VERSION, Authorization: `Bearer ${token}` };
+  const put = await codec('haystack', 'PutRequest'), result = await codec('haystack', 'PutResult');
   for (const [key, fields] of RECORDS) {
-    const response = await fetch(`${base}/api/v1/put`, { method: 'POST', headers, body: JSON.stringify({ key, document: { json: document(fields) }, expectedRevision: 0, requestId: requestId() }) });
-    assert.equal(response.status, 200, `put ${key}: ${await response.text()}`);
+    const response = await fetch(`${base}/api/v1/put`, { method: 'POST', headers, body: put.encode({ key, document: { json: document(fields) }, expectedRevision: 0, requestId: requestId() }) });
+    assert.equal(response.status, 200, `put ${key}`);
+    assert.equal(response.headers.get('Content-Type'), mediaType);
+    assert.equal(result.decode(new Uint8Array(await response.arrayBuffer())).key, key);
   }
 
   const session = await piSession({ prepare: agentDir => {

@@ -12,10 +12,12 @@ import org.typelevel.ci.CIString
 import java.util.UUID
 import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountEvent,AccountRejection,AccountReply,AccountRequest,ClientAddress,IndexingAccountEndpoint,ImperativeAccountApi}
 import ponygirls.auth.boundary.{CallbackQuery,FlowCookie}
-import ponygirls.auth.http4s.AccountReplies
+import ponygirls.auth.http4s.{AccountHttp,AccountReplies}
 import ponygirls.auth.sso.{SignInDispatch,SignInReturn,SignInStart}
-import ponygirls.runtime.CheckedIO
-import ponygirls.retrieval.{ModelsPlane,ModelsPlaneSettings}
+import ponygirls.runtime.{CheckedIO,UebaHttp}
+import baboon.runtime.shared.BaboonBinCodec
+import scodec.bits.ByteVector
+import ponygirls.retrieval.{ModelsHttp,ModelsPlane,ModelsPlaneSettings}
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
@@ -35,12 +37,28 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   }
   private def json(status: Status,j: io.circe.Json): Response[IO] = Response[IO](status).withEntity(j.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cache-Control"),"no-store"))
   private def sessionCookie(secret: String,maxAge: Long): ResponseCookie = ResponseCookie(config.sessionCookieName,secret,path=Some("/"),maxAge=Some(maxAge),secure=config.secureCookies,httpOnly=true,sameSite=Some(SameSite.Strict))
-  private def failure(d: DomainError): Response[IO] = {
-    val status = d.code match { case "unauthorized" | "totp-required" => Status.Unauthorized; case "forbidden" | "pending-approval" => Status.Forbidden; case "not-found" => Status.NotFound; case "conflict" | "base-mismatch" | "upload-busy" | "content-mismatch" | "upload-expired" => Status.Conflict; case "gone" => Status.Gone; case "too-large" | "record-too-large" => Status.PayloadTooLarge; case "range-not-satisfiable" => Status.RangeNotSatisfiable; case "rate-limited" => Status.TooManyRequests; case "unavailable" => Status.ServiceUnavailable; case _ => Status.BadRequest }
-    val r = json(status,Wire.encode(Failure.codecJson,Failure(d.code,d.detail)))
+  private type Refusal = (Status,Failure) => Response[IO]
+  private def binaryFailure(status: Status,value: Failure): Response[IO] = UebaHttp.response(status,Failure.codecUeba,value)
+  private def jsonFailure(status: Status,value: Failure): Response[IO] = json(status,Wire.encode(Failure.codecJson,value))
+  private def modelsFailure(status: Status,value: Failure): Response[IO] = UebaHttp.projected(status,Wire.encode(Failure.codecJson,value))
+  private def statusOf(code: String): Status = code match { case "unauthorized" | "totp-required" => Status.Unauthorized; case "forbidden" | "pending-approval" => Status.Forbidden; case "not-found" => Status.NotFound; case "conflict" | "base-mismatch" | "upload-busy" | "content-mismatch" | "upload-expired" => Status.Conflict; case "gone" => Status.Gone; case "too-large" | "record-too-large" => Status.PayloadTooLarge; case "range-not-satisfiable" => Status.RangeNotSatisfiable; case "rate-limited" => Status.TooManyRequests; case "unavailable" => Status.ServiceUnavailable; case _ => Status.BadRequest }
+  private def failure(d: DomainError,render: Refusal = binaryFailure): Response[IO] = {
+    val status = statusOf(d.code)
+    val r = render(status,Failure(d.code,d.detail))
     if(status==Status.Unauthorized) r.putHeaders(Header.Raw(CIString("WWW-Authenticate"),"Bearer realm=\"chronicle\"")) else r
   }
-  private def accountBoundary(r: Request[IO],mutating: Boolean): Unit = {
+  private def ok[A](codec: BaboonBinCodec[A],value: A): Response[IO] = UebaHttp.response(Status.Ok,codec,value)
+  /** Check negotiation before admitting an operation, including one with no request DTO. */
+  private def structured(r: Request[IO],body: Boolean = false,profile: Boolean = false)(io: => IO[Response[IO]]): IO[Response[IO]] = {
+    if(!UebaHttp.accepts(r)) IO.pure(UebaHttp.notAcceptable)
+    else if((body && !UebaHttp.hasBodyType(r)) || (!body && r.method==Method.POST && header(r,"Content-Type").nonEmpty)) IO.pure(UebaHttp.unsupportedMediaType)
+    else if(profile) handleBrowser(io,shared=false)
+    else handle(io)
+  }
+  /** No request DTO exists for an unknown route. Keep its typed 404 for an opted-in caller. */
+  private def missing(r: Request[IO],detail: String): IO[Response[IO]] =
+    IO(if(UebaHttp.accepts(r)) failure(DomainError("not-found",detail)) else UebaHttp.notAcceptable)
+  private def browserBoundary(r: Request[IO],mutating: Boolean): Unit = {
     noUrlSecrets(r)
     def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
     Check(count("Origin")<=1 && count("Host")==1 && count("Cookie")<=1,"forbidden","ambiguous browser credentials")
@@ -48,7 +66,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     Check(count("Authorization")==0,"forbidden","browser session required")
     origin(r,mutating)
     Check(hostOf(r,java.net.URI.create(config.allowedOrigin)),"forbidden","Host not allowed")
-    if(mutating) Check(count("Content-Type")==1 && r.contentType.exists(_.mediaType==MediaType.application.json),"invalid","Content-Type application/json required")
+  }
+  private def accountBoundary(r: Request[IO],mutating: Boolean): Unit = {
+    browserBoundary(r,mutating)
+    if(mutating) Check(UebaHttp.hasBodyType(r),"invalid","UEBA content type required")
   }
   /** Whether the request's one `Host` is the authority of `origin`: its host, and its port or the scheme's. */
   private def hostOf(r: Request[IO],origin: java.net.URI): Boolean = {
@@ -57,7 +78,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     host.exists(uri => uri.getHost!=null && uri.getRawUserInfo==null && Option(uri.getRawPath).forall(_.isEmpty) && uri.getRawQuery==null && uri.getRawFragment==null && uri.getHost.equalsIgnoreCase(origin.getHost) && port(uri)==port(origin))
   }
   private def profileSwitchBoundary(r: Request[IO],mutating: Boolean): Unit = {
-    accountBoundary(r,mutating)
+    browserBoundary(r,mutating)
     // A browser's ordinary same-origin GET fetch has no Origin header. Fetch Metadata still distinguishes
     // it from a request from a same-site sibling origin (which could carry the Strict cookie).
     val sites=r.headers.headers.filter(_.name==CIString("Sec-Fetch-Site")).map(_.value)
@@ -71,16 +92,28 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case List(Http.allAccountScopes) => true
     case _ => throw DomainError("invalid","invalid account scopes header")
   }
-  private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountJson.parseUtf8)
+  private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountHttp.decode(r,_))
   private def accountEmpty(j: io.circe.Json): Unit = Check(j.asObject.exists(_.isEmpty),"invalid","empty object required")
-  private def accountOk: Response[IO] = json(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
-  private def handleAccount(io: IO[Response[IO]]): IO[Response[IO]] = IO.defer(io).handleErrorWith {
-    case d: DomainError => IO.pure(json(failure(d).status,AccountJson.failure(d.code)))
-    case a: AccountFailure => IO.pure(json(failure(DomainError(a.code,"")).status,AccountJson.failure(a.code)))
-    case error if Http.tooLarge(error) => IO.pure(failure(Http.tooLargeFailure))
-    case error if Http.databaseUnavailable(error) => IO(logger.warn("account request refused: database unavailable")) *>
-      IO.pure(retryAfter(json(Status.ServiceUnavailable,AccountJson.failure("unavailable")),Http.unavailableRetryAfterSeconds))
-    case _ => IO(logger.error("account request failed")) *> IO.pure(json(Status.ServiceUnavailable,AccountJson.failure("unavailable")))
+  private def accountOk: Response[IO] = UebaHttp.projected(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
+  private def handleAccount(r: Request[IO],retryOnUnavailable: Boolean = false)(io: => IO[Response[IO]]): IO[Response[IO]] = AccountHttp.serve(r) {
+    val answered=handleBrowser(io,shared=true)
+    // Include a 503 raised outside the dispatcher (e.g. by the session lookup) before final delivery.
+    if(retryOnUnavailable) answered.map(AccountReplies.unavailableRetryAfter) else answered
+  }
+  private def handleBrowser(io: => IO[Response[IO]],shared: Boolean): IO[Response[IO]] = {
+    def refused(code: String): Response[IO] = {
+      val safe=AccountJson.code(code)
+      if(shared) UebaHttp.projected(statusOf(code),AccountJson.failure(code))
+      else binaryFailure(statusOf(code),Failure(safe,safe.replace('-',' ')))
+    }
+    IO.defer(io).handleErrorWith {
+      case d: DomainError => IO.pure(refused(d.code))
+      case a: AccountFailure => IO.pure(refused(a.code))
+      case error if Http.tooLarge(error) => IO.pure(if(shared) refused(Http.tooLargeFailure.code) else failure(Http.tooLargeFailure))
+      case error if Http.databaseUnavailable(error) => IO(logger.warn("account request refused: database unavailable")) *>
+        IO.pure(retryAfter(refused("unavailable"),Http.unavailableRetryAfterSeconds))
+      case _ => IO(logger.error("account request failed")) *> IO.pure(refused("unavailable"))
+    }
   }
   // The socket peer, or the right-most X-Forwarded-For element when that peer is the local reverse proxy.
   private def clientAddress(r: Request[IO]): String =
@@ -93,12 +126,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   }
   /** The `Set-Cookie` header that `addCookie` writes for the session cookie: the cookie's rendering. Chronicle keeps nothing
     * open for a session, so a replaced session ends nothing here. Uncancelable: a reply's events are logged all or none. */
-  private def accountReply(reply: AccountReply): CheckedIO[Nothing,Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,json,event => IO(audit(event)),
+  private def accountReply(reply: AccountReply): CheckedIO[Nothing,Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,UebaHttp.projected,event => IO(audit(event)),
     secret => Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString),IO.unit))).map(Right(_))
   /** The existing account boundary, then a shared dispatcher; logs audit events after its transaction commits. */
   private def accountOperation(r: Request[IO],plane: AccountPlane,strictRead: Boolean = false)(dispatch: AccountRequest => IO[AccountReply]): IO[Response[IO]] = {
     val mutating=r.method!=Method.GET
-    val answered=handleAccount {
+    handleAccount(r,retryOnUnavailable=true) {
       val body=IO(accountBoundary(r,mutating)).flatMap { _ =>
         if(mutating) accountBody(r).map(Some(_))
         else if(strictRead) r.body.take(1).compile.last.timeout(30.seconds).map { first =>
@@ -111,8 +144,6 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         (value,session) => BrowserAccessModule.checked(dispatch(AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),value,accountActors(r),session,presentedSession(r),clientAddress(r)))),
         accountReply).rethrow
     }
-    // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
-    answered.map(AccountReplies.unavailableRetryAfter)
   }
   // Provider sign-in (the shared account library's dispatcher, `plane.signIn`), under Chronicle's own boundaries.
   private val flowCookieName=config.sessionCookieName+FlowCookie.Suffix
@@ -122,16 +153,16 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * switched on, before the body is read; the body; then the request's `Origin` is the sign-in origin, or the start is
     * refused before the dispatcher counts it or seals a flow (the flow cookie is set for the host at which the
     * callback is accepted). No session is asked. The flow cookie is added beside what the reply sets. */
-  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r,retryOnUnavailable=true) {
     IO { accountBoundary(r,true); SignInDispatch.served(Some(access.settings),provider).getOrElse(throw DomainError("not-found","no such sign-in")) }.flatMap { served =>
       accountBody(r).flatMap { body =>
         Check(r.headers.headers.filter(_.name==CIString("Origin")).map(_.value)==List(served.signIn.origin.toString),"forbidden","Origin not allowed")
         plane.signIn.start(Some(access.settings),SignInStart(provider,Some(body),clientAddress(r))).flatMap { started =>
-          IO.uncancelable(_ => AccountReplies.signInStarted(started,json,event => IO(audit(event)),sessionHeader,IO.unit,value => flowCookie(Some(value))))
+          IO.uncancelable(_ => AccountReplies.signInStarted(started,UebaHttp.projected,event => IO(audit(event)),sessionHeader,IO.unit,value => flowCookie(Some(value))))
         }
       }
     }
-  }.map(AccountReplies.unavailableRetryAfter)
+  }
   /** `GET /sso/{provider}/callback`: a navigation that the provider's site started, so it is asked no proof of same
     * origin, no `Origin`, no custom header and no session; what stands in for them is the `state` bound to the sealed
     * flow cookie, which the dispatcher judges. The account boundary's rules without its query rule and its `Origin`
@@ -140,9 +171,9 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * on and the request's authority is the sign-in origin's; no `Authorization`; no body; at most one session cookie
     * and one flow cookie; the query (`CallbackQuery.parse`). Everything after that is the dispatcher's redirect, which
     * clears the flow cookie beside the session cookie it sets; a refusal of the boundary leaves the flow cookie.
-    * Every answer carries `Cache-Control: no-store` (`json`) and `Referrer-Policy: no-referrer`: the address holds
+    * Every answer carries `Cache-Control: no-store` (`UebaHttp.projected`) and `Referrer-Policy: no-referrer`: the address holds
     * the code. Chronicle keeps nothing open for a session, so a replaced session ends nothing here. */
-  private def signInReturn(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+  private def signInReturn(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r) {
     def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
     IO {
       Check(count("Origin")<=1 && count("Host")==1 && count("Cookie")<=1 && count("Sec-Fetch-Site")<=1,"forbidden","ambiguous browser credentials")
@@ -156,27 +187,27 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       val query=CallbackQuery.parse(r.uri.query.renderString)
       SignInReturn(provider,query.code,query.state,query.error,query.issuer,r.cookies.find(_.name==flowCookieName).map(_.content),presentedSession(r),clientAddress(r))
     }}.flatMap(presented => plane.signIn.complete(Some(access.settings),auth.imperative(access),presented)).flatMap { answer =>
-      IO.uncancelable(_ => AccountReplies.signInAnswer(answer,json,event => IO(audit(event)),sessionHeader,IO.unit,flowCookie(None)))
+      IO.uncancelable(_ => AccountReplies.signInAnswer(answer,UebaHttp.projected,event => IO(audit(event)),sessionHeader,IO.unit,flowCookie(None)))
     }
   }.map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
   private def signInResponse(refused: => Response[IO])(result: Either[java.time.Duration,Response[IO]]): Response[IO] =
     result.fold(wait => retryAfter(refused,Http.retryAfterSeconds(wait)),identity)
-  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount {
+  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount(r,retryOnUnavailable=true) {
     val address=clientAddress(r)
     IO(accountBoundary(r,true)) *> plane.browser.accountLogin(address,BrowserAccessModule.checked(accountBody(r)))(
       body => AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),Some(body),accountActors(r),None,presentedSession(r),address),
       body => IO(AccountJson.decodeLogin(body)).attemptNarrow[AccountFailure])(
       accountReply,{
-        case None => retryAfter(json(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds)
-        case Some((user,secret)) => json(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
-      }).rethrow.map(signInResponse(json(Status.TooManyRequests,AccountJson.failure("rate-limited"))))
-  }.map(AccountReplies.unavailableRetryAfter)
+        case None => retryAfter(UebaHttp.projected(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds)
+        case Some((user,secret)) => UebaHttp.projected(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+      }).rethrow.map(signInResponse(UebaHttp.projected(Status.TooManyRequests,AccountJson.failure("rate-limited"))))
+  }
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
     def render(result: Option[LegacyLogin]): Response[IO] = result match {
       case None => retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds)
       case Some(LoginOutcome.Established((response,secret))) =>
-        json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+        ok(LoginResponse.codecUeba,response).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       case Some(LoginOutcome.Rejected(reason,_)) =>
         val refused=failure(Auth.rejection(reason))
         reason match {
@@ -184,7 +215,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
           case _ => refused
         }
     }
-    val body=BrowserAccessModule.checked(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).map(raw => Wire.decode(LoginRequest.codecJson,Wire.parse(raw))))
+    val body=BrowserAccessModule.checked(boundedBytes(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).map(protocol.decode(LoginRequest.codecUeba,_)))
     plane.browser.legacyLogin(clientAddress(r),body,presentedSession(r))(render,event => IO(Right(audit(event))))
       .rethrow.map(signInResponse(rejected("rate-limited","too many login attempts")))
   }
@@ -205,6 +236,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       case r if plane.access.nonEmpty && relativeAccountPath(r).nonEmpty =>
         val access=plane.access.get
         accountOperation(r,plane)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
+      // A dashboard distinguishes an absent feature from an untrusted proxy response by its typed
+      // not-found. No dispatch, body read or credential lookup, even for an authenticated request.
+      case r if r.uri.path.renderString.startsWith("/api/account/") => AccountHttp.serve(r) {
+        val missing=UebaHttp.projected(Status.NotFound,AccountJson.failure("not-found"))
+        IO.pure(if(r.uri.path.renderString.endsWith("/callback")) missing.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")) else missing)
+      }
     }
   }
   /** The shared plane of the dashboard's Models view (`ModelsPlane`), where the wiring mounts the view. It is made
@@ -218,12 +255,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private lazy val modelsPlane: Option[ModelsPlane] = models match {
     case ModelsMount.Mounted(serving) => Some(serving.plane(ModelsPlaneSettings(
       authorized = request => IO.blocking { accountBoundary(request,false); auth.browser(cookie(request)); () },
-      respond = json,
+      respond = UebaHttp.projected,
       refused = {
-        case Http.modelsNotFound => failure(DomainError("not-found","no such models endpoint"))
-        case Http.modelsInvalid => failure(DomainError("invalid","query parameters are not supported"))
-        case Http.modelsUnavailable => unavailable
-        case _ => json(Status.InternalServerError,Wire.encode(Failure.codecJson,Failure("unavailable","request failed")))
+        case Http.modelsNotFound => failure(DomainError("not-found","no such models endpoint"),modelsFailure)
+        case Http.modelsInvalid => failure(DomainError("invalid","query parameters are not supported"),modelsFailure)
+        case Http.modelsUnavailable => unavailable(modelsFailure)
+        case _ => modelsFailure(Status.InternalServerError,Failure("unavailable","request failed"))
       },
       report = line => IO(logger.log(izumi.logstage.api.Log.Level.Error)(izumi.logstage.api.Log.Message.raw(line))))))
     case ModelsMount.Absent(_) => None
@@ -231,35 +268,35 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   /** A request under `/api/models/` of a server with the Models view: the plane's answer, and then the caller once
     * more. A session that ended while the readings were read is `unauthorized` whatever the plane answered, a refusal
     * of its own included; the answer sets no cookie. */
-  private def modelsAnswer(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handle {
-    plane.browser.modelsAnswer(ArchiveIO.checked(IO.defer(modelsPlane.get.routes(r))),cookie(r)).rethrow
+  private def modelsAnswer(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = ModelsHttp.serve(r) {
+    handle(plane.browser.modelsAnswer(ArchiveIO.checked(IO.defer(modelsPlane.get.routes(r))),cookie(r)).rethrow,modelsFailure)
   }
   private def declaredRoutes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = HttpRoutes.of[IO] {
     case r if Http.mounted(models) && r.uri.path.renderString.startsWith(Http.modelsSpace) => modelsAnswer(r,plane)
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => accountLogin(r,plane)
-    case r @ GET -> Root / "api" / "account" / "v1" => handleAccount { IO.blocking {
+    case r @ GET -> Root / "api" / "account" / "v1" => handleAccount(r) { IO.blocking {
       accountBoundary(r,false)
       val all=accountScopesAll(r)
       val secret=cookie(r)
       val (user,tokens)=auth.account(auth.browser(secret),all)
-      json(Status.Ok,AccountJson.account(user,tokens,Vector("Ingest","Read","Raw")++Option.when(all)(JobOperations.scope))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+      UebaHttp.projected(Status.Ok,AccountJson.account(user,tokens,Vector("Ingest","Read","Raw")++Option.when(all)(JobOperations.scope))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
     } }
-    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handleAccount(r) {
       IO(accountBoundary(r,true)) *> accountBody(r).flatMap { j => IO.blocking {
         accountEmpty(j)
         auth.accountLogout(auth.browser(cookie(r)),accountActors(r))
         accountOk.addCookie(sessionCookie("",0))
       }}
     }
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handleAccount(r) {
       IO { accountBoundary(r,true); accountScopesAll(r) }.flatMap(all => accountBody(r).flatMap { j => IO.blocking {
         val (name,scopes)=AccountJson.decodeIssue(j)
         val secret=cookie(r)
         val issued=auth.issueAccountToken(auth.browser(secret),name,scopes,accountActors(r),all)
-        json(Status.Ok,AccountJson.issued(issued)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+        UebaHttp.projected(Status.Ok,AccountJson.issued(issued)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       }})
     }
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handleAccount(r) {
       IO(accountBoundary(r,true)) *> accountBody(r).flatMap { j => IO.blocking {
         accountEmpty(j)
         val secret=cookie(r)
@@ -267,57 +304,62 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         accountOk.addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       }}
     }
-    case r @ GET -> Root / "api" / "indexing" / "v1" / "progress" => handleAccount { IO.blocking {
+    case r @ GET -> Root / "api" / "indexing" / "v1" / "progress" => structured(r,profile=true) { IO.blocking {
       profileSwitchBoundary(r,false)
-      val identity=auth.browser(cookie(r))
-      archive.indexingProgress(identity.user.id) match {
-        case Some(payload) => json(Status.Ok,payload)
-        case None => json(Status.NotFound,io.circe.Json.obj("error"->io.circe.Json.fromString("indexing-progress-unavailable")))
+      val owner=auth.browser(cookie(r))
+      archive.indexingProgress(owner.user.id) match {
+        case Some(payload) => ok(IndexingProgress.codecUeba,IndexingProgress.codecJson.decode(Wire.ctx,payload).fold(_ => throw DomainError("unavailable","invalid progress"),identity))
+        case None => binaryFailure(Status.NotFound,Failure("indexing-progress-unavailable","indexing progress unavailable"))
       }
     } }
-    case r @ GET -> Root / "api" / "maintenance" / "v1" / "profile-switch" => handleAccount { IO.blocking {
+    case r @ GET -> Root / "api" / "maintenance" / "v1" / "profile-switch" => structured(r,profile=true) { IO.blocking {
       profileSwitchBoundary(r,false)
-      json(Status.Ok,auth.previewOwnerProfileSwitch(auth.browser(cookie(r))).json)
+      ok(ProfileSwitchPreview.codecUeba,auth.previewOwnerProfileSwitch(auth.browser(cookie(r))).response)
     } }
-    case r @ POST -> Root / "api" / "maintenance" / "v1" / "profile-switch" => handleAccount {
+    case r @ POST -> Root / "api" / "maintenance" / "v1" / "profile-switch" => structured(r,body=true,profile=true) {
       IO(profileSwitchBoundary(r,true)).flatMap(_ => boundedBytes(r,math.min(config.maxBodyBytes,OwnerProfileSwitch.maxBodyBytes))).flatMap { bytes => IO.blocking {
-        val request=OwnerProfileSwitch.decode(AccountJson.parseUtf8(bytes))
+        val request=OwnerProfileSwitch.decode(protocol.decode(ProfileSwitchRequest.codecUeba,bytes))
         auth.applyOwnerProfileSwitch(auth.browser(cookie(r)),request,accountActors(r))
-        json(Status.Ok,request.success)
+        ok(ProfileSwitchReceipt.codecUeba,request.success)
       }}
     }
     // Public. The body stays the generated VersionInfo; the header names the Archive reader the process serves (`search.index`), on this answer only.
-    case r @ GET -> Root / "api" / "versions" => IO(json(Status.Ok,Wire.encode(VersionInfo.codecJson,Wire.versions)).putHeaders(Header.Raw(CIString(Http.archiveReaderHeader),Http.archiveReader(config.search))))
+    case r @ GET -> Root / "api" / "versions" => structured(r) { IO(ok(VersionInfo.codecUeba,Wire.versions).putHeaders(Header.Raw(CIString(Http.archiveReaderHeader),Http.archiveReader(config.search)))) }
     // Every 503 of the sign-in carries Retry-After.
-    case r @ POST -> Root / "api" / "login" => handle {
+    case r @ POST -> Root / "api" / "login" => structured(r,body=true) {
       IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> legacyLogin(r,plane)
     }.map(AccountReplies.unavailableRetryAfter)
-    case r @ POST -> Root / "api" / "session" / "refresh" => handle { IO.blocking {
-      noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only")
+    case r @ POST -> Root / "api" / "session" / "refresh" => structured(r) { browserPost(r) *> IO.blocking {
       val secret=cookie(r)
       val user=auth.refreshBrowser(secret)
-      json(Status.Ok,Wire.encode(UserInfo.codecJson,user)).putHeaders(Header.Raw(CIString(Http.sessionTtlHeader),PersistentCookie.maxAgeSeconds.toString)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+      ok(UserInfo.codecUeba,user).putHeaders(Header.Raw(CIString(Http.sessionTtlHeader),PersistentCookie.maxAgeSeconds.toString)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
     } }
-    case r @ POST -> Root / "api" / "logout" => handle { IO.blocking { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only"); val i = auth.browser(cookie(r)); auth.logout(i); json(Status.Ok,io.circe.Json.obj()).addCookie(sessionCookie("",0)) } }
-    case r @ POST -> Root / "api" / "ingest" => handle {
-      // A snapshot can be hundreds of megabytes: even its text decoding stays off the compute pool.
-      IO.blocking { noUrlSecrets(r); origin(r,false); val i = bearer(r); i.requireScope(Scope.Ingest); i }.flatMap(i => snapshots.ingest(r.contentLength)(boundedBytes(r,config.maxBodyBytes).flatMap(bytes => IO.blocking(Wire.decode(IngestRequest.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))).flatMap(request => written(archive.ingest(i.user.id,request)))))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
+    case r @ POST -> Root / "api" / "logout" => structured(r) { browserPost(r) *> IO.blocking {
+      auth.logout(auth.browser(cookie(r)))
+      ok(LogoutAck.codecUeba,LogoutAck()).addCookie(sessionCookie("",0))
+    } }
+    case r @ POST -> Root / "api" / "ingest" => structured(r,body=true) {
+      // A snapshot can be hundreds of megabytes: even its decoding stays off the compute pool.
+      ingestBearer(r).flatMap { i => snapshots.ingest(r.contentLength) {
+        boundedBytes(r,config.maxBodyBytes).flatMap(bytes => IO.blocking(protocol.decode(IngestRequest.codecUeba,bytes)))
+          .flatMap(request => written(archive.ingest(i.user.id,request)))
+      }}.map(ok(IngestReceipt.codecUeba,_))
     }
-    case r @ GET -> Root / "api" / "ingest" / "uploads" => handle {
+    case r @ GET -> Root / "api" / "ingest" / "uploads" => structured(r) {
       // The capability probe: a server without the upload API answers this path 404 without a Failure body.
-      ingestBearer(r).flatMap(_ => boundedBytes(r,0)).map(_ => json(Status.Ok,Wire.encode(UploadLimits.codecJson,uploads.limits)))
+      ingestBearer(r).flatMap(_ => boundedBytes(r,0)).map(_ => ok(UploadLimits.codecUeba,uploads.limits))
     }
-    case r @ POST -> Root / "api" / "ingest" / "uploads" => handle {
-      ingestBearer(r).flatMap(i => boundedBody(r,math.min(config.maxBodyBytes,UploadPolicy.maxOpenBytes)).flatMap(raw => IO.blocking(Wire.decode(UploadOpen.codecJson,Wire.parse(raw))).flatMap(open => written(uploads.open(i.user.id,open)))))
-        .map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+    case r @ POST -> Root / "api" / "ingest" / "uploads" => structured(r,body=true) {
+      ingestBearer(r).flatMap(i => boundedBytes(r,math.min(config.maxBodyBytes,UploadPolicy.maxOpenBytes)).flatMap(bytes => IO.blocking(protocol.decode(UploadOpen.codecUeba,bytes)).flatMap(open => written(uploads.open(i.user.id,open)))))
+        .map(ok(UploadState.codecUeba,_))
     }
-    case r @ GET -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.status(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+    case r @ GET -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) => structured(r) {
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.status(i.user.id,id)))).map(ok(UploadState.codecUeba,_))
     }
-    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "parts" => handle {
+    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "parts" => structured(r,body=true) {
       ingestBearer(r).flatMap { i =>
         def accept(maximum: Int): IO[UploadState] = boundedBytes(r,maximum).flatMap { bytes =>
-          IO.blocking(Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))).flatMap(part => written(uploads.appendPart(i.user.id,id,part,bytes.length.toLong)))
+          IO.blocking(protocol.decode(UploadPart.codecUeba,bytes)).flatMap(part => written(uploads.appendPart(i.user.id,id,part,bytes.length.toLong)))
         }
         r.contentLength.filter(_>UploadPolicy.maxPartBytes) match {
           // A large part (one record) announces its length and is admitted like a large ingest before its body is read.
@@ -326,17 +368,17 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
             snapshots.ingest(Some(announced))(accept(announced.toInt))
           case None => accept(UploadPolicy.maxPartBytes)
         }
-      }.map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+      }.map(ok(UploadState.codecUeba,_))
     }
-    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "commit" => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.commit(i.user.id,id)))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
+    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "commit" => structured(r) {
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.commit(i.user.id,id)))).map(ok(IngestReceipt.codecUeba,_))
     }
-    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "abort" => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.abort(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+    case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "abort" => structured(r) {
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.abort(i.user.id,id)))).map(ok(UploadState.codecUeba,_))
     }
     // Every other request under the upload API is answered with a Failure body, so that clients never mistake it for a
     // server without the API.
-    case r if r.uri.path.renderString=="/api/ingest/uploads" || r.uri.path.renderString.startsWith("/api/ingest/uploads/") => handle(IO.raiseError[Response[IO]](DomainError("not-found","no such upload endpoint")))
+    case r if r.uri.path.renderString=="/api/ingest/uploads" || r.uri.path.renderString.startsWith("/api/ingest/uploads/") => missing(r,"no such upload endpoint")
     case r @ GET -> Root / "api" / "raw" / session => rawManifest(r,session,None)
     case r @ GET -> Root / "api" / "raw" / session / revision => rawManifest(r,session,Some(revision))
     case r @ GET -> Root / "api" / "raw" / session / revision / file => rawAnswer(handle {
@@ -350,21 +392,21 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }
     })
     // As under the upload API: a Failure body on every path, so that clients never mistake it for a server without the API.
-    case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => handle(IO.raiseError[Response[IO]](DomainError("not-found","no such raw endpoint")))
-    case r @ POST -> Root / "api" / "collector" / "progress" => handle {
+    case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => missing(r,"no such raw endpoint")
+    case r @ POST -> Root / "api" / "collector" / "progress" => structured(r,body=true) {
       ingestBearer(r).flatMap { i =>
-        boundedBody(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap { raw =>
-          IO.blocking(Wire.decode(CollectorProgressUpdate.codecJson,Wire.parse(raw))).flatMap(report => writtenIO(app.collectorProgress(i,report)))
+        boundedBytes(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap { bytes =>
+          IO.blocking(protocol.decode(CollectorProgressUpdate.codecUeba,bytes)).flatMap(report => writtenIO(app.collectorProgress(i,report)))
         }
-      }.map(ack => json(Status.Ok,Wire.encode(CollectorProgressAck.codecJson,ack)))
+      }.map(ok(CollectorProgressAck.codecUeba,_))
     }
-    case r @ POST -> Root / "api" / "jobs" / "v1" => handle(jobOperation(r))
+    case r @ POST -> Root / "api" / "jobs" / "v1" => structured(r,body=true)(jobOperation(r))
     // As under the upload API: a Failure body on every path, so that clients never mistake it for a server without the API.
-    case r if r.uri.path.renderString==Http.jobsPath || r.uri.path.renderString.startsWith(Http.jobsPath+"/") => handle(IO.raiseError[Response[IO]](DomainError("not-found","no such job operations endpoint")))
+    case r if r.uri.path.renderString==Http.jobsPath || r.uri.path.renderString.startsWith(Http.jobsPath+"/") => missing(r,"no such job operations endpoint")
     case r @ GET -> Root / "api" / "ws" => handle {
       IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> socket(r,ws)
     }
-    case r @ POST -> Root / "mcp" => handle {
+    case r @ POST -> Root / "mcp" => handleJson {
       IO.blocking { noUrlSecrets(r); origin(r,false); val i = bearer(r); i.requireScope(Scope.Read)
         Check(r.contentType.exists(_.mediaType==MediaType.application.json),"invalid","Content-Type application/json required")
         val accept = header(r,"Accept").getOrElse(""); Check(accept.contains("application/json") && accept.contains("text/event-stream"),"invalid","Accept must support application/json and text/event-stream")
@@ -380,23 +422,25 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case DELETE -> Root / "mcp" => IO.pure(Response[IO](Status.MethodNotAllowed).putHeaders(Header.Raw(CIString("Allow"),"POST")))
     case r if r.method==Method.GET && !r.uri.path.renderString.startsWith("/api/") => static(r)
   }
+  private def browserPost(r: Request[IO]): IO[Unit] = IO {
+    noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only")
+  }.flatMap(_ => boundedBytes(r,0).void)
   private def ingestBearer(r: Request[IO]): IO[Identity] = IO.blocking { noUrlSecrets(r); origin(r,false); val i=bearer(r); i.requireScope(Scope.Ingest); i }
   /** The job operations of a token with OperateJobs (CONTRACT.md "Job operations for tokens"): any other credential is
     * refused before the body is read; a request holds one of the process's permits; an operation outside the allow-list is
     * refused before dispatch; the owner's budget is charged before any effect (a mutation's only when it executes). */
   private def jobOperation(r: Request[IO]): IO[Response[IO]] = IO.blocking {
     noUrlSecrets(r); origin(r,false); val i=bearer(r)
-    Check(r.contentType.exists(_.mediaType==MediaType.application.json),"invalid","Content-Type application/json required")
     i.requireJobOperator(); i
   }.flatMap { i =>
     val jobs=auth.jobs
     Resource.make(IO(jobs.admit()))(admitted => IO.whenA(admitted)(IO(jobs.release()))).use { admitted =>
       if(!admitted) IO.pure(retryAfter(failure(DomainError("unavailable","job operations busy")),JobLimits.busyRetryAfterSeconds))
-      else boundedBody(r,math.min(config.maxBodyBytes,Http.jobBodyBytes)).flatMap { raw =>
-        IO(Wire.decode(ClientEnvelope.codecJson,Wire.parse(raw))).flatMap { e =>
+      else boundedBytes(r,math.min(config.maxBodyBytes,Http.jobBodyBytes)).flatMap { bytes =>
+        IO(protocol.decodeClient(Wire.versions.current,bytes)).flatMap { e =>
           app.job(i,e).map { job =>
             job.receipt.foreach(jobLog(job.operation,i,e,_))
-            val answer=json(Status.Ok,Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(e.requestId,job.result)))
+            val answer=ok(ServerEnvelope.codecUeba,ServerEnvelope(e.requestId,job.result))
             // The preview counts its jobs (eligibleCurrentFailed), not the windows they still have to annotate: a Failed job
             // keeps its last run's window count only (none when it failed before counting), and which windows reuse accepted
             // work is known only once their content is windowed again.
@@ -428,14 +472,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     Check(values.size<=1,"invalid",s"at most one $name header")
     values.headOption.map(_.value)
   }
-  private def rawManifest(r: Request[IO],session: String,revision: Option[String]): IO[Response[IO]] = rawAnswer(handle {
-    rawReader(r).flatMap(i => raw.manifest(i,RawStream.sessionId(session),revision.map(RawStream.revision))).map(manifest => json(Status.Ok,Wire.encode(RawManifest.codecJson,manifest)))
+  private def rawManifest(r: Request[IO],session: String,revision: Option[String]): IO[Response[IO]] = rawAnswer(structured(r) {
+    rawReader(r).flatMap(i => raw.manifest(i,RawStream.sessionId(session),revision.map(RawStream.revision))).map(ok(RawManifest.codecUeba,_))
   })
   private def rawAnswer(response: IO[Response[IO]]): IO[Response[IO]] =
     response.map(answer => if(answer.status==Status.ServiceUnavailable) retryAfter(answer,RawStream.retryAfterSeconds) else answer)
   /** The answer to a store the request may find available again: 503 `unavailable` with Retry-After. */
-  private def unavailable: Response[IO] =
-    retryAfter(json(Status.ServiceUnavailable,Wire.encode(Failure.codecJson,Failure("unavailable","database unavailable"))),Http.unavailableRetryAfterSeconds)
+  private def unavailable(render: Refusal): Response[IO] =
+    retryAfter(render(Status.ServiceUnavailable,Failure("unavailable","database unavailable")),Http.unavailableRetryAfterSeconds)
   /** A unit of work of a request that writes on a port this layer holds (an ingest; an upload's open, part, commit,
     * abort and status, which records an ended lease; a collector's report), made again inside the request while the
     * store refuses it because another writer committed first: nothing of a refused unit exists, and each of these is
@@ -462,13 +506,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     *  - anything else, a unit that ran too long (PostgreSQL's statement timeout) and an unknown outcome among them:
     *    500 `unavailable`, as before.
     * PostgreSQL raises neither of the two middle classes: its answers and lines are as they were. */
-  private def handle(io: IO[Response[IO]]): IO[Response[IO]] = IO.defer(io).handleErrorWith {
-    case d: DomainError => IO.pure(failure(d))
-    case error if Http.databaseUnavailable(error) => IO(logger.warn("request refused: database unavailable")) *> IO.pure(unavailable)
-    case error if StoreUnits.refused(error) => IO(logger.warn("request refused: the store was written by another writer first")) *> IO.pure(unavailable)
-    case error if Http.tooLarge(error) => IO(logger.warn("request refused: it changes more than the store takes in one unit of work")) *> IO.pure(failure(Http.tooLargeFailure))
-    case _ => IO(logger.error("request failed")) *> IO.pure(json(Status.InternalServerError,Wire.encode(Failure.codecJson,Failure("unavailable","request failed"))))
+  private def handle(io: => IO[Response[IO]],render: Refusal = binaryFailure): IO[Response[IO]] = IO.defer(io).handleErrorWith {
+    case d: DomainError => IO.pure(failure(d,render))
+    case error if Http.databaseUnavailable(error) => IO(logger.warn("request refused: database unavailable")) *> IO.pure(unavailable(render))
+    case error if StoreUnits.refused(error) => IO(logger.warn("request refused: the store was written by another writer first")) *> IO.pure(unavailable(render))
+    case error if Http.tooLarge(error) => IO(logger.warn("request refused: it changes more than the store takes in one unit of work")) *> IO.pure(failure(Http.tooLargeFailure,render))
+    case _ => IO(logger.error("request failed")) *> IO.pure(render(Status.InternalServerError,Failure("unavailable","request failed")))
   }
+  private def handleJson(io: => IO[Response[IO]]): IO[Response[IO]] = handle(io,jsonFailure)
   private def static(r: Request[IO]): IO[Response[IO]] = webRoot.path match {
     case None => NotFound()
     case Some(root) => IO.blocking {
@@ -482,7 +527,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         // metadata validators across deployments. Always send their current bytes.
         val name=file.getFileName.toString.toLowerCase(java.util.Locale.ROOT)
         val html=name.endsWith(".html") || name.endsWith(".htm")
-        val entryPoint=html || Set("/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css").contains(r.uri.path.renderString) || r.uri.path.renderString.startsWith("/ui/")
+        val entryPoint=html || Set("/account.js","/account-client.js","/account-ueba.js","/account.css","/models.js","/models-client.js","/models-ueba.js","/models.css").contains(r.uri.path.renderString) || r.uri.path.renderString.startsWith("/ui/")
         StaticFile.fromPath(fs2.io.file.Path.fromNioPath(file),if(entryPoint) None else Some(r)).getOrElseF(NotFound()).map { response =>
           val cached=if(entryPoint) response.transformHeaders(h => Headers(h.headers.filterNot(v => v.name==CIString("ETag") || v.name==CIString("Last-Modified")))).putHeaders(Header.Raw(CIString("Cache-Control"),"no-store")) else response
           cached.putHeaders(Header.Raw(CIString("Content-Security-Policy"),"default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),Header.Raw(CIString("X-Content-Type-Options"),"nosniff"),Header.Raw(CIString("Referrer-Policy"),"no-referrer"))
@@ -536,39 +581,54 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         }
         (if(control) controls.run(action) else action).flatMap(reply => enqueue(Http.SocketOutput.Reply(reply)))
       }.handleErrorWith(failure => error(envelope.requestId,Http.socketFailure(failure))))
+    message = (bytes: ByteVector) => negotiated.get.flatMap { version =>
+      scala.util.Try(version match {
+        case None => protocol.decodeOffer(bytes.toArray)
+        case Some(selected) => (protocol.decodeClient(selected,bytes.toArray),false)
+      }).toEither match {
+        case Left(_) => error(new UUID(0,0),DomainError("protocol-error","invalid frame"))
+        case Right((envelope,offered)) =>
+          IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
+            def reply(result: Result) = enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity)))
+            if(version.isEmpty && !envelope.operation.isInstanceOf[Operation.Hello]) IO.raiseError(DomainError("protocol-error","Hello required"))
+            else envelope.operation match {
+              case Operation.Pong(nonce) => heartbeat.get.flatMap {
+                case Some((id,expected,_)) if nonce==expected && id==envelope.requestId => heartbeat.set(None)
+                case _ => IO.raiseError(DomainError("protocol-error","unexpected Pong"))
+              }
+              case Operation.Hello(versions) =>
+                Check(version.isEmpty,"protocol-error","Hello already negotiated")
+                val selected=Wire.negotiate(versions)
+                rpc.ordinary(identity,envelope,selected).flatMap { result =>
+                  negotiated.set(Some(selected)) *> reply(if(offered) Http.withArchiveReader(result,config.search) else result)
+                }
+              case _: Operation.Ping => rpc.ordinary(identity,envelope,version.get).flatMap(reply)
+              case operation =>
+                val selected=if(rpc.isControl(operation)) controlQueue else operations
+                // Refused, the operation ends here: recorded, then answered below as before.
+                selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else recorded(identity,envelope,IO.raiseError(DomainError("unavailable","socket operation queue is full"))).void)
+            }
+          }.handleErrorWith { case d: DomainError => error(envelope.requestId,d); case _ => error(envelope.requestId,DomainError("unavailable","operation failed")) }
+      }
+    }
+    // Bound a complete message before defragmentation; control frames may be interleaved.
+    partial <- Ref.of[IO,Option[ByteVector]](None)
+    fragment = (bytes: ByteVector,last: Boolean,continuation: Boolean) => partial.get.flatMap { previous =>
+      val prefix=previous.getOrElse(ByteVector.empty)
+      def reject(reason: String) = error(new UUID(0,0),DomainError("protocol-error",reason))
+      if(previous.isDefined!=continuation) reject("invalid fragmentation")
+      else if(bytes.size>math.min(config.maxBodyBytes,Http.socketFrameBytes)-prefix.size) reject("frame too large")
+      else if(last) partial.set(None) *> message(prefix ++ bytes)
+      else partial.set(Some(prefix ++ bytes))
+    }
     receive = (frame: WebSocketFrame) => closed.get.ifM(IO.unit,IO.defer {
       frame match {
-        case WebSocketFrame.Text(text,true) =>
-          if(text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>math.min(config.maxBodyBytes,Http.socketFrameBytes)) error(new UUID(0,0),DomainError("protocol-error","frame too large"))
-          else negotiated.get.flatMap { version => scala.util.Try { val json=Wire.parse(text); (protocol.decodeClient(version.getOrElse(Wire.versions.current),json),Http.offersArchiveReader(json)) }.toEither match {
-            case Left(_) => error(new UUID(0,0),DomainError("protocol-error","invalid frame"))
-            case Right((envelope,offered)) =>
-              (IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
-                negotiated.get.flatMap { ready =>
-                  if(ready.isEmpty && !envelope.operation.isInstanceOf[Operation.Hello]) IO.raiseError(DomainError("protocol-error","Hello required"))
-                  else envelope.operation match {
-                    case Operation.Pong(nonce) => heartbeat.get.flatMap {
-                      case Some((id,expected,_)) if nonce==expected && id==envelope.requestId => heartbeat.set(None)
-                      case _ => IO.raiseError(DomainError("protocol-error","unexpected Pong"))
-                    }
-                    case Operation.Hello(versions) =>
-                      Check(ready.isEmpty,"protocol-error","Hello already negotiated")
-                      val selected=Wire.negotiate(versions)
-                      // Only the first Hello of a socket can ask; the answer is the ordinary, authority-bound reply of the same request.
-                      rpc.ordinary(identity,envelope,selected).map(result => if(offered) Http.withArchiveReader(result,config.search) else result).flatMap(result => negotiated.set(Some(selected)) *> enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
-                    case _: Operation.Ping => rpc.ordinary(identity,envelope,ready.get).flatMap(result => enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
-                    case operation =>
-                      val selected=if(rpc.isControl(operation)) controlQueue else operations
-                      // Refused, the operation ends here: recorded, then answered below as before.
-                      selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else recorded(identity,envelope,IO.raiseError(DomainError("unavailable","socket operation queue is full"))).void)
-                  }
-                }
-              }).handleErrorWith { case d: DomainError => error(envelope.requestId,d); case _ => error(envelope.requestId,DomainError("unavailable","operation failed")) }
-          }}
+        case WebSocketFrame.Binary(data,last) => fragment(data,last,false)
+        case WebSocketFrame.Continuation(data,last) => fragment(data,last,true)
         case _: WebSocketFrame.Close => close(normalCloseCode,None)
         case _: WebSocketFrame.Ping => enqueue(Http.SocketOutput.Frame(WebSocketFrame.Pong()))
         case _: WebSocketFrame.Pong => IO.unit
-        case _ => error(new UUID(0,0),DomainError("protocol-error","text JSON frames required"))
+        case _ => error(new UUID(0,0),DomainError("protocol-error","binary UEBA frames required"))
       }
     })
     tick = Stream.awakeEvery[IO](liveness.tick).evalMap { _ => closed.get.ifM(IO.unit,IO.monotonic.flatMap { now =>
@@ -607,19 +667,19 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
             case _: BrowserReply.Ordinary | _: BrowserReply.CommittedLogout | _: BrowserReply.Control => render
             case _ => controls.run(render)
           }
-          admitted.map(json => Some(WebSocketFrame.Text(json.noSpaces): WebSocketFrame)).handleErrorWith {
+          admitted.map(bytes => Some(WebSocketFrame.Binary(ByteVector.view(bytes)): WebSocketFrame)).handleErrorWith {
               case d: DomainError if d.code!="unavailable" => error(id,d).as(None)
               case _ => IO(logger.error("delivery authorization unavailable")) *> close(retryableCloseCode,None).as(None)
             }
       }.unNone.interruptWhen(ending.get.as(Right(()): Either[Throwable,Unit]))
       val terminal=Stream.eval(ending.get).flatMap { ending =>
-        val failure=Stream.emits(ending.failure.toList).evalMap(envelope => negotiated.get.map(version => WebSocketFrame.Text(protocol.encodeServer(version.getOrElse(Wire.versions.current),envelope).noSpaces): WebSocketFrame))
+        val failure=Stream.emits(ending.failure.toList).evalMap(envelope => negotiated.get.map(version => WebSocketFrame.Binary(ByteVector.view(protocol.encodeServer(version.getOrElse(Wire.versions.current),envelope))): WebSocketFrame))
         failure ++ Stream.emit(WebSocketFrame.Close(ending.code,"chronicle").fold(throw _,identity))
       }
       // Erase runs before awaiting a JDBC-backed ordinary worker's cancellation.
       (frames ++ terminal).onFinalize(close(normalCloseCode,None)).concurrently(ordinary).concurrently(workers).concurrently(tick)
     }.onFinalize(closed.set(true))
-    response <- ws.withOnClose(close(normalCloseCode,None)).build(outgoing,_.evalMap(receive))
+    response <- ws.withDefragment(false).withOnClose(close(normalCloseCode,None)).build(outgoing,_.evalMap(receive))
   } yield response
 
 }
@@ -634,10 +694,6 @@ object Http {
     case SearchDoor.LegacyIndex => "legacy"
     case _: SearchDoor.SharedIndex => "shared"
   }
-  /** Whether a frame is the opt-in spelling of a Hello (`ArchiveHelpOffer`) that asks. A frame that is no offer, or
-    * carries `false`, is an ordinary envelope; the offer never makes a frame invalid. */
-  private[chronicle] def offersArchiveReader(frame: io.circe.Json): Boolean =
-    scala.util.Try(Wire.decode(ArchiveHelpOffer.codecJson,frame)).toOption.exists(_.wantArchiveReader)
   private[chronicle] def withArchiveReader(result: Result,search: SearchDoor.Settings): Result = result match {
     case Result.Hello(versions,user) => Result.HelloWithArchiveReader(versions,user,archiveReader(search))
     case other => other

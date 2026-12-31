@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {Message, Message_JsonCodec} from './Message.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Message, Message_JsonCodec, Message_UEBACodec} from './Message.js'
 
 export class UploadPart implements BaboonGeneratedLatest {
     private readonly _ordinal: number;
@@ -82,6 +82,9 @@ export class UploadPart implements BaboonGeneratedLatest {
     public static jsonCodec(): UploadPart_JsonCodec {
         return UploadPart_JsonCodec.instance
     }
+    public static binCodec(): UploadPart_UEBACodec {
+        return UploadPart_UEBACodec.instance
+    }
 }
 
 export class UploadPart_JsonCodec {
@@ -127,5 +130,110 @@ export class UploadPart_JsonCodec {
     public static lazyInstance = new Lazy(() => new UploadPart_JsonCodec())
     public static get instance(): UploadPart_JsonCodec {
         return UploadPart_JsonCodec.lazyInstance.value
+    }
+}
+
+export class UploadPart_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: UploadPart, writer: BaboonBinWriter): void {
+        if (this !== UploadPart_UEBACodec.lazyInstance.value) {
+            UploadPart_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.ordinal);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.sha256);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.raw);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.messages).length);
+            for (const item of value.messages) {
+                Message_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, value.ordinal);
+            BinTools.writeString(writer, value.sha256);
+            BinTools.writeString(writer, value.raw);
+            BinTools.writeI32(writer, Array.from(value.messages).length);
+            for (const item of value.messages) {
+                Message_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): UploadPart {
+        if (this !== UploadPart_UEBACodec .lazyInstance.value) {
+            return UploadPart_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const ordinal = BinTools.readI32(reader);
+        const sha256 = BinTools.readString(reader);
+        const raw = BinTools.readString(reader);
+        const messages = Array.from({ length: BinTools.readCount(reader) }, () => Message_UEBACodec.instance.decode(ctx, reader));
+        return new UploadPart(
+            ordinal,
+            sha256,
+            raw,
+            messages,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return UploadPart_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return UploadPart_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#UploadPart'
+    public baboonTypeIdentifier() {
+        return UploadPart_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new UploadPart_UEBACodec())
+    public static get instance(): UploadPart_UEBACodec {
+        return UploadPart_UEBACodec.lazyInstance.value
     }
 }

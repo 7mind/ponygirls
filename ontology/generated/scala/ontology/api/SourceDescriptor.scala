@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeOption, decodeString, decodeUUID}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonAdtMemberMeta, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonAdtMemberMeta, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 import java.util.UUID
 
@@ -47,6 +49,7 @@ package ontology.api {
       def baboonAdtTypeIdentifier: String = "ontology.api/:#SourceDescriptor"
       def baboonAdtType: _root_.java.lang.Class[?] = SourceDescriptor.getClass
       def codecJson: BaboonJsonCodec[SourceDescriptor.PrimaryCapture] = SourceDescriptor.PrimaryCapture_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[SourceDescriptor.PrimaryCapture] = SourceDescriptor.PrimaryCapture_UEBACodec.instance
     }
     
     object PrimaryCapture_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[SourceDescriptor.PrimaryCapture, BaboonJsonCodec[SourceDescriptor.PrimaryCapture]] {
@@ -101,6 +104,173 @@ package ontology.api {
     }
     
     
+    object PrimaryCapture_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[SourceDescriptor.PrimaryCapture, BaboonBinCodec[SourceDescriptor.PrimaryCapture]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: SourceDescriptor.PrimaryCapture): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // eventId: #uid
+                val before = writeMemoryStream.size()
+                BaboonBinTools.writeUid(fakeWriter, value.eventId)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 16, "Invalid UEBA field length: " + length)
+              }
+              {
+                // sourceNamespace: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.sourceNamespace)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // captureContext: ontology.api/:#ContextRecord
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                ContextRecord_UEBACodec.instance.encode(ctx, fakeWriter, value.captureContext)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // metadata: ontology.api/:#CaptureMetadata
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                CaptureMetadata_UEBACodec.instance.encode(ctx, fakeWriter, value.metadata)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // origin: ontology.api/:#EventOrigin
+                val before = writeMemoryStream.size()
+                EventOrigin_UEBACodec.instance.encode(ctx, fakeWriter, value.origin)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 1, "Invalid UEBA field length: " + length)
+              }
+              {
+                // observation: ontology.api/:#Observation
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                Observation_UEBACodec.instance.encode(ctx, fakeWriter, value.observation)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // reviewResponse: #opt[ontology.api/:#ReviewResponseLink]
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                if (value.reviewResponse.isEmpty) {
+                  fakeWriter.writeByte(0);
+                }
+                else {
+                  fakeWriter.writeByte(1);
+                  ReviewResponseLink_UEBACodec.instance.encode(ctx, fakeWriter, value.reviewResponse.get)
+                }
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          BaboonBinTools.writeUid(writer, value.eventId)
+          BaboonBinTools.writeString(writer, value.sourceNamespace)
+          ContextRecord_UEBACodec.instance.encode(ctx, writer, value.captureContext)
+          CaptureMetadata_UEBACodec.instance.encode(ctx, writer, value.metadata)
+          EventOrigin_UEBACodec.instance.encode(ctx, writer, value.origin)
+          Observation_UEBACodec.instance.encode(ctx, writer, value.observation)
+          if (value.reviewResponse.isEmpty) {
+            writer.writeByte(0);
+          }
+          else {
+            writer.writeByte(1);
+            ReviewResponseLink_UEBACodec.instance.encode(ctx, writer, value.reviewResponse.get)
+          }
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, SourceDescriptor.PrimaryCapture] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            SourceDescriptor.PrimaryCapture(
+              eventId = BaboonBinTools.readUid(wire),
+              sourceNamespace = _root_.ponygirls.wire.Ueba.string(wire),
+              captureContext = ContextRecord_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              metadata = CaptureMetadata_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              origin = EventOrigin_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              observation = Observation_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              reviewResponse = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(ReviewResponseLink_UEBACodec.instance.decode(ctx, wire).toTry.get))
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        // sourceNamespace: #str
+        // captureContext: ontology.api/:#ContextRecord
+        // metadata: ontology.api/:#CaptureMetadata
+        // observation: ontology.api/:#Observation
+        // reviewResponse: #opt[ontology.api/:#ReviewResponseLink]
+        5
+      }
+    
+      def baboonDomainVersion: String = SourceDescriptor.PrimaryCapture.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = SourceDescriptor.PrimaryCapture.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = SourceDescriptor.PrimaryCapture.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = SourceDescriptor.PrimaryCapture.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = SourceDescriptor.PrimaryCapture.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[SourceDescriptor.PrimaryCapture]] = Lazy(SourceDescriptor.PrimaryCapture_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[SourceDescriptor.PrimaryCapture]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[SourceDescriptor.PrimaryCapture] = LazyInstance.value
+    }
+         
+    
     final case class DerivedPresentation(
       presentationId: UUID,
       generation: Long,
@@ -131,6 +301,7 @@ package ontology.api {
       def baboonAdtTypeIdentifier: String = "ontology.api/:#SourceDescriptor"
       def baboonAdtType: _root_.java.lang.Class[?] = SourceDescriptor.getClass
       def codecJson: BaboonJsonCodec[SourceDescriptor.DerivedPresentation] = SourceDescriptor.DerivedPresentation_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[SourceDescriptor.DerivedPresentation] = SourceDescriptor.DerivedPresentation_UEBACodec.instance
     }
     
     object DerivedPresentation_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[SourceDescriptor.DerivedPresentation, BaboonJsonCodec[SourceDescriptor.DerivedPresentation]] {
@@ -179,6 +350,133 @@ package ontology.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[SourceDescriptor.DerivedPresentation]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[SourceDescriptor.DerivedPresentation] = LazyInstance.value
     }
+    
+    
+    object DerivedPresentation_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[SourceDescriptor.DerivedPresentation, BaboonBinCodec[SourceDescriptor.DerivedPresentation]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: SourceDescriptor.DerivedPresentation): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // presentationId: #uid
+                val before = writeMemoryStream.size()
+                BaboonBinTools.writeUid(fakeWriter, value.presentationId)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 16, "Invalid UEBA field length: " + length)
+              }
+              {
+                // generation: #i64
+                val before = writeMemoryStream.size()
+                fakeWriter.writeLong(value.generation)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 8, "Invalid UEBA field length: " + length)
+              }
+              {
+                // payloadDigest: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.payloadDigest)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // preparedAt: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.preparedAt)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // preparationTrace: ontology.api/:#RequestTrace
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                RequestTrace_UEBACodec.instance.encode(ctx, fakeWriter, value.preparationTrace)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          BaboonBinTools.writeUid(writer, value.presentationId)
+          writer.writeLong(value.generation)
+          BaboonBinTools.writeString(writer, value.payloadDigest)
+          BaboonBinTools.writeString(writer, value.preparedAt)
+          RequestTrace_UEBACodec.instance.encode(ctx, writer, value.preparationTrace)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, SourceDescriptor.DerivedPresentation] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            SourceDescriptor.DerivedPresentation(
+              presentationId = BaboonBinTools.readUid(wire),
+              generation = wire.readLong(),
+              payloadDigest = _root_.ponygirls.wire.Ueba.string(wire),
+              preparedAt = _root_.ponygirls.wire.Ueba.string(wire),
+              preparationTrace = RequestTrace_UEBACodec.instance.decode(ctx, wire).toTry.get
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        // payloadDigest: #str
+        // preparedAt: #str
+        // preparationTrace: ontology.api/:#RequestTrace
+        3
+      }
+    
+      def baboonDomainVersion: String = SourceDescriptor.DerivedPresentation.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = SourceDescriptor.DerivedPresentation.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = SourceDescriptor.DerivedPresentation.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = SourceDescriptor.DerivedPresentation.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = SourceDescriptor.DerivedPresentation.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[SourceDescriptor.DerivedPresentation]] = Lazy(SourceDescriptor.DerivedPresentation_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[SourceDescriptor.DerivedPresentation]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[SourceDescriptor.DerivedPresentation] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "0.1.0"
     def baboonDomainIdentifier: String = "ontology.api"
     def baboonTypeIdentifier: String = "ontology.api/:#SourceDescriptor"
@@ -189,6 +487,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[SourceDescriptor] = SourceDescriptor_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[SourceDescriptor] = SourceDescriptor_UEBACodec.instance
   }
   
   object SourceDescriptor_JsonCodec extends BaboonJsonCodec.BaseGenerated[SourceDescriptor, BaboonJsonCodec[SourceDescriptor]] {
@@ -239,5 +538,52 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[SourceDescriptor]] = Lazy(SourceDescriptor_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[SourceDescriptor]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[SourceDescriptor] = LazyInstance.value
+  }
+  
+  
+  object SourceDescriptor_UEBACodec extends BaboonBinCodec.BaseGenerated[SourceDescriptor, BaboonBinCodec[SourceDescriptor]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: SourceDescriptor): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case primarycapture: SourceDescriptor.PrimaryCapture => writer.writeByte(0)
+          SourceDescriptor.PrimaryCapture_UEBACodec.instance.encode(ctx, writer, primarycapture)
+        case derivedpresentation: SourceDescriptor.DerivedPresentation => writer.writeByte(1)
+          SourceDescriptor.DerivedPresentation_UEBACodec.instance.encode(ctx, writer, derivedpresentation)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, SourceDescriptor] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte();
+      
+      asByte match {
+        case 0 => SourceDescriptor.PrimaryCapture_UEBACodec.instance.decode(ctx, wire)
+        case 1 => SourceDescriptor.DerivedPresentation_UEBACodec.instance.decode(ctx, wire)
+      
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to SourceDescriptor: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = SourceDescriptor.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = SourceDescriptor.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = SourceDescriptor.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[SourceDescriptor]] = Lazy(SourceDescriptor_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[SourceDescriptor]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[SourceDescriptor] = LazyInstance.value
   }
 }

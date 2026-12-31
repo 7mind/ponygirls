@@ -4,6 +4,7 @@
  * Each criterion below is the reading of the block's words that README "Readings of the block" lists.
  */
 import assert from "node:assert/strict";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
@@ -17,9 +18,10 @@ import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { randomBytes } from "node:crypto";
 import type { Page, Route, WebSocket } from "playwright-core";
 import { BlabberFailure, type SessionClient } from "../../contract-suite/src/client.ts";
+import { readFailure } from "../../contract-suite/src/http.ts";
 import { audit } from "../../web/tests-browser/scenes.ts";
 import { closeCode, OPCODE } from "../lib/capture.ts";
-import { loginCard, pageHolds, redacted, signInThroughPage, storageHolds, UI_BOUND_MS, userButton } from "../lib/browser.ts";
+import { loginCard, pageBytes, pageHolds, redacted, signInFromTab, signInThroughPage, storageHolds, UI_BOUND_MS, userButton } from "../lib/browser.ts";
 import { header, raw, requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { invite, setEnabled } from "../lib/people.ts";
@@ -181,9 +183,9 @@ async function restart(world: World, journal: Journal): Promise<void> {
   journal.step("the server is stopped (TERM to its recorded process)");
   const code = await world.env.stopServer();
   journal.observation(`serve exited with ${code}`);
-  const down = await raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host }, null);
+  const down = await raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host, Accept: UEBA_MEDIA_TYPE }, null);
   assert.equal(down.status, 503, "the proxy answers 503 while the backend is down");
-  assert.deepEqual(JSON.parse(down.body), { code: "unavailable", message: "service unavailable", reason: null }, "the fixed Failure");
+  assert.equal(down.body.byteLength, 0, "the proxy does not impersonate a service Failure");
   assert.deepEqual(header(down, "Retry-After"), ["5"], "with Retry-After");
   for (const { account, page } of pages) {
     await indicator(page).and(page.locator(':not([data-state="connected"])')).waitFor();
@@ -255,10 +257,7 @@ async function secondAccount(world: World, journal: Journal): Promise<void> {
   journal.step("bob signs in in that tab (the account plane's sign-in from it)");
   const sent: string[] = [];
   page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/v1/say") sent.push(request.method()); });
-  let status = 0;
-  await redacted(async () => { status = await other.evaluate(async ({ login, password }) => (await fetch("/api/account/v1/login", { method: "POST", credentials: "same-origin",
-    headers: { Accept: "application/json", "Content-Type": "application/json", "X-Account-Request": "1" }, body: JSON.stringify({ login, password }) })).status,
-    { login: "bob", password: world.password("bob") }); }, "sign bob in from the other tab");
+  const status = await signInFromTab(other, "bob", world.password("bob"));
   assert.equal(status, 200, "bob's sign-in in the other tab");
 
   journal.step("alice's tab leaves alice's workspace by itself (view 3e); a Retry, if still offered, is refused");
@@ -277,7 +276,7 @@ async function secondAccount(world: World, journal: Journal): Promise<void> {
       journal.observation("Retry was offered, then removed by view 3e before the click");
     } else if (sent.length > retried) {
       const answer = await answered;
-      const failure = await answer.json().then((json: { code?: string; reason?: string | null }) => json, () => ({ code: undefined, reason: undefined }));
+      const failure = readFailure(answer.status(), await pageBytes(answer));
       assert.ok(answer.status() === 401 || (answer.status() === 409 && failure.reason === "actor-mismatch"),
         `the Retry was refused (status ${answer.status()}, ${failure.code ?? "no code"}, ${failure.reason ?? "no reason"})`);
       journal.check(`alice's tab offered Retry after bob's sign-in; it was sent and refused (status ${answer.status()}, ${failure.reason ?? "no reason"})`);

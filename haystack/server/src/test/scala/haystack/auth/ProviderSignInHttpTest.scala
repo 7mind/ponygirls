@@ -1,7 +1,9 @@
 package haystack.auth
 
 import cats.effect.IO
-import haystack.http.ServerUnderTest
+import haystack.http.{ApiClient, ServerUnderTest}
+import ponygirls.auth.http4s.AccountFrames
+import ponygirls.wire.Ueba
 import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, MemoryStorageAdapter, PostgresStorageAdapter, StorageAdapter}
 import io.circe.Json
 import java.nio.file.Path
@@ -40,11 +42,11 @@ abstract class ProviderSignInHttpContract(adapter: StorageAdapter) extends Contr
   private final class Browser(server: ServerUnderTest, ws: WebSocketBuilder2[IO]) {
     private def send(request: Request[IO], headers: (String, String)*): IO[(Response[IO], String)] =
       server.http.routes(ws).orNotFound(headers.foldLeft(request)((r, header) => r.putHeaders(Header.Raw(CIString(header._1), header._2))))
-        .flatMap(response => response.bodyText.compile.string.map(response -> _))
+        .flatMap(response => AccountFrames.result(request, response).map(value => response -> value.noSpaces))
     /** A request of the page on the sign-in origin. */
     def page(method: Method, path: String, body: Option[String], more: (String, String)*): IO[(Response[IO], String)] = {
-      val request = Request[IO](method, Uri.unsafeFromString(path))
-      send(body.fold(request)(request.withEntity(_)), (Vector("Host" -> "ts.test:8445", "Origin" -> Secure) ++ body.map(_ => "Content-Type" -> "application/json") ++ more)*)
+      val headers = Vector("Host" -> "ts.test:8445", "Origin" -> Secure) ++ body.map(_ => "Content-Type" -> Ueba.MediaType) ++ more
+      send(AccountFrames.request(method, path, body, headers*))
     }
     def start(returnTo: String): IO[(Response[IO], String)] = page(Method.POST, s"$Root/sso/people/start", Some(Json.obj("returnTo" -> Json.fromString(returnTo)).noSpaces))
     /** The whole sign-in of the person `id`: the start, then the callback as the provider's site sends the browser to
@@ -59,9 +61,12 @@ abstract class ProviderSignInHttpContract(adapter: StorageAdapter) extends Contr
       (done, _) <- send(Request[IO](Method.GET, Uri.unsafeFromString(s"$Root/sso/people/callback?code=$id&state=$state")),
         "Host" -> "ts.test:8445", "Sec-Fetch-Site" -> "cross-site", "Cookie" -> s"__Host-haystack-sso=$flow")
     } yield done
-    def whoami(session: Option[String]): IO[(Status, Option[String])] =
-      page(Method.GET, "/api/v1/whoami", None, session.map(secret => "Cookie" -> s"__Host-haystack=$secret").toVector*)
-        .map((response, body) => response.status -> io.circe.parser.parse(body).toOption.flatMap(_.hcursor.get[String]("userId").toOption))
+    def whoami(session: Option[String]): IO[(Status, Option[String])] = {
+      val path = "/api/v1/whoami"
+      val request = Request[IO](Method.GET, Uri.unsafeFromString(path)).putHeaders(ApiClient.accept, Header.Raw(CIString("Host"), "ts.test:8445"), Header.Raw(CIString("Origin"), Secure))
+      server.http.routes(ws).orNotFound(session.fold(request)(secret => request.putHeaders(Header.Raw(CIString("Cookie"), s"__Host-haystack=$secret"))))
+        .flatMap(response => ApiClient.read(path, response).map(body => response.status -> body.hcursor.get[String]("userId").toOption))
+    }
   }
   private def cookie(response: Response[IO], name: String): Option[String] =
     response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value).find(_.startsWith(name + "=")).map(_.takeWhile(_ != ';').drop(name.length + 1))

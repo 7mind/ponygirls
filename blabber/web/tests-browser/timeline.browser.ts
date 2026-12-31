@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
+import { failure, historyRequest, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { openWorld, type World } from "./harness.ts";
 import { bar, holding, lacks, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
@@ -12,7 +13,7 @@ let world: World;
 before(async () => { world = await openWorld(); });
 after(async () => { await world.close(); });
 
-const FAILURE = JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null });
+const FAILURE = failure("unavailable", "service unavailable");
 
 test("2b: a busy room: harness and person chips, direct messages, a reply, the three system lines, code, links, times", async () => {
   await world.join("operator", "busy", { topic: "release 2.4" });
@@ -94,7 +95,7 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
     // answers history first.
     let failing = true;
     // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
-    await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
+    await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: FAILURE }) : route.continue());
     const later = await world.say("alice", "slow", "after the error");
     const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
     await alert.waitFor();
@@ -114,7 +115,7 @@ test("a refusal that is not a Failure of the contract on a room's read is an ans
     // A not-found without its reason: no Failure of the contract, so neither a lost room nor an empty one.
     let refusing = true;
     await page.route("**/api/v1/history", (route) => refusing
-      ? route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "no such room" }) })
+      ? route.fulfill({ status: 404, contentType: UEBA_MEDIA_TYPE, body: failure("not-found", "no such room").subarray(0, -1) })
       : route.continue());
     await page.evaluate(() => { location.hash = "#/room/askew"; });
     // The server answered: the notice of an answer with an error, not the connection bar's "Offline".
@@ -144,7 +145,7 @@ test("2d, 2e: older messages load above without moving the first visible one; th
     assert.equal(await message(page, seqs[0]!).count(), 0, "only the newest page at first");
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    await page.route("**/api/v1/history", async (route) => { if ((route.request().postData() ?? "").includes("\"before\":")) await held; await route.continue(); });
+    await page.route("**/api/v1/history", async (route) => { if (historyRequest(route.request()).before !== undefined) await held; await route.continue(); });
     const firstShown = await timeline(page).locator("article.msg").first().getAttribute("data-seq");
     await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     await timeline(page).getByText("Loading older messages…").waitFor();
@@ -257,9 +258,8 @@ test("TEST-06: Direct only with nothing to show and an older page that fails: th
   await scene(world, "alice", "#/room/no-direct", async ({ page }) => {
     await timeline(page).locator("article.msg").first().waitFor();
     let failing = true;
-    const older = (body: string | null) => (JSON.parse(body ?? "{}") as { before?: number | null }).before != null;
-    await page.route("**/api/v1/history", (route) => failing && older(route.request().postData())
-      ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) })
+    await page.route("**/api/v1/history", (route) => failing && historyRequest(route.request()).before !== undefined
+      ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: FAILURE })
       : route.continue());
     // Direct only: nothing of the newest page is shown, so the older page is read, and fails.
     await page.getByRole("button", { name: "Direct only" }).click();
@@ -268,7 +268,7 @@ test("TEST-06: Direct only with nothing to show and an older page that fails: th
     await shows(notice, "Older messages could not be read", "the notice");
     assert.equal(await timeline(page).getByText("Loading older messages…").count(), 0, "no endless loading");
     failing = false;
-    const retried = page.waitForRequest((request) => request.url().endsWith("/api/v1/history") && older(request.postData()));
+    const retried = page.waitForRequest((request) => request.url().endsWith("/api/v1/history") && historyRequest(request).before !== undefined);
     await notice.getByRole("button", { name: "Retry" }).click();
     await retried;
     await notice.waitFor({ state: "detached" });
@@ -327,8 +327,8 @@ test("U15-06: a refused older page is retried as such", async () => {
   await scene(world, "alice", "#/room/older-refused", async ({ page }) => {
     await message(page, seqs.at(-1)!).waitFor();
     let refusing = true;
-    await page.route("**/api/v1/history", (route) => refusing && (route.request().postData() ?? "").includes("\"before\":")
-      ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
+    await page.route("**/api/v1/history", (route) => refusing && historyRequest(route.request()).before !== undefined
+      ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: FAILURE }) : route.continue());
     await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     const alert = page.getByRole("alert").filter({ hasText: "Older messages could not be read" });
     await alert.waitFor();
@@ -348,9 +348,9 @@ test("a refused older page is read again only by its Retry: a further scroll eve
     await message(page, seqs.at(-1)!).waitFor();
     let refusing = true, olderReads = 0;
     await page.route("**/api/v1/history", (route) => {
-      if (typeof (JSON.parse(route.request().postData() ?? "{}") as { before: number | null }).before !== "number") return route.continue();
+      if (historyRequest(route.request()).before === undefined) return route.continue();
       olderReads++;
-      return refusing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue();
+      return refusing ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue();
     });
     await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     const alert = page.getByRole("alert").filter({ hasText: "Older messages could not be read" });
@@ -385,7 +385,7 @@ test("an older page held across a link to an earlier message of the same room: t
   await scene(world, "alice", "#/room/older-gen", async ({ page }) => {
     await message(page, seqs.at(-1)!).waitFor();
     const oldestShown = seqs[seqs.length - 50]!;
-    const held = await holding(page, "/api/v1/history", false, (body) => (JSON.parse(body) as { before: number | null }).before === oldestShown);
+    const held = await holding(page, "/api/v1/history", false, (request) => historyRequest(request).before === oldestShown);
     await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     await held.arrived;
     // The link replaces the room's data (a new generation); the held older read is the old one's.

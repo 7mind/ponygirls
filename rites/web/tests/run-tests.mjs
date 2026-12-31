@@ -16,7 +16,6 @@ import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { startServer, fixture } from './server.mjs';
 import { newCounts } from './harness.mjs';
 
 const testsDir = fileURLToPath(new URL('.', import.meta.url));
@@ -36,6 +35,8 @@ async function main() {
   }
   buildApp();
 
+  // The fixture imports the same freshly compiled generated codecs as the UI.
+  const { startServer, fixture } = await import('./server.mjs');
   const { server, origin } = await startServer();
   const browser = await chromium.launch({ headless: true, args: ['--no-proxy-server'] });
 

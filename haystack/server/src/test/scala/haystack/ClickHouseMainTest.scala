@@ -3,13 +3,13 @@ package haystack
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import haystack.auth.{AuthFixtures, MainFixtures}
-import haystack.http.Wire
+import haystack.http.{ApiClient, Wire}
 import haystack.storage.clickhouse.StoreCollection
 import haystack.storage.TestSupport
 import haystack.storage.clickhouse.HaystackKinds
 import io.circe.Json
 import java.net.URI
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.http.HttpClient
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{Answer, ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Payload, Row, Statement, TestDatabase, execute}
@@ -78,12 +78,8 @@ final class ClickHouseMainTest extends munit.FunSuite {
 
   private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** One request of the configured API token; the status and the body. */
-  private def post(port: Int, path: String, body: Json): (Int, Json) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + AliceToken).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
-  }
+  private def post(port: Int, path: String, body: Json): (Int, Json) =
+    ApiClient.post(client, URI.create(s"http://127.0.0.1:$port$path"), JavaDuration.ofSeconds(30), AliceToken, body)
   private def putBody(key: String, title: String): Json =
     Wire.encode(api.PutRequest.codecJson, api.PutRequest(key, api.DocumentPayload(TestSupport.doc(title)), 0, java.util.UUID.fromString(TestSupport.requestId())))
   private def get(port: Int, key: String): (Int, Json) = post(port, "/api/v1/get", Wire.encode(api.GetRequest.codecJson, api.GetRequest(key, None)))

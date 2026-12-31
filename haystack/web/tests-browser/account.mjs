@@ -7,13 +7,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { chromium } from "playwright-core";
+import { requestValue, responseBytes, UEBA_MEDIA_TYPE } from "./wire.mjs";
 
 const executablePath = process.env.HAYSTACK_CHROMIUM;
 assert.ok(typeof executablePath === "string" && executablePath.startsWith("/"), "HAYSTACK_CHROMIUM must name the pinned browser executable");
 const root = fileURLToPath(new URL("../", import.meta.url));
-const assets = process.env.HAYSTACK_ACCOUNT_WEB_ROOT ?? fileURLToPath(new URL("../../../shared/account-web/", import.meta.url));
+const assets = process.env.HAYSTACK_ACCOUNT_WEB_ROOT ?? process.env.ACCOUNT_WEB_ROOT ?? fileURLToPath(new URL("../../../shared/account-web/", import.meta.url));
 assert.ok(path.isAbsolute(assets), "HAYSTACK_ACCOUNT_WEB_ROOT must be absolute");
-const accountAssets = new Map(await Promise.all(["account.js", "account-client.js", "account.css"].map(async name => [name, await readFile(path.join(assets, name))])));
+const accountAssets = new Map(await Promise.all(["account.js", "account-client.js", "account-ueba.js", "account.css"].map(async name => [name, await readFile(path.join(assets, name))])));
 console.log(`# controlled account assets ${[...accountAssets].map(([name, bytes]) => `${name}:${createHash("sha256").update(bytes).digest("hex")}`).join(" ")}`);
 // The dashboard's own asset plugin (vite.config.ts) serves the account and shared design-system files from here.
 process.env.ACCOUNT_WEB_ROOT = assets;
@@ -37,7 +38,11 @@ const vite = await createServer({ root, plugins: [{
       }
       if (!url.pathname.startsWith("/api/")) { next(); return; }
       routes.push(url.pathname);
-      const send = (status, value) => { res.statusCode = status; res.setHeader("Cache-Control", "no-store"); res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(value)); };
+      assert.equal(req.headers.accept, UEBA_MEDIA_TYPE);
+      const send = (status, value) => {
+        res.statusCode = status; res.setHeader("Cache-Control", "no-store"); res.setHeader("Content-Type", UEBA_MEDIA_TYPE);
+        res.end(responseBytes(req.method, url.pathname, status, value));
+      };
       const fail = (status, code) => send(status, { error: { code, message: code } });
       const cookie = /(?:^|;\s*)haystack-ui=([^;]+)/.exec(req.headers.cookie ?? "");
       const session = cookie === null ? undefined : sessions.get(cookie[1]);
@@ -45,7 +50,8 @@ const vite = await createServer({ root, plugins: [{
       if (req.method === "POST") {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        assert.equal(req.headers["content-type"], UEBA_MEDIA_TYPE);
+        body = requestValue(url.pathname, Buffer.concat(chunks));
         assert.equal(req.headers.origin, base, "account fixture mutations must remain same-origin");
       }
       if (url.pathname === "/api/account/v1/login") {

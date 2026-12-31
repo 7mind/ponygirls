@@ -8,7 +8,7 @@ import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { PRODUCTION_LIMITS, type ServiceLimits } from "../src/limits.ts";
-import { LIVE_CLOSE, LIVE_KIND, LIVE_PATH, type LiveClient, type LiveEvent, pingText } from "../src/live.ts";
+import { LIVE_CLOSE, LIVE_KIND, LIVE_PATH, type LiveClient, type LiveEvent, pingBytes } from "../src/live.ts";
 import { ManualScheduler, TEST_EPOCH_MS } from "../src/memory/clock.ts";
 import { directLive, parsePing } from "../src/memory/live.ts";
 import type { MemoryBlabber } from "../src/memory/service.ts";
@@ -42,8 +42,8 @@ function withLive(change: Partial<ServiceLimits["live"]>): ServiceLimits {
   return { ...PRODUCTION_LIMITS, live: { ...PRODUCTION_LIMITS.live, ...change } };
 }
 
-function pings(count: number): string[] {
-  return Array.from({ length: count }, (_, i) => pingText(`n${i}`, i, undefined));
+function pings(count: number): Uint8Array[] {
+  return Array.from({ length: count }, (_, i) => pingBytes(`n${i}`, i, undefined));
 }
 
 function attach(service: MemoryBlabber, token: string, room: string, nick: string): Promise<unknown> {
@@ -94,20 +94,23 @@ test("the in-memory live socket bounds its control frames: as many pongs as queu
   const beyond = served("bob", limits);
   beyond.socket.sendBurst(pings(5));
   assert.deepEqual(await closing(beyond.socket), [{ kind: "closed", code: LIVE_CLOSE.tryLater }], "nothing of the queue is written before the close");
-  // The bytes bound alike: two pongs (about 90 bytes each) fit in 200 bytes, three do not.
-  const bytes = served("carol", withLive({ queuedBytes: 200 }));
+  // The bytes bound alike: two compact pongs fit in 70 bytes, three do not.
+  const bytes = served("carol", withLive({ queuedBytes: 70 }));
+  bytes.socket.sendBurst(pings(2));
+  await bytes.socket.settled();
+  assert.deepEqual(bytes.socket.drain().map((event) => event.kind === "frame" && event.frame.kind), [LIVE_KIND.pong, LIVE_KIND.pong]);
   bytes.socket.sendBurst(pings(3));
   assert.deepEqual(await closing(bytes.socket), [{ kind: "closed", code: LIVE_CLOSE.tryLater }]);
   for (const ended of [within, beyond, bytes]) ended.service.close();
 });
 
-test("the in-memory live socket judges a ping without throwing: malformed text, a member twice with a non-scalar first value, are invalid", () => {
-  const valid = pingText("n", 1, undefined);
+test("the in-memory live socket judges a ping without throwing: every truncated prefix, invalid lengths and repeated values are invalid", () => {
+  const valid = pingBytes("n", 1, undefined);
   assert.deepEqual(parsePing(valid), { nonce: "n", clientTs: 1, room: undefined });
-  for (const text of ["", "{", "{\"", "{\"a", "{\"a\":", "{\"a\":\"\\", "{\"a\":[", "{\"a\":1,}", "[1,", "nul", "-", "1e", "{}}",
-    valid.replace("\"head\":null", "\"head\":[1,{\"x\":[2,3]}],\"head\":null"), valid.replace("\"head\":null", "\"head\":null,\"head\":[1,2]"),
-    valid.replace("\"nonce\":\"n\"", "\"nonce\":\"n\",\"nonce\":\"m\"")]) {
-    assert.equal(parsePing(text), null, text);
+  for (let end = 0; end < valid.length; end++) assert.equal(parsePing(valid.slice(0, end)), null, `truncated at ${end}`);
+  for (const bytes of [Buffer.from([0, 0xff, 0xff, 0xff, 0xff, 0x7f]), Buffer.from([0, 0x84, 0, ...valid.slice(2)]),
+    Buffer.concat([valid, valid]), Buffer.from([...valid, 0]), Buffer.from([...valid.slice(0, -1), 2])]) {
+    assert.equal(parsePing(bytes), null);
   }
 });
 

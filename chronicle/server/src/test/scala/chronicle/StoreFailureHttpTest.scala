@@ -80,12 +80,12 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
   private final class Routes(val store: StoreFailureHttpPorts,val failures: ArmedFailures,val log: WorkerLog,app: HttpApp[IO],token: String,cookie: String) {
     private val uploads=store.uploads()
     private val head=header(3)++pi("u1","s","user","question",1)
-    def send(request: Request[IO]): Reply = app(request).flatMap(response => response.as[String].map { body =>
+    def send(request: Request[IO]): Reply = app(request).flatMap(response => UebaClient.read(request,response).map { body =>
       val failure=Option.when(!response.status.isSuccess)(Wire.decode(Failure.codecJson,Wire.parse(body)))
       Reply(response.status,failure,response.headers.get(CIString("Retry-After")).map(_.head.value))
     }).unsafeRunSync()
     private def request(method: Method,path: String,body: String): Request[IO] =
-      Request[IO](method,Uri.unsafeFromString(path)).withEntity(body).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"))
+      UebaClient.request(Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token")),body)
     private def phase(id: UUID): String = store.observed.uploadPhase(id).fold("none")(_.toString)
     /** A request of `operation`'s route, on state of its own that the store's ports arranged. */
     def call(operation: PortOperation): Call = operation match {
@@ -119,10 +119,10 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
       val origin=store.config.allowedOrigin
       val payload=Json.obj("requestId" -> Json.fromString(UUID.randomUUID().toString),"targetProfile" -> Json.fromString("a" * 64),
         "selectionHash" -> Json.fromString("b" * 64),"confirm" -> Json.True)
-      val call=Request[IO](Method.POST,Uri.unsafeFromString("/api/maintenance/v1/profile-switch")).withEntity(payload.noSpaces)
+      val call=UebaClient.request(Request[IO](Method.POST,Uri.unsafeFromString("/api/maintenance/v1/profile-switch")),payload.noSpaces)
         .putHeaders(Header.Raw(CIString("Host"),java.net.URI.create(origin).getRawAuthority),Header.Raw(CIString("Origin"),origin),
-          Header.Raw(CIString("Cookie"),s"${store.config.sessionCookieName}=$cookie"),Header.Raw(CIString("Content-Type"),"application/json"))
-      app(call).flatMap(response => response.as[String].map(body => (response.status,Wire.parse(body),response.headers.get(CIString("Retry-After")).map(_.head.value)))).unsafeRunSync()
+          Header.Raw(CIString("Cookie"),s"${store.config.sessionCookieName}=$cookie"))
+      app(call).flatMap(response => UebaClient.read(call,response).map(body => (response.status,Wire.parse(body),response.headers.get(CIString("Retry-After")).map(_.head.value)))).unsafeRunSync()
     }
     def refusals: List[String] = log.lines.filter(_.startsWith("request "))
   }
@@ -200,12 +200,12 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
   }}
 
   test("a profile switch refused unit-too-large answers the same 413 as the other REST routes; other storage failures keep the account route's responses") {
-    import ponygirls.auth.AccountJson
+    val unavailableBody=Wire.encode(Failure.codecJson,Failure("unavailable","unavailable"))
     val tooLargeBody=Wire.encode(Failure.codecJson,tooLarge.failure.get)
     List(
       (StorageFailureClass.UnitTooLarge,Status.PayloadTooLarge,tooLargeBody,None),
-      (StorageFailureClass.Unavailable,Status.ServiceUnavailable,AccountJson.failure("unavailable"),Some("5")),
-      (StorageFailureClass.DeadlineExceeded,Status.ServiceUnavailable,AccountJson.failure("unavailable"),None)
+      (StorageFailureClass.Unavailable,Status.ServiceUnavailable,unavailableBody,Some("5")),
+      (StorageFailureClass.DeadlineExceeded,Status.ServiceUnavailable,unavailableBody,None)
     ).foreach { (kind,status,body,retryAfter) =>
       withRoutes(Some(() => RaisedAs.Classified.failure(kind))) { routes =>
         assertEquals(routes.profileSwitch(),(status,body,retryAfter),kind.toString)

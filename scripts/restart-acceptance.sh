@@ -21,6 +21,9 @@
 # the postmaster taken when pg_ctl started it (its command line names this run's configuration; the port held by it);
 # without that identity nothing is signalled, the incomplete cleanup is reported and the root kept; otherwise the root is
 # removed. A SIGKILL of the script itself cannot be trapped: run it under a TERM-sending timeout. Each case starts its own three processes and stops them at its end. Runtime ≈ 15-40 min.
+# First-party probes use Baboon UEBA only (including versions, login and the binary WebSocket); MCP keeps JSON-RPC.
+# Node 24 (in .#chronicle) runs the checked-in Chronicle/Haystack codecs for probes and self-check in a persistent pipe
+# helper, closed by EOF. Manure uses its generated Python bridge. No service request or response is passed in argv.
 #
 # Pass rules (fixed before any run; spec §9 verbatim; a case that does not exercise its path is INVALID, not PASS):
 #   1. Before PostgreSQL: cluster stopped, start the three, start PostgreSQL after 10 s → one `database-wait
@@ -84,7 +87,8 @@
 #      terminated (pg_terminate_backend true for each latched one) and gone, latches released; per role the §10 fence:
 #      latch, NOLOGIN, terminate until none remains (≤ 30 s), release, a new login refused 28000. Probes every 1 s for the
 #      30 s from NOLOGIN's confirmed commit (rolcanlogin read back false): Chronicle REST = GET /api/ingest/uploads (Ingest bearer), MCP = tools/call ingest_status, WS = a
-#      new /api/ws socket (Hello, IngestStatus); Haystack item GET = POST /api/v1/get of a seeded item; Manure =
+#      new /api/ws socket (ArchiveHelpOffer with Hello, then ClientEnvelope with IngestStatus); Haystack item GET =
+#      POST /api/v1/get of a seeded item; Manure =
 #      ListArtifacts. Pass (every set): every probe ok ≤ 15 s after the terminations and ≤ 15 s after each LOGIN; the
 #      three processes alive with their PIDs at the end. Pass (POOL): ≥ 1 fenced answer of every probe type and
 #      every one unavailable within queueTimeout + connectTimeout + 1 s of the process's own configuration (11 s here),

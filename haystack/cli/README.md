@@ -104,9 +104,16 @@ Revisions use the generated i32 bounds. Document JSON numeric source
 tokens (`9007199254740993`, `0.10`, `1e2`, `-0`) remain exact; duplicate keys,
 invalid Unicode and exponent overflow are rejected rather than rounded.
 
-The sole current generated Baboon1.0.0 request/response codecs are compiled from
-`../generated/typescript`; nothing patches them. DTO shape checks close their
-TypeScript cast-only scalar boundary. `Item.document.json` is the exact document
+The domain API (1.0.0) and the account API use generated Baboon UEBA only.
+Upgrade the CLI and server together. The CLI requests `application/x-baboon-ueba`
+even for health and version probes; it rejects JSON or malformed responses and
+never retries with an older transport. Local command input, `--json` output,
+saved sessions and pending operations keep their existing formats. A pending
+write is replayed with its original document, CAS revision and request ID.
+
+Domain codecs are compiled from `../generated/typescript`; the standalone build
+copies the shared account codec from `../../shared/account-web` (or `ACCOUNT_WEB_ROOT`).
+DTO shape checks also validate local JSON inputs. `Item.document.json` is the exact document
 text, not a lossy parsed JS object. Retrieval's generated i64 `total` is decoded
 losslessly and encoded as a **decimal string** in JSON output. Search reports
 returned summaries, **not** a claimed corpus total. Retrieval keeps the server's
@@ -302,8 +309,9 @@ haystack watch --json --duration-ms 60000 --max-events 1000
 JSON mode is **NDJSON**, one `{ok:true,command:"watch",event:<LiveFrame>}` per
 changed frame. No progress banners or heartbeats appear on stdout. Errors still
 go to stderr and terminate nonzero; earlier events are not retracted. Human mode
-prints escaped frames. WS follows the current generated framing, application
-ping/pong plus transport heartbeat. Incoming frames are bounded to64KiB, matching
+prints escaped frames. Each WebSocket data message is one binary UEBA `LiveFrame`;
+text messages are rejected. Application ping/pong is independent of the transport
+heartbeat. Incoming frames are bounded to64KiB, matching
 the server's outgoing queue budget and admitting complete legal encoded keys.
 The client queue is bounded to64KiB/64frames, including pending delivery.
 No auto-reconnect or hidden cursor recovery occurs. Default bound60seconds or

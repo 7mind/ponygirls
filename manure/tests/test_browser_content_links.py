@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
-from uuid import uuid4
 
 import browser_fixtures as bf
 
@@ -299,20 +298,25 @@ class SeparateLinks(Links, unittest.TestCase):
     def test_artifact_that_turns_internal_is_opened_after_one_more_round(self):
         item = self.artifact("public")
         target = item["origin"] + NESTED
-        patch = bf.cp.dumps(bf.cp.ClientEnvelope(uuid4(), bf.cp.API_VERSION, bf.patch_command(item["artifact_id"], {"visibility": "internal"})))
+        patch = bf.browser_post(bf.patch_command(item["artifact_id"], {"visibility": "internal"}))
         # The dashboard's first read of the artifact is answered, then the artifact is made internal, then the
         # dashboard gets its answer.
         turning = """() => {
           const send = window.fetch.bind(window);
           window.fetch = async (url, init) => {
             const answer = await send(url, init);
-            if (init && typeof init.body === 'string' && init.body.includes('"GetArtifact"') && sessionStorage.getItem('turned') === null) {
-              sessionStorage.setItem('turned', '1');
-              await send('/api/current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: %s });
+            if (init?.body && new URL(url, location.href).pathname === '/api/current' && sessionStorage.getItem('turned') === null) {
+              const { decodeUeba } = await import('/current/BaboonSharedRuntime.js');
+              const { ClientEnvelope, Command_GetArtifact } = await import('/current/manure/api/index.js');
+              const request = decodeUeba(ClientEnvelope.binCodec(), new Uint8Array(init.body));
+              if (request.command instanceof Command_GetArtifact) {
+                sessionStorage.setItem('turned', '1');
+                await send('/api/current', %s);
+              }
             }
             return answer;
           };
-        }""" % json.dumps(patch.decode("utf-8"))
+        }""" % patch
         address = open_address(self.fix, item["artifact_id"], NESTED)
         out = self.run_checked(signed_in(self.fix) + [{"op": "addInitScript", "fn": turning}, {"op": "goto", "url": address},
                                                       arrived(target)])
