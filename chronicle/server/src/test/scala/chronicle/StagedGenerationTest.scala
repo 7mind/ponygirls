@@ -42,6 +42,21 @@ abstract class StagedGenerationCases(form: SpaceForm) extends munit.FunSuite {
     val base=Fixtures.snapshot()
     base.copy(source=source.getOrElse(base.source),expectedRevision=revision,messages=List(Message("m0",None,"user",text,None,0)),files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
+  test("staging preserves supplied annotator provenance and stores SQL NULL for each absent field") { database { (config,db,archive) =>
+    def recorded(owner: String,annotator: Option[(String,String,String)]): List[Option[String]] = {
+      archive.ingest(owner,request("staging"))
+      val claim=archive.claim(IndexProfileCatalog.current(config).knownProfiles,ClaimScope.Owner(owner),300).get
+      db.transaction { c =>
+        val staged=PassageStorage.stage(c,claim,1,annotator)
+        Sql.one(c,"SELECT annotator_model,annotator_revision,annotator_policy FROM ch_generations WHERE id=?",staged.generation) { r =>
+          List(Option(r.getString(1)),Option(r.getString(2)),Option(r.getString(3)))
+        }.get
+      }
+    }
+    assertEquals(recorded("a",None),List(None,None,None))
+    val provenance=("model-a","revision-b","policy-c")
+    assertEquals(recorded("b",Some(provenance)),provenance.toList.map(Some(_)))
+  }}
   /** One window of one fragment cut into `pieces` pieces of one passage: more than one search-row statement. */
   private val pieces=600
   private val text="p"*pieces
