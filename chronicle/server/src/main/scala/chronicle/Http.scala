@@ -12,12 +12,12 @@ import org.typelevel.ci.CIString
 import java.util.UUID
 import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountEvent,AccountRejection,AccountReply,AccountRequest,ClientAddress,IndexingAccountEndpoint,ImperativeAccountApi}
 import ponygirls.auth.boundary.{CallbackQuery,FlowCookie}
-import ponygirls.auth.http4s.AccountReplies
+import ponygirls.auth.http4s.{AccountHttp,AccountReplies}
 import ponygirls.auth.sso.{SignInDispatch,SignInReturn,SignInStart}
 import ponygirls.runtime.{CheckedIO,UebaHttp}
 import baboon.runtime.shared.BaboonBinCodec
 import scodec.bits.ByteVector
-import ponygirls.retrieval.{ModelsPlane,ModelsPlaneSettings}
+import ponygirls.retrieval.{ModelsHttp,ModelsPlane,ModelsPlaneSettings}
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
@@ -40,6 +40,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private type Refusal = (Status,Failure) => Response[IO]
   private def binaryFailure(status: Status,value: Failure): Response[IO] = UebaHttp.response(status,Failure.codecUeba,value)
   private def jsonFailure(status: Status,value: Failure): Response[IO] = json(status,Wire.encode(Failure.codecJson,value))
+  private def modelsFailure(status: Status,value: Failure): Response[IO] = UebaHttp.projected(status,Wire.encode(Failure.codecJson,value))
   private def statusOf(code: String): Status = code match { case "unauthorized" | "totp-required" => Status.Unauthorized; case "forbidden" | "pending-approval" => Status.Forbidden; case "not-found" => Status.NotFound; case "conflict" | "base-mismatch" | "upload-busy" | "content-mismatch" | "upload-expired" => Status.Conflict; case "gone" => Status.Gone; case "too-large" | "record-too-large" => Status.PayloadTooLarge; case "range-not-satisfiable" => Status.RangeNotSatisfiable; case "rate-limited" => Status.TooManyRequests; case "unavailable" => Status.ServiceUnavailable; case _ => Status.BadRequest }
   private def failure(d: DomainError,render: Refusal = binaryFailure): Response[IO] = {
     val status = statusOf(d.code)
@@ -65,7 +66,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   }
   private def accountBoundary(r: Request[IO],mutating: Boolean): Unit = {
     browserBoundary(r,mutating)
-    if(mutating) Check(r.headers.headers.count(_.name==CIString("Content-Type"))==1 && r.contentType.exists(_.mediaType==MediaType.application.json),"invalid","Content-Type application/json required")
+    if(mutating) Check(UebaHttp.hasBodyType(r),"invalid","UEBA content type required")
   }
   /** Whether the request's one `Host` is the authority of `origin`: its host, and its port or the scheme's. */
   private def hostOf(r: Request[IO],origin: java.net.URI): Boolean = {
@@ -88,20 +89,21 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case List(Http.allAccountScopes) => true
     case _ => throw DomainError("invalid","invalid account scopes header")
   }
-  private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountJson.parseUtf8)
+  private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountHttp.decode(r,_))
   private def accountEmpty(j: io.circe.Json): Unit = Check(j.asObject.exists(_.isEmpty),"invalid","empty object required")
-  private def accountOk: Response[IO] = json(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
-  private def handleAccount(io: => IO[Response[IO]]): IO[Response[IO]] = handleBrowser(io,shared=true)
+  private def accountOk: Response[IO] = UebaHttp.projected(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
+  // Gate only routes actually mounted here: a disabled account feature must stay a plain 404.
+  private def handleAccount(r: Request[IO])(io: => IO[Response[IO]]): IO[Response[IO]] = AccountHttp.serve(r)(handleBrowser(io,shared=true))
   private def handleBrowser(io: => IO[Response[IO]],shared: Boolean): IO[Response[IO]] = {
     def refused(code: String): Response[IO] = {
       val safe=AccountJson.code(code)
-      if(shared) json(statusOf(code),AccountJson.failure(code))
+      if(shared) UebaHttp.projected(statusOf(code),AccountJson.failure(code))
       else binaryFailure(statusOf(code),Failure(safe,safe.replace('-',' ')))
     }
     IO.defer(io).handleErrorWith {
       case d: DomainError => IO.pure(refused(d.code))
       case a: AccountFailure => IO.pure(refused(a.code))
-      case error if Http.tooLarge(error) => IO.pure(failure(Http.tooLargeFailure,if(shared) jsonFailure else binaryFailure))
+      case error if Http.tooLarge(error) => IO.pure(if(shared) refused(Http.tooLargeFailure.code) else failure(Http.tooLargeFailure))
       case error if Http.databaseUnavailable(error) => IO(logger.warn("account request refused: database unavailable")) *>
         IO.pure(retryAfter(refused("unavailable"),Http.unavailableRetryAfterSeconds))
       case _ => IO(logger.error("account request failed")) *> IO.pure(refused("unavailable"))
@@ -118,12 +120,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   }
   /** The `Set-Cookie` header that `addCookie` writes for the session cookie: the cookie's rendering. Chronicle keeps nothing
     * open for a session, so a replaced session ends nothing here. Uncancelable: a reply's events are logged all or none. */
-  private def accountReply(reply: AccountReply): CheckedIO[Nothing,Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,json,event => IO(audit(event)),
+  private def accountReply(reply: AccountReply): CheckedIO[Nothing,Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,UebaHttp.projected,event => IO(audit(event)),
     secret => Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString),IO.unit))).map(Right(_))
   /** The existing account boundary, then a shared dispatcher; logs audit events after its transaction commits. */
   private def accountOperation(r: Request[IO],plane: AccountPlane,strictRead: Boolean = false)(dispatch: AccountRequest => IO[AccountReply]): IO[Response[IO]] = {
     val mutating=r.method!=Method.GET
-    val answered=handleAccount {
+    val answered=handleAccount(r) {
       val body=IO(accountBoundary(r,mutating)).flatMap { _ =>
         if(mutating) accountBody(r).map(Some(_))
         else if(strictRead) r.body.take(1).compile.last.timeout(30.seconds).map { first =>
@@ -147,12 +149,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * switched on, before the body is read; the body; then the request's `Origin` is the sign-in origin, or the start is
     * refused before the dispatcher counts it or seals a flow (the flow cookie is set for the host at which the
     * callback is accepted). No session is asked. The flow cookie is added beside what the reply sets. */
-  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r) {
     IO { accountBoundary(r,true); SignInDispatch.served(Some(access.settings),provider).getOrElse(throw DomainError("not-found","no such sign-in")) }.flatMap { served =>
       accountBody(r).flatMap { body =>
         Check(r.headers.headers.filter(_.name==CIString("Origin")).map(_.value)==List(served.signIn.origin.toString),"forbidden","Origin not allowed")
         plane.signIn.start(Some(access.settings),SignInStart(provider,Some(body),clientAddress(r))).flatMap { started =>
-          IO.uncancelable(_ => AccountReplies.signInStarted(started,json,event => IO(audit(event)),sessionHeader,IO.unit,value => flowCookie(Some(value))))
+          IO.uncancelable(_ => AccountReplies.signInStarted(started,UebaHttp.projected,event => IO(audit(event)),sessionHeader,IO.unit,value => flowCookie(Some(value))))
         }
       }
     }
@@ -165,9 +167,9 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * on and the request's authority is the sign-in origin's; no `Authorization`; no body; at most one session cookie
     * and one flow cookie; the query (`CallbackQuery.parse`). Everything after that is the dispatcher's redirect, which
     * clears the flow cookie beside the session cookie it sets; a refusal of the boundary leaves the flow cookie.
-    * Every answer carries `Cache-Control: no-store` (`json`) and `Referrer-Policy: no-referrer`: the address holds
+    * Every answer carries `Cache-Control: no-store` (`UebaHttp.projected`) and `Referrer-Policy: no-referrer`: the address holds
     * the code. Chronicle keeps nothing open for a session, so a replaced session ends nothing here. */
-  private def signInReturn(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+  private def signInReturn(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r) {
     def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
     IO {
       Check(count("Origin")<=1 && count("Host")==1 && count("Cookie")<=1 && count("Sec-Fetch-Site")<=1,"forbidden","ambiguous browser credentials")
@@ -181,20 +183,20 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       val query=CallbackQuery.parse(r.uri.query.renderString)
       SignInReturn(provider,query.code,query.state,query.error,query.issuer,r.cookies.find(_.name==flowCookieName).map(_.content),presentedSession(r),clientAddress(r))
     }}.flatMap(presented => plane.signIn.complete(Some(access.settings),auth.imperative(access),presented)).flatMap { answer =>
-      IO.uncancelable(_ => AccountReplies.signInAnswer(answer,json,event => IO(audit(event)),sessionHeader,IO.unit,flowCookie(None)))
+      IO.uncancelable(_ => AccountReplies.signInAnswer(answer,UebaHttp.projected,event => IO(audit(event)),sessionHeader,IO.unit,flowCookie(None)))
     }
   }.map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
   private def signInResponse(refused: => Response[IO])(result: Either[java.time.Duration,Response[IO]]): Response[IO] =
     result.fold(wait => retryAfter(refused,Http.retryAfterSeconds(wait)),identity)
-  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount {
+  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount(r) {
     val address=clientAddress(r)
     IO(accountBoundary(r,true)) *> plane.browser.accountLogin(address,BrowserAccessModule.checked(accountBody(r)))(
       body => AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),Some(body),accountActors(r),None,presentedSession(r),address),
       body => IO(AccountJson.decodeLogin(body)).attemptNarrow[AccountFailure])(
       accountReply,{
-        case None => retryAfter(json(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds)
-        case Some((user,secret)) => json(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
-      }).rethrow.map(signInResponse(json(Status.TooManyRequests,AccountJson.failure("rate-limited"))))
+        case None => retryAfter(UebaHttp.projected(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds)
+        case Some((user,secret)) => UebaHttp.projected(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+      }).rethrow.map(signInResponse(UebaHttp.projected(Status.TooManyRequests,AccountJson.failure("rate-limited"))))
   }.map(AccountReplies.unavailableRetryAfter)
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
@@ -243,12 +245,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private lazy val modelsPlane: Option[ModelsPlane] = models match {
     case ModelsMount.Mounted(serving) => Some(serving.plane(ModelsPlaneSettings(
       authorized = request => IO.blocking { accountBoundary(request,false); auth.browser(cookie(request)); () },
-      respond = json,
+      respond = UebaHttp.projected,
       refused = {
-        case Http.modelsNotFound => failure(DomainError("not-found","no such models endpoint"),jsonFailure)
-        case Http.modelsInvalid => failure(DomainError("invalid","query parameters are not supported"),jsonFailure)
-        case Http.modelsUnavailable => unavailable(jsonFailure)
-        case _ => json(Status.InternalServerError,Wire.encode(Failure.codecJson,Failure("unavailable","request failed")))
+        case Http.modelsNotFound => failure(DomainError("not-found","no such models endpoint"),modelsFailure)
+        case Http.modelsInvalid => failure(DomainError("invalid","query parameters are not supported"),modelsFailure)
+        case Http.modelsUnavailable => unavailable(modelsFailure)
+        case _ => modelsFailure(Status.InternalServerError,Failure("unavailable","request failed"))
       },
       report = line => IO(logger.log(izumi.logstage.api.Log.Level.Error)(izumi.logstage.api.Log.Message.raw(line))))))
     case ModelsMount.Absent(_) => None
@@ -256,35 +258,35 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   /** A request under `/api/models/` of a server with the Models view: the plane's answer, and then the caller once
     * more. A session that ended while the readings were read is `unauthorized` whatever the plane answered, a refusal
     * of its own included; the answer sets no cookie. */
-  private def modelsAnswer(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleJson {
-    plane.browser.modelsAnswer(ArchiveIO.checked(IO.defer(modelsPlane.get.routes(r))),cookie(r)).rethrow
+  private def modelsAnswer(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = ModelsHttp.serve(r) {
+    handle(plane.browser.modelsAnswer(ArchiveIO.checked(IO.defer(modelsPlane.get.routes(r))),cookie(r)).rethrow,modelsFailure)
   }
   private def declaredRoutes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = HttpRoutes.of[IO] {
     case r if Http.mounted(models) && r.uri.path.renderString.startsWith(Http.modelsSpace) => modelsAnswer(r,plane)
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => accountLogin(r,plane)
-    case r @ GET -> Root / "api" / "account" / "v1" => handleAccount { IO.blocking {
+    case r @ GET -> Root / "api" / "account" / "v1" => handleAccount(r) { IO.blocking {
       accountBoundary(r,false)
       val all=accountScopesAll(r)
       val secret=cookie(r)
       val (user,tokens)=auth.account(auth.browser(secret),all)
-      json(Status.Ok,AccountJson.account(user,tokens,Vector("Ingest","Read","Raw")++Option.when(all)(JobOperations.scope))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+      UebaHttp.projected(Status.Ok,AccountJson.account(user,tokens,Vector("Ingest","Read","Raw")++Option.when(all)(JobOperations.scope))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
     } }
-    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handleAccount(r) {
       IO(accountBoundary(r,true)) *> accountBody(r).flatMap { j => IO.blocking {
         accountEmpty(j)
         auth.accountLogout(auth.browser(cookie(r)),accountActors(r))
         accountOk.addCookie(sessionCookie("",0))
       }}
     }
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handleAccount(r) {
       IO { accountBoundary(r,true); accountScopesAll(r) }.flatMap(all => accountBody(r).flatMap { j => IO.blocking {
         val (name,scopes)=AccountJson.decodeIssue(j)
         val secret=cookie(r)
         val issued=auth.issueAccountToken(auth.browser(secret),name,scopes,accountActors(r),all)
-        json(Status.Ok,AccountJson.issued(issued)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
+        UebaHttp.projected(Status.Ok,AccountJson.issued(issued)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       }})
     }
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handleAccount {
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handleAccount(r) {
       IO(accountBoundary(r,true)) *> accountBody(r).flatMap { j => IO.blocking {
         accountEmpty(j)
         val secret=cookie(r)
