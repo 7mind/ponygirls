@@ -2,7 +2,7 @@
  * The in-memory service behind a loopback HTTP listener that speaks the wire form of contract 0.2.0, so that the
  * HTTP clients run the contract over real HTTP and the wire cases have a server to talk to. It does what the server's
  * transport does before the rules (`blabber/README.md`, "API"; the pilot's `http/Http.scala` and `http/Wire.scala`;
- * rulings R9, R10 and R16): the version header, the credential (a bearer token, the session cookie and the actor header),
+ * rulings R9, R10 and R16): UEBA negotiation, the version header, the credential (a bearer token, the session cookie and the actor header),
  * then the body, which must be the exact encoding of its DTO. The live socket (`GET /api/v1/live`) is a WebSocket over the
  * same listener, in the server's order: the version header, the caller (a bearer token is `forbidden`; no valid
  * credential is upgraded and closed with 4401), exactly one `Origin` that is the service's own (the bridge's, or one of
@@ -12,14 +12,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Duplex } from "node:stream";
-import { Failure, Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { encodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { Failure } from "@ponygirls/blabber-api/blabber/api/Failure.js";
 import { BlabberFailure, FAILURE_CODE, FAILURE_STATUS, isFailureCode, PROTOCOL_VERSION } from "../client.ts";
 import { ACTOR_HEADER, PLAIN_HTTP_COOKIE, VERSION_HEADER } from "../http.ts";
-import { CODEC_CONTEXT, type Operation, OPERATION_NAMES, OPERATIONS, type RequestOf } from "../operations.ts";
+import { type Operation, OPERATION_NAMES, OPERATIONS } from "../operations.ts";
 import { LIVE_PATH } from "../live.ts";
 import { acceptValue, closePayload, encodeFrame, FrameReader, OPCODE, validKey, type WireFrame } from "../websocket.ts";
-import { conforms } from "../../../api-shapes/shapes.ts";
-import { REQUEST_SHAPES } from "./exact.ts";
+import { decodeRequest, maxRequestBytes } from "./exact.ts";
 import type { LiveCaller } from "./live.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Credential, MemoryBlabber } from "./service.ts";
@@ -28,11 +28,6 @@ import type { Credential, MemoryBlabber } from "./service.ts";
 const BEARER = /^bearer /i;
 const BEARER_LENGTH = "Bearer ".length;
 const MS_PER_SECOND = 1000;
-/** The largest request, as the pilot bounds it (`Http.maxRequestBytes`): a post whose every body byte is escaped. */
-const ESCAPED_BYTE = 6;
-const RECIPIENT_BYTES = 68;
-const ENVELOPE_BYTES = 8192;
-const JSON_MEDIA_TYPE = "application/json";
 
 export interface HttpBridge {
   /** `http://127.0.0.1:<port>`. */
@@ -55,15 +50,29 @@ const CLOSE_REASON: Readonly<Record<number, string>> = {
 };
 const STATUS_TEXT: Readonly<Record<number, string>> = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 500: "Internal Server Error" };
 
-function send(response: ServerResponse, status: number, body: unknown, headers: Record<string, string>): void {
-  response.writeHead(status, { "Content-Type": JSON_MEDIA_TYPE, "Cache-Control": "no-store", ...headers });
-  response.end(JSON.stringify(body));
+function send(response: ServerResponse, status: number, body: Uint8Array, headers: Record<string, string>): void {
+  response.writeHead(status, { "Content-Type": UEBA_MEDIA_TYPE, "Cache-Control": "no-store", ...headers });
+  response.end(body);
+}
+
+function declared(request: IncomingMessage, name: string): boolean {
+  const values = request.headersDistinct[name];
+  return values?.length === 1 && values[0]!.trim().toLowerCase() === UEBA_MEDIA_TYPE;
+}
+
+function empty(response: ServerResponse, status: number): void {
+  response.writeHead(status, { "Cache-Control": "no-store" });
+  response.end();
+}
+
+function failureBytes(error: BlabberFailure): Uint8Array {
+  return encodeUeba(Failure.binCodec(), new Failure(error.code, error.detail, error.reason ?? undefined));
 }
 
 function refuse(response: ServerResponse, error: BlabberFailure): void {
   if (!isFailureCode(error.code)) throw new Error(`the service produced a code outside the contract: ${error.code}`);
   const headers: Record<string, string> = error.retryAfterMs === null ? {} : { "Retry-After": String(Math.ceil(error.retryAfterMs / MS_PER_SECOND)) };
-  send(response, FAILURE_STATUS[error.code], Failure_JsonCodec.instance.encode(CODEC_CONTEXT, new Failure(error.code, error.detail, error.reason ?? undefined)), headers);
+  send(response, FAILURE_STATUS[error.code], failureBytes(error), headers);
 }
 
 function invalid(message: string): BlabberFailure {
@@ -73,7 +82,8 @@ function invalid(message: string): BlabberFailure {
 async function read(request: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of request) {
+  if (Number(request.headers["content-length"]) > maxBytes) return null;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += (chunk as Buffer).length;
     if (size > maxBytes) return null;
     chunks.push(chunk as Buffer);
@@ -111,24 +121,6 @@ function credentialOf(request: IncomingMessage): Credential {
 
 function routeOf(method: string | undefined, path: string): Operation | undefined {
   return OPERATION_NAMES.find((operation) => OPERATIONS[operation].method === method && OPERATIONS[operation].path === path);
-}
-
-/** The body of a `POST`, refused unless it is the exact encoding of the operation's request DTO. */
-function decode<K extends Operation>(operation: K, contentType: string | undefined, body: Buffer): RequestOf<K> {
-  const codec = OPERATIONS[operation].request;
-  const shape = REQUEST_SHAPES[operation];
-  if (codec === null || shape === undefined) throw new Error(`${operation} has no request body`);
-  if (contentType === undefined || contentType.split(";")[0]!.trim().toLowerCase() !== JSON_MEDIA_TYPE) throw invalid("application/json required");
-  let json: unknown;
-  try {
-    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
-  } catch {
-    throw invalid("malformed JSON");
-  }
-  if (!conforms(shape, json)) {
-    throw invalid("request does not match the contract: every member is required (an absent optional value is null), numbers are 32-bit integers, no other member is accepted");
-  }
-  return codec.decode(CODEC_CONTEXT, json);
 }
 
 function forbidden(message: string): BlabberFailure {
@@ -197,9 +189,10 @@ function liveCredential(request: IncomingMessage): Credential {
 function refuseUpgrade(socket: Duplex, error: BlabberFailure): void {
   if (!isFailureCode(error.code)) throw new Error(`the service produced a code outside the contract: ${error.code}`);
   const status = FAILURE_STATUS[error.code];
-  const body = JSON.stringify(Failure_JsonCodec.instance.encode(CODEC_CONTEXT, new Failure(error.code, error.detail, error.reason ?? undefined)));
-  socket.end(`HTTP/1.1 ${status} ${STATUS_TEXT[status]}\r\nContent-Type: ${JSON_MEDIA_TYPE}\r\nCache-Control: no-store\r\n`
-    + `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+  const body = failureBytes(error);
+  socket.write(`HTTP/1.1 ${status} ${STATUS_TEXT[status]}\r\nContent-Type: ${UEBA_MEDIA_TYPE}\r\nCache-Control: no-store\r\n`
+    + `Content-Length: ${body.byteLength}\r\nConnection: close\r\n\r\n`);
+  socket.end(body);
 }
 
 /** The frames of one switched connection, to and from the service's socket. The listener answers a control ping itself. */
@@ -210,7 +203,7 @@ function serveSocket(service: MemoryBlabber, socket: Duplex, head: Buffer, calle
     socket.write(encodeFrame(frame, false));
   };
   const endpoint = service.openLive(caller, {
-    text: (text) => write({ final: true, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") }),
+    binary: (bytes) => write({ final: true, opcode: OPCODE.binary, payload: Buffer.from(bytes) }),
     ping: (payload) => write({ final: true, opcode: OPCODE.ping, payload }),
     close: (code) => {
       write({ final: true, opcode: OPCODE.close, payload: closePayload(code, CLOSE_REASON[code] ?? "") });
@@ -228,12 +221,12 @@ function serveSocket(service: MemoryBlabber, socket: Duplex, head: Buffer, calle
       traffic.received += 1;
       const frame = read.frame;
       switch (frame.opcode) {
-        case OPCODE.text: endpoint.text(new TextDecoder("utf-8").decode(frame.payload), frame.final); break;
+        case OPCODE.binary: endpoint.binary(frame.payload, frame.final); break;
         case OPCODE.continuation: endpoint.continuation(); break;
         case OPCODE.ping: write({ final: true, opcode: OPCODE.pong, payload: frame.payload }); break;
         case OPCODE.pong: endpoint.pong(frame.payload); break;
         case OPCODE.close: endpoint.close(); break;
-        default: endpoint.binary();
+        default: endpoint.unsupported();
       }
     }
   };
@@ -253,15 +246,10 @@ function serveSocket(service: MemoryBlabber, socket: Duplex, head: Buffer, calle
 }
 
 /** Runs one operation with the request in `body` and returns the encoding of its result. */
-async function serve<K extends Operation>(service: MemoryBlabber, operation: K, credential: Credential, contentType: string | undefined,
-  body: Buffer | null, signal: AbortSignal): Promise<unknown> {
-  const route = OPERATIONS[operation];
-  const supply = (): RequestOf<K> => {
-    if (route.request === null) return undefined as RequestOf<K>;
-    if (body === null) throw new BlabberFailure(FAILURE_CODE.tooLarge, "request too large", null, null, null);
-    return decode(operation, contentType, body);
-  };
-  return route.result.encode(CODEC_CONTEXT, await service.invoke(operation, credential, supply, signal));
+async function serve<K extends Operation>(service: MemoryBlabber, operation: K, credential: Credential,
+  body: Buffer | null, signal: AbortSignal): Promise<Uint8Array> {
+  const result = await service.invoke(operation, credential, () => decodeRequest(operation, body), signal);
+  return encodeUeba(OPERATIONS[operation].result, result);
 }
 
 /**
@@ -269,7 +257,6 @@ async function serve<K extends Operation>(service: MemoryBlabber, operation: K, 
  * the live socket accepts as the service's own besides the bridge's (a page served from elsewhere).
  */
 export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimits, port: number, pageOrigins: readonly string[]): Promise<HttpBridge> {
-  const maxRequestBytes = limits.bodyBytes * ESCAPED_BYTE + limits.recipients * RECIPIENT_BYTES + ENVELOPE_BYTES;
   const traffic = new Map<number, LiveTraffic>();
   let origins: readonly string[] = [];
   /** Switched connections, which the HTTP server no longer closes. */
@@ -281,13 +268,14 @@ export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimi
     const gone = new AbortController();
     response.on("close", () => { if (!response.writableEnded) gone.abort(); });
     try {
-      const body = await read(request, maxRequestBytes);
       // A request of the live route that does not switch protocols: refused by the admission, at the latest as no upgrade.
       if (request.method === "GET" && path === LIVE_PATH) {
         liveAdmission(service, request, origins);
         throw invalid("websocket upgrade required");
       }
+      if (!declared(request, "accept")) return empty(response, 406);
       const operation = routeOf(request.method, path ?? "");
+      if (operation !== undefined && OPERATIONS[operation].request !== null && !declared(request, "content-type")) return empty(response, 415);
       // R52: versions and health need no credential and ignore Host, Origin and the version header.
       if (operation !== "versions" && operation !== "health") {
         versionChecked(request);
@@ -296,17 +284,20 @@ export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimi
       }
       if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null, null);
       if (query !== undefined) throw invalid("query parameters are not supported");
-      send(response, 200, await serve(service, operation, credentialOf(request), single(request, "Content-Type"), body, gone.signal), {});
+      const body = await read(request, maxRequestBytes(operation, limits));
+      send(response, 200, await serve(service, operation, credentialOf(request), body, gone.signal), {});
     } catch (error) {
       if (response.destroyed) return;
       if (error instanceof BlabberFailure) refuse(response, error);
       else throw error;
+    } finally {
+      request.resume();
     }
   };
   const server: Server = createServer((request, response) => {
-    handle(request, response).catch((error: unknown) => {
+    handle(request, response).catch(() => {
       // A defect of the bridge or the service: a status outside the contract, which fails the case that caused it.
-      if (!response.headersSent) send(response, 500, { code: "defect", message: String(error) }, {});
+      if (!response.headersSent) empty(response, 500);
       else response.destroy();
     });
   });

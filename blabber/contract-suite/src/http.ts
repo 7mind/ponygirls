@@ -1,14 +1,15 @@
 /**
- * The HTTP clients of the contract: generated DTOs through the generated JSON codecs (`operations.ts`). A session
+ * The HTTP clients of the contract: generated DTOs through the generated UEBA codecs (`operations.ts`). A session
  * client sends its bearer token; a person client sends the browser's cookie, `Origin`, and the actor of its tab
  * (design, sections 4.4 and 4.5). Neither follows redirects. A failure response becomes a `BlabberFailure` with the
  * server's code, status and `Retry-After`. A body that is not exactly the route's result, or a refusal's `Failure`,
  * is `invalid-response`.
  */
-import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
-import { BlabberFailure, CLIENT_CODE, type PersonClient, PROTOCOL_VERSION, type SessionClient, type TokenSearchClient } from "./client.ts";
-import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
-import { CODEC_CONTEXT, type Operation, OPERATIONS, RESULT_SHAPES, type RequestOf, type ResultOf } from "./operations.ts";
+import { decodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { Failure } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
+import { BlabberFailure, CLIENT_CODE, FAILURE_STATUS, isFailureCode, type PersonClient, PROTOCOL_VERSION, type SessionClient, type TokenSearchClient } from "./client.ts";
+import { encodeRequest, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "./operations.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
 export const ACTOR_HEADER = "X-Account-Actor";
@@ -16,6 +17,41 @@ export const ACTOR_HEADER = "X-Account-Actor";
 export const PLAIN_HTTP_COOKIE = "blabber-dev";
 const MS_PER_SECOND = 1000;
 const RETRY_AFTER_SECONDS = /^\d{1,9}$/;
+
+/** Bound the fixture's HTTP replies, including those without a Content-Length, before decoding. */
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function invalidResponse(status: number): BlabberFailure {
+  return new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${status} without a valid UEBA response`, status, null, null);
+}
+
+export async function responseBytes(response: Response): Promise<Uint8Array> {
+  if (response.headers.get("Content-Type")?.toLowerCase() !== UEBA_MEDIA_TYPE || response.body === null
+    || Number(response.headers.get("Content-Length")) > MAX_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw invalidResponse(response.status);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks, length);
+    length += value.byteLength;
+    if (length > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      throw invalidResponse(response.status);
+    }
+    chunks.push(value);
+  }
+}
+
+/** Failure.code is a string in the model, with the allowed codes and statuses specified by the contract. */
+export function readFailure(status: number, bytes: Uint8Array): Failure {
+  const failure = decodeUeba(Failure.binCodec(), bytes);
+  if (!isFailureCode(failure.code) || FAILURE_STATUS[failure.code] !== status) throw invalidResponse(status);
+  return failure;
+}
 
 class Transport {
   private readonly origin: string;
@@ -29,38 +65,33 @@ class Transport {
   async call<K extends Operation>(operation: K, credentials: Record<string, string>, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
     const route = OPERATIONS[operation];
     if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
-    const headers: Record<string, string> = { Accept: "application/json", [VERSION_HEADER]: PROTOCOL_VERSION, ...credentials };
-    let body: string | undefined;
+    const headers: Record<string, string> = { Accept: UEBA_MEDIA_TYPE, [VERSION_HEADER]: PROTOCOL_VERSION, ...credentials };
+    let body: Uint8Array<ArrayBuffer> | undefined;
     if (route.request !== null) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(route.request.encode(CODEC_CONTEXT, request));
+      headers["Content-Type"] = UEBA_MEDIA_TYPE;
+      body = encodeRequest(route.request, request);
     }
     let response: Response;
-    let text: string;
+    let bytes: Uint8Array;
     try {
       response = await this.fetch(`${this.origin}${route.path}`, { method: route.method, headers, body, redirect: "manual", signal });
-      text = await response.text();
+      bytes = await responseBytes(response);
     } catch (error) {
       if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
-      throw new BlabberFailure(CLIENT_CODE.network, error instanceof Error ? error.message : String(error), null, null, null);
+      if (error instanceof BlabberFailure) throw error;
+      throw new BlabberFailure(CLIENT_CODE.network, "the request did not complete", null, null, null);
     }
-    // The generated decoders cast and do not validate: a body is read through its exact shape first (`blabber/api-shapes`).
-    let json: unknown;
+    let failure: Failure;
     try {
-      json = JSON.parse(text);
-    } catch {
-      throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a JSON body`, response.status, null, null);
-    }
-    if (response.status === 200) {
-      if (!conforms(RESULT_SHAPES[operation], json)) {
-        throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response of ${route.path} is not its DTO`, response.status, null, null);
+      if (response.status === 200) {
+        const result = decodeUeba(route.result, bytes);
+        if (result instanceof SearchResult && result.hits.some((hit) => !Number.isFinite(hit.score))) throw invalidResponse(response.status);
+        return result;
       }
-      return route.result.decode(CODEC_CONTEXT, json);
+      failure = readFailure(response.status, bytes);
+    } catch {
+      throw invalidResponse(response.status);
     }
-    if (!conforms(SHAPES.Failure, json)) {
-      throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a Failure body`, response.status, null, null);
-    }
-    const failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, json);
     const retryAfter = response.headers.get("Retry-After");
     const retryAfterMs = retryAfter !== null && RETRY_AFTER_SECONDS.test(retryAfter) ? Number(retryAfter) * MS_PER_SECOND : null;
     throw new BlabberFailure(failure.code, failure.message, response.status, retryAfterMs, failure.reason ?? null);
