@@ -100,10 +100,21 @@ final class ProviderSignInRaceSuite extends munit.FunSuite {
     AccountSql.establish(c, declared.users, "adam", None).session.credential
   }
   /** The imperative core as an adapter on the shared tables wires it: the library's sessions and history on the connection. */
-  private def core(c: Connection): ImperativeAccounts = {
-    val sessions = new SharedAccountSessions(c, owner => owner, () => ImperativeAccountSql.directory(c, settings, declared))
-    ImperativeAccountSql.accounts(c, settings, declared, sessions, sessions, derived, Clock.fixed(At, ZoneOffset.UTC))
+  private def core(c: Connection): ImperativeAccounts = core(c, settings)
+  private def core(c: Connection, configured: Option[ImperativeSettings]): ImperativeAccounts = {
+    val sessions = new SharedAccountSessions(c, owner => owner, () => ImperativeAccountSql.directory(c, configured, declared))
+    ImperativeAccountSql.accounts(c, configured, declared, sessions, sessions, derived, Clock.fixed(At, ZoneOffset.UTC))
   }
+  /** The configuration that assigns these identities to the declared administrator: a unit of the reconciliation
+    * reads it, while the other unit of a case read the one before, which assigns none. */
+  private def assigning(identities: ExternalIdentity*): Option[ImperativeSettings] =
+    settings.map(active => active.copy(sso = active.sso.map(_.copy(declared = identities.map(_.key -> "adam").toMap))))
+  /** One unit of the whole reconciliation: whether more is left, and what it changed. */
+  private def reconciling(configured: Option[ImperativeSettings])(c: Connection): (Boolean, Vector[Reconciled]) = {
+    val reconciler = core(c, configured)
+    (reconciler.reconcileIdentities(), reconciler.reconciled)
+  }
+  private def superseded(account: String, action: ReconciledAction): Reconciled = Reconciled(account, action, Some(acme), Some("adam"))
   private def person(login: String, group: String): ExternalIdentity = ExternalIdentity(IdentityKey(acme, "tenant-race", s"subject-$login"),
     IdentityDisplay(Some(login), None, None), Asserted(Map(memberOf -> Set(group))))
   private def signIn(identity: ExternalIdentity)(c: Connection): ProviderSignIn = core(c).providerSignIn(identity, fingerprint, None, applications = true) match {
@@ -180,5 +191,47 @@ final class ProviderSignInRaceSuite extends munit.FunSuite {
     val (flagged, signedIn) = behind(c => core(c).setAdmin(adam, "mona", true, "synthetic admin password"), signIn(mona))
     assertEquals((flagged, account(signedIn)), (Completed(()), ("mona", false)))
     assertEquals(committed(c => new PostgresImperativeUsers(c).user("mona").map(_.admin)), Some(true))
+  }
+
+  test("a reconciliation beside a sign-in of the account it supersedes, in each order: behind the sign-in it ends the session that the sign-in made; ahead of it the sign-in is refused; no session of the account is left") {
+    prepared()
+    val (nora, olga) = (person("nora", "staff"), person("olga", "staff"))
+    Vector(nora, olga).foreach(identity => committed(signIn(identity)))
+    val (signedIn, behindIt) = behind(signIn(nora), reconciling(assigning(nora)))
+    assertEquals((account(signedIn), behindIt), (("nora", false), (false, Vector(superseded("nora", ReconciledAction.Disabled)))))
+    val (ahead, refused) = behind(reconciling(assigning(nora, olga)), signIn(olga))
+    assertEquals((ahead, refused), ((false, Vector(superseded("olga", ReconciledAction.Disabled))), ProviderSignIn.Refused(SignInRefusal.Disabled, Some("olga"))))
+    assertEquals(rows, Rows(Vector("nora" -> AccountStatus.Disabled, "olga" -> AccountStatus.Disabled), Vector(Some("nora"), Some("olga")), Map.empty))
+  }
+
+  test("a reconciliation beside a token issue of the account it supersedes, in each order: it waits for the issue by the account's own exclusion and revokes the token it then finds; ahead of it, the issue finds no session; no token of the account authenticates") {
+    prepared()
+    val (pola, rosa) = (person("pola", "staff"), person("rosa", "staff"))
+    def session(identity: ExternalIdentity): AccountCredential = committed(signIn(identity)) match {
+      case ProviderSignIn.Established(signedIn, true) => signedIn.session.credential
+      case other => fail(s"expected an account made and signed in, got $other")
+    }
+    val (polaSession, rosaSession) = (session(pola), session(rosa))
+    def directory(c: Connection): Vector[AccountUser] = ImperativeAccountSql.directory(c, settings, declared)
+    def issue(credential: AccountCredential)(c: Connection): Either[String, String] =
+      try Right(AccountSql.issue(c, directory(c), credential, "Race client").secret) catch { case AccountFailure(code) => Left(code) }
+    val (issued, behindIt) = behind(issue(polaSession), reconciling(assigning(pola)))
+    assertEquals((issued.isRight, behindIt), (true, (false, Vector(superseded("pola", ReconciledAction.Disabled)))))
+    val (ahead, refused) = behind(reconciling(assigning(pola, rosa)), issue(rosaSession))
+    assertEquals((ahead, refused), ((false, Vector(superseded("rosa", ReconciledAction.Disabled))), Left("unauthorized")))
+    assertEquals(committed(c => (issued.toOption.flatMap(AccountSql.bearer(c, directory(c), _)), new PostgresAccounts(c).allTokens.map(row => row.owner -> row.revoked))),
+      (None, Vector("pola" -> true)))
+    assertEquals(rows.sessions, Map.empty[String, Int])
+  }
+
+  test("two reconciliations at once: the one behind finds the store at rest") {
+    prepared()
+    val (sara, tess) = (person("sara", "staff"), person("tess", "guests"))
+    Vector(sara, tess).foreach(identity => committed(signIn(identity)))
+    val configured = assigning(sara, tess)
+    val (first, second) = behind(reconciling(configured), reconciling(configured))
+    assertEquals(first, (false, Vector(superseded("sara", ReconciledAction.Disabled), superseded("tess", ReconciledAction.Deleted))))
+    assertEquals(second, (false, Vector.empty[Reconciled]))
+    assertEquals(rows, Rows(Vector("sara" -> AccountStatus.Disabled), Vector(Some("sara")), Map.empty))
   }
 }

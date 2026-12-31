@@ -84,8 +84,20 @@ final class ClickHouseProviderSignInRaceSuite extends munit.FunSuite {
     assertEquals(outcome.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)), "the unit that commits second fails conflict-with-writer")
   private def kinds(db: TestDatabase, kind: String): Vector[String] = state(db).collect { case (`kind`, key, _) => key }
 
-  private def core(store: AccountStore, derived: Derived): ImperativeAccounts =
-    store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), derived, clock, new LifecycleRecord)
+  private def core(store: AccountStore, derived: Derived): ImperativeAccounts = core(store, derived, settings)
+  private def core(store: AccountStore, derived: Derived, configured: ImperativeSettings): ImperativeAccounts =
+    store.imperative(Some(configured), declared, () => store.directory(Some(configured), declared), derived, clock, new LifecycleRecord)
+  /** The configuration that assigns these identities to the declared administrator: a unit of the reconciliation
+    * reads it, while the other unit of a case read the one before, which assigns none. */
+  private def assigning(identities: ExternalIdentity*): ImperativeSettings =
+    settings.copy(sso = settings.sso.map(_.copy(declared = identities.map(_.key -> "root").toMap)))
+  /** One unit of the whole reconciliation: whether more is left, and what it changed. */
+  private def reconciling(storage: ClickHouseAccountStorage, configured: ImperativeSettings)(gate: Held): IO[(Boolean, Vector[Reconciled])] = storage.transaction { store =>
+    gate.pass()
+    val reconciler = core(store, Derived.none, configured)
+    (reconciler.reconcileIdentities(), reconciler.reconciled)
+  }
+  private def superseded(account: String, action: ReconciledAction): Reconciled = Reconciled(account, action, Some(acme), Some("root"))
   private def person(login: String, group: String): ExternalIdentity = ExternalIdentity(IdentityKey(acme, "tenant-race", s"subject-$login"),
     IdentityDisplay(Some(login), None, None), Asserted(Map(memberOf -> Set(group))))
   private def signIn(storage: ClickHouseAccountStorage, identity: ExternalIdentity)(gate: Held): IO[ProviderSignIn] = storage.transaction { store =>
@@ -176,6 +188,63 @@ final class ClickHouseProviderSignInRaceSuite extends munit.FunSuite {
         beside.after(signIn(one, gina)(unheld).unsafeRunSync())
         if (beside.group == "staff") assertEquals(sessionsOf(db, "gina"), 0)
       }
+    }
+  }
+
+  test("a reconciliation and a sign-in of the account it supersedes read the same state: whichever commits second fails conflict-with-writer; made again, the reconciliation ends the session that the sign-in made, and the sign-in is refused; no session of the account is left") {
+    processes { (db, one, other) =>
+      prepared(one)
+      val (nora, olga) = (person("nora", "staff"), person("olga", "staff"))
+      Vector(nora, olga).foreach(identity => signIn(one, identity)(unheld).unsafeRunSync())
+      val (lostReconciliation, signedIn) = overtaken(reconciling(one, assigning(nora)), signIn(other, nora)(unheld))
+      conflict(lostReconciliation)
+      assertEquals((account(signedIn), sessionsOf(db, "nora")), (("nora", false), 2))
+      assertEquals(reconciling(one, assigning(nora))(unheld).unsafeRunSync(), (false, Vector(superseded("nora", ReconciledAction.Disabled))))
+      val (lostSignIn, reconciled) = overtaken(signIn(one, olga), reconciling(other, assigning(nora, olga))(unheld))
+      conflict(lostSignIn)
+      assertEquals(reconciled, (false, Vector(superseded("olga", ReconciledAction.Disabled))))
+      assertEquals(signIn(one, olga)(unheld).unsafeRunSync(), ProviderSignIn.Refused(SignInRefusal.Disabled, Some("olga")))
+      assertEquals(Vector("nora", "olga").map(sessionsOf(db, _)), Vector(0, 0))
+    }
+  }
+
+  test("a reconciliation and a token issue of the account it supersedes read the same state: whichever commits second fails conflict-with-writer; made again, the reconciliation revokes the token that was issued, and the issue finds no session; no token of the account authenticates") {
+    processes { (db, one, other) =>
+      prepared(one)
+      val (pola, rosa) = (person("pola", "staff"), person("rosa", "staff"))
+      def session(identity: ExternalIdentity): AccountCredential = signIn(one, identity)(unheld).unsafeRunSync() match {
+        case ProviderSignIn.Established(signedIn, true) => signedIn.session.credential
+        case other => fail(s"expected an account made and signed in, got $other")
+      }
+      val (polaSession, rosaSession) = (session(pola), session(rosa))
+      def issue(storage: ClickHouseAccountStorage, credential: AccountCredential)(gate: Held): IO[Either[String, String]] = storage.transaction { store =>
+        gate.pass()
+        try Right(store.issue(store.directory(Some(settings), declared), credential, "Race client").secret) catch { case AccountFailure(code) => Left(code) }
+      }
+      val (lostReconciliation, issued) = overtaken(reconciling(one, assigning(pola)), issue(other, polaSession)(unheld))
+      conflict(lostReconciliation)
+      assertEquals(reconciling(one, assigning(pola))(unheld).unsafeRunSync(), (false, Vector(superseded("pola", ReconciledAction.Disabled))))
+      val (lostIssue, reconciled) = overtaken(issue(one, rosaSession), reconciling(other, assigning(pola, rosa))(unheld))
+      conflict(lostIssue)
+      assertEquals((reconciled, issue(one, rosaSession)(unheld).unsafeRunSync()), ((false, Vector(superseded("rosa", ReconciledAction.Disabled))), Left("unauthorized")))
+      val authenticating = one.transaction(store => issued.toOption.flatMap(store.bearer(store.directory(Some(settings), declared), _))).unsafeRunSync()
+      assertEquals((issued.isRight, authenticating, Vector("pola", "rosa").map(sessionsOf(db, _))), (true, None, Vector(0, 0)))
+      assertEquals(kinds(db, AccountKinds.TokenOwner).map(_.takeWhile(_ != '/')), Vector(UnitRows.ownerKey("pola")))
+    }
+  }
+
+  test("two reconciliations read the same state: one commits, the other fails conflict-with-writer and, made again, finds the store at rest") {
+    processes { (db, one, other) =>
+      prepared(one)
+      val (sara, tess) = (person("sara", "staff"), person("tess", "guests"))
+      Vector(sara, tess).foreach(identity => signIn(one, identity)(unheld).unsafeRunSync())
+      val configured = assigning(sara, tess)
+      val (lost, won) = overtaken(reconciling(one, configured), reconciling(other, configured)(unheld))
+      conflict(lost)
+      assertEquals(won, (false, Vector(superseded("sara", ReconciledAction.Disabled), superseded("tess", ReconciledAction.Deleted))))
+      val before = state(db)
+      assertEquals((reconciling(one, configured)(unheld).unsafeRunSync(), state(db)), ((false, Vector.empty[Reconciled]), before))
+      assertEquals((kinds(db, AccountKinds.ImperativeUser), kinds(db, AccountKinds.Identity), sessionsOf(db, "sara")), (Vector("sara"), Vector(sara.key.digest), 0))
     }
   }
 }

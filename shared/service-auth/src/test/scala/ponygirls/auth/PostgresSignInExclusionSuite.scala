@@ -1,11 +1,13 @@
 package ponygirls.auth
 
 import cats.effect.unsafe.implicits.global
+import java.net.URI
 import java.nio.file.Files
 import java.sql.{Connection, DriverManager}
 import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.auth.sso.{ExternalSignIn, IdentityKey, PasswordForm, ProviderName, RuleOutcome, StoredIdentity}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -216,5 +218,100 @@ final class PostgresSignInExclusionSuite extends munit.FunSuite {
       "the session of the password change")
     // The changed password signs in.
     assertEquals(said(new Caller().signIn(ChangedPassword)), "completed", "the changed password")
+  }
+
+  // ---- the users list, which reconciles, beside a password sign-in: each takes its owners in one call ----
+
+  private def identity(account: String): IdentityKey = IdentityKey(ProviderName.parse("acme").get, "tenant-exclusion", s"subject-$account")
+  /** The declared directory and the configuration under which an administrator lists: the configuration assigns the
+    * identities of these accounts to the declared user. */
+  private lazy val listing = DeclaredDirectory(Vector(AccountUser("dora", "human", "Dora", Some("dora"), Some(FastPasswordHasher.hash(RightPassword.toCharArray)), true,
+    AccountOrigin.Declarative)), Set.empty)
+  private def assigning(accounts: String*): ImperativeSettings = settings.copy(sso = Some(ExternalSignIn(URI.create("https://tool.example.org"), Vector.empty, Vector.empty,
+    RuleOutcome.Deny, Duration.ofDays(7), PasswordForm.Shown, accounts.map(identity(_) -> "dora").toMap)))
+  /** A service's sessions in front of the library's that tell when the core has taken the owners' exclusion. */
+  private final class Excluding(library: AccountSessions, taken: () => Unit) extends AccountSessions {
+    def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = { library.lockOwners(declarative, imperative); taken() }
+    def sessionOwner(secret: String): Option[String] = library.sessionOwner(secret)
+    def live(session: AccountCredential): Boolean = library.live(session)
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = library.establish(user, replaced)
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = library.establishEnding(user, replaced, lifetime)
+    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = library.revokeSessions(userId, keep)
+    def revokeTokens(userId: String): Unit = library.revokeTokens(userId)
+    def activated(user: AccountUser): Unit = library.activated(user)
+    def updated(user: AccountUser): Unit = library.updated(user)
+    override def adminChanged(userId: String): Unit = library.adminChanged(userId)
+    override def holds(userId: String): Boolean = library.holds(userId)
+  }
+  /** The users list of the administrator `session`, in a unit on a connection of its own. `pausing`: once its core has
+    * taken the owners' exclusion, in whatever call, the unit tells so and waits there until the case releases it. */
+  private final class Lister(session: AccountCredential, configured: ImperativeSettings, pausing: Boolean) {
+    val excluded = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    @volatile var backend = 0
+    def apply(): AccountOutcome[Vector[ListedAccount]] = committed { c =>
+      backend = scalar(c, "SELECT pg_backend_pid()")
+      val store = SharedAccountStorage.store(c, fingerprints => fingerprints, AccountRules.standard, AccountEffects.none)
+      val library = store.sessions(() => store.directory(Some(configured), listing))
+      val sessions = new Excluding(library, () => if (pausing) {
+        excluded.countDown()
+        awaited(release, "the list was never released")
+      })
+      store.imperativeOver(Some(configured), listing, sessions, library, Derived.none, clock).listUsers(session)
+    }
+  }
+
+  test("the users list, which reconciles, beside a password sign-in that names the account it supersedes and presents the lister's session: each takes its " +
+      "owners in one call, so the sign-in waits behind a list that has taken its owners, the list behind a sign-in that decided, and both end") {
+    val admin = signedUp()
+    // The lister is an administrator. Two accounts of provider sign-in are in use; their names come before the
+    // administrator's in the order of the owners, so a list that took its own owner first and theirs in a second
+    // call would hold what the sign-in waits for and wait for what the sign-in holds.
+    committed { c =>
+      val users = new PostgresImperativeUsers(c)
+      val carol = users.user(Name).getOrElse(fail("no row"))
+      users.updateUser(carol.copy(admin = true))
+      Vector("alma", "anna").foreach { name =>
+        users.insertUser(carol.copy(id = name, admin = false, totpLastStep = ImperativeAccounts.NoAuthenticator))
+        users.putIdentity(StoredIdentity(identity(name), Some(name), None, None, None, RuleOutcome.Admit, None, carol.createdAt, carol.createdAt))
+        new PostgresAccounts(c).insertSession(StoredSession(s"session-$name", name, Secrets.digest(s"synthetic session of $name"), Secrets.digest(carol.passwordHash), None))
+      }
+    }
+    def signing(caller: Caller, name: String): Callable[String] = () => caller(_.login(name, WrongPassword, None, Some(admin.session.secret))) match {
+      case LoginDecision.Imperative(outcome) => said(outcome)
+      case LoginDecision.NotImperative => throw new AssertionError("the sign-in was not decided by the imperative core")
+    }
+    def listed(lister: Lister, name: String): Callable[Option[(AccountStatus, Option[ListedSuperseded])]] = () => lister() match {
+      case Completed(accounts) => accounts.find(_.id == name).map(account => (account.status, account.signIn.flatMap(_.superseded)))
+      case other => throw new AssertionError(s"the list: ${said(other)}")
+    }
+    val ended = Some((AccountStatus.Disabled, Some(ListedSuperseded(Some("dora")))))
+    val executor = Executors.newFixedThreadPool(2)
+    val (waiter, pausing) = (new Caller(held = true), new Lister(admin.session.credential, assigning("alma"), pausing = true))
+    val (holder, behind) = (new Caller(holding = true), new Lister(admin.session.credential, assigning("alma", "anna"), pausing = false))
+    try {
+      val refusedBehind = executor.submit(signing(waiter, "alma"))
+      awaited(waiter.derived, "the sign-in's check was not made")
+      val listedAhead = executor.submit(listed(pausing, "alma"))
+      awaited(pausing.excluded, "the list did not take the owners' exclusion")
+      waiter.release.countDown()
+      awaitBlockedBy(pausing.backend, 1)
+      pausing.release.countDown()
+      val ahead = (listedAhead.get(30, TimeUnit.SECONDS), refusedBehind.get(30, TimeUnit.SECONDS))
+      assertEquals(ahead, (ended, "rejected: Unauthorized"), "the list ahead of the sign-in")
+
+      val refusedAhead = executor.submit(signing(holder, "anna"))
+      awaited(holder.decided, "the sign-in did not reach the end of its deciding unit")
+      val listedBehind = executor.submit(listed(behind, "anna"))
+      awaitBlockedBy(holder.backend, 1)
+      holder.release.countDown()
+      val later = (refusedAhead.get(30, TimeUnit.SECONDS), listedBehind.get(30, TimeUnit.SECONDS))
+      assertEquals(later, ("rejected: Unauthorized", ended), "the list behind the sign-in")
+    } finally {
+      Vector(waiter.release, pausing.release, holder.release).foreach(_.countDown())
+      executor.shutdownNow()
+      ()
+    }
+    assertEquals(committed(c => scalar(c, "SELECT count(*) FROM ponygirls_account_sessions WHERE owner IN ('alma','anna')")), 0)
   }
 }
