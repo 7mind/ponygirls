@@ -11,10 +11,36 @@
 //   c. a person no rule admits is back at the sign-in card with a refusal and no session;
 //   d. a person whose attribute the issuer withdrew is refused although the account exists, and Users marks it.
 //
+// Then one account for a person whose identity configuration assigns to a declared user (shared/service-auth/README.md,
+// "The accounts that nobody can sign in to"), with the server started again in the middle:
+//
+//   e. a person who is a declared user signs in before configuration assigns the identity: the application's name had
+//      to avoid the declared one, Users marks it, and the approval cannot be sent before the administrator has confirmed
+//      that this is another person;
+//   f. the person uses the second account; another declared user leaves an application, and an account that a rule
+//      admits;
+//   g. Users gives, for each of the three identities, the object that assigns it to its declared user. The
+//      administrator disables the admitted account, and the deletion is offered for that row alone;
+//   h. the harness stops the server and starts it again on the same store, with these objects in its configuration.
+//      Before anyone has asked for the users, the session of the second account is ended, and the server has written
+//      one line for each account that its start ended;
+//   i. the administrator's pages still show the list of before the start: the approval of the application and the
+//      enabling of the disabled account are refused, and each page reads the list again;
+//   j. the accounts are superseded: neither approved nor enabled nor given a role, and the administrator deletes them;
+//   k. the person signs in with the provider and is the declared user; every identity has one account.
+//
 // A harness calls `startFlowIssuer` before it starts its server, puts the returned `block` into the server's
-// configuration as `accounts.sso`, and then `runSignInFlow`. The outcome of every sign-in is read from the wire (the
-// word in the `Location` of the callback's `303`); the page is asked for its state (`data-view`, `data-row-id`), and
-// by wording only where it has no other handle: the names of the controls that are clicked.
+// configuration as `accounts.sso`, and then `runSignInFlow`. Its configuration declares the administrator (`admin`:
+// login and password) and a second user to whom an identity can be assigned (`colleague`: login). What the steps from
+// h on need of the service it gives as `server`: `restart(assigned)` stops the server and starts it again on the same
+// store, with each `identity` of `assigned` ([{ login, identity }]) an element of `identities` of the declared user
+// with that login; `events()` answers the account events that the server has written to its output, each as the
+// object of its fields.
+//
+// The outcome of every sign-in is read from the wire (the word in the `Location` of the callback's `303`), and so is
+// what the server answered the page; the page is asked for its state (`data-view`, `data-row-id`, the marks and the
+// controls of a row by `data-account-mark` and `data-account-action`), and by wording only where it has no other
+// handle: the names of the controls that are clicked.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -31,6 +57,10 @@ const UI_TIMEOUT_MS = 30_000;
 const POLL_MS = 50;
 // The account's own reads of the shared page: either answers `user.id`.
 const ACCOUNT_READS = [ACCOUNT_ROOT, `${ACCOUNT_ROOT}/profile`];
+// What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
+const ACCOUNT_REQUEST_HEADERS = { Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
+// The event of an account that the server ended by itself (shared/service-auth/README.md, "Events").
+const SUPERSEDED = 'account.sso.superseded';
 const VIEWPORT = { width: 1440, height: 900 };
 const PAGE_TEXT_LIMIT = 1500;
 const FAILED_REQUEST_LIMIT = 12;
@@ -61,7 +91,7 @@ export async function startFlowIssuer({ directory, serviceOrigin }) {
   return { issuer, block };
 }
 
-export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launchOptions, evidenceDir }) {
+export async function runSignInFlow({ baseUrl, issuer, admin, colleague, server, browserType, launchOptions, evidenceDir }) {
   assert.ok(evidenceDir === null || path.isAbsolute(evidenceDir), 'evidenceDir is null or absolute');
   assert.notEqual(new URL(baseUrl).hostname, new URL(issuer.origin).hostname, 'the issuer is another site than the service');
   const started = Date.now();
@@ -69,7 +99,14 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
   const observed = [];
   let current = 'setup';
   let shots = 0;
-  for (const person of [ADMITTED, REVIEWED, UNKNOWN]) issuer.person(person.subject, claims(person));
+  // The two declared users as the issuer knows them: an identity has the login of its declared user, so the name that
+  // the service derives for its account has to avoid the declared one. The colleague has two identities there.
+  const persons = {
+    dana: { subject: 'subject-dana', login: admin.login, name: 'Dana Example', team: GUESTS },
+    egon: { subject: 'subject-egon', login: colleague.login, name: 'Egon Example', team: GUESTS },
+    egonAtWork: { subject: 'subject-egon-at-work', login: colleague.login, name: 'Egon Example', team: STAFF },
+  };
+  for (const person of [ADMITTED, REVIEWED, UNKNOWN, ...Object.values(persons)]) issuer.person(person.subject, claims(person));
 
   const browser = await browserType.launch(launchOptions);
   // One browser of one person. `exchanges` holds every answered request, in the order of the answers:
@@ -124,11 +161,21 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
   const userButton = (page, login) => page.locator('button.user-button').filter({ hasText: login });
   const section = (page, view) => page.locator(`[data-account-outlet] section[data-view="${view}"]`);
   const userRow = (page, id) => section(page, 'users').locator(`tr[data-row-id="${id}"]`);
+  // The account that the dashboard takes the person for: it names it on the outlet of the account page, which is hidden.
+  const signedInAs = (page, id) => page.locator(`[data-account-outlet][data-account-user-id="${id}"]`).waitFor({ state: 'attached' });
   async function openSignedOut(page) {
     await page.goto(`${baseUrl}/`);
     await loginCard(page).waitFor();
   }
   const sessionCookies = async record => (await record.context.cookies(baseUrl)).filter(cookie => !cookie.name.endsWith(FLOW_COOKIE_SUFFIX));
+  async function signInAsAdministrator(record) {
+    await openSignedOut(record.page);
+    const card = loginCard(record.page);
+    await card.getByLabel('Username', { exact: true }).fill(admin.login);
+    await card.getByLabel('Password', { exact: true }).fill(admin.password);
+    await button(card, 'Sign in').click();
+    await userButton(record.page, admin.login).waitFor();
+  }
 
   // The person the issuer signs in clicks the provider's button on the sign-in card. Answers what the callback said:
   // { word, user, from, exchanges: this device's exchanges from the click on (from that index) }, once `arrived` (a locator) is there.
@@ -147,6 +194,41 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
     assert.ok(returned[0].location.startsWith(`/${FRAGMENT}`), `the callback sends the browser to ${returned[0].location}`);
     const fragment = new URLSearchParams(`word=${returned[0].location.slice(1 + FRAGMENT.length)}`);
     return { word: fragment.get('word'), user: fragment.get('user'), from, exchanges };
+  }
+  // A row of Users says what the account is by its marks (`data-account-mark`) and what can be done by its controls
+  // (`data-account-action`), which are buttons of the row or items of its menu.
+  const rowMark = (page, id, mark) => userRow(page, id).locator(`[data-account-mark="${mark}"]`);
+  const rowActions = (page, id) => userRow(page, id).locator('[data-account-action]').evaluateAll(nodes => nodes.map(node => node.dataset.accountAction));
+  // The dialog that a control of a row opens.
+  async function rowControl(page, id, action) {
+    await userRow(page, id).waitFor();
+    const control = userRow(page, id).locator(`[data-account-action="${action}"]`);
+    if (!await control.isVisible()) await userRow(page, id).locator('button[aria-haspopup="menu"]').click();
+    await control.click();
+    const opened = page.locator('dialog[open]');
+    await opened.waitFor();
+    return opened;
+  }
+  const confirmButton = opened => opened.locator('button[type="submit"]');
+  // The object that a dialog of Users gives for `identities` of a declared user.
+  const declarationIn = async opened => JSON.parse(await opened.locator('[data-account-identity-fragment]').textContent());
+  async function dismiss(page, opened) {
+    await page.keyboard.press('Escape');
+    await opened.waitFor({ state: 'detached' });
+  }
+  const userRoute = (id, action) => `${ACCOUNT_ROOT}/admin/users/${id}/${action}`;
+  // What `send` makes the Users page post to `route`: the first such request with its answer, and the list that the
+  // page reads when it has the answer.
+  async function posted(record, route, send) {
+    const to = (method, pathname) => response => response.request().method() === method && new URL(response.url()).pathname === pathname;
+    const [answer, list] = await Promise.all([record.page.waitForResponse(to('POST', route)), record.page.waitForResponse(to('GET', `${ACCOUNT_ROOT}/admin/users`)), send()]);
+    return { status: answer.status(), sent: answer.request().postDataJSON(), answer: await answer.json(), users: (await list.json()).users };
+  }
+  // The account read with the cookies of a person's browser, sent beside the page: its status, and the account that
+  // it answers. A dashboard that has noticed by itself that its session ended has no such read left to make.
+  async function accountRead(record) {
+    const response = await record.context.request.get(`${baseUrl}${ACCOUNT_ROOT}`, { headers: ACCOUNT_REQUEST_HEADERS });
+    return { status: response.status(), user: response.ok() ? (await response.json()).user.id : null };
   }
   // The administrator's Users list, read again: the page's view, and what the server answered the page for it.
   async function openUsers(record) {
@@ -214,12 +296,7 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
       assert.deepEqual(await sessionCookies(bruno), [], 'a sign-in that waits leaves no session');
       await shot(bruno.page, 'waiting');
 
-      await openSignedOut(operator.page);
-      const card = loginCard(operator.page);
-      await card.getByLabel('Username', { exact: true }).fill(admin.login);
-      await card.getByLabel('Password', { exact: true }).fill(admin.password);
-      await button(card, 'Sign in').click();
-      await userButton(operator.page, admin.login).waitFor();
+      await signInAsAdministrator(operator);
       const listed = (await openUsers(operator)).find(user => user.id === brunoAccount);
       assert.equal(listed.standing, 'waiting', 'Users is told that the account waits');
       await shot(operator.page, 'users-waiting');
@@ -255,6 +332,148 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
       // The page's mark of that standing is a warning chip in the account's row.
       await userRow(operator.page, amberAccount).locator('.chip-warn').waitFor();
       await shot(operator.page, 'users-no-longer-admitted');
+    });
+
+    const dana = await device(`${persons.dana.name}, who is ${admin.login}`);
+    const egon = await device(`${persons.egon.name}, who is ${colleague.login}`);
+    const operatorElsewhere = await device(`${admin.login} (another browser)`);
+    // The accounts that the sign-ins make, the declared users, and what configuration is to assign: [{ login, identity }].
+    let duplicate = null, application = null, disabledAccount = null, adminId = null, colleagueId = null;
+    const assigned = [];
+    await step('e. a declared user applies before configuration assigns the identity: Users marks the name, and the approval waits for the confirmation that this is another person', async () => {
+      const applied = await signInWithProvider(dana, persons.dana, dana.page.locator('[data-view="sso-pending"]'));
+      assert.equal(applied.word, 'pending');
+      duplicate = applied.user;
+
+      const { page } = operator;
+      const users = await openUsers(operator);
+      const declared = login => users.find(user => user.source === 'declarative' && user.login === login).id;
+      adminId = declared(admin.login);
+      colleagueId = declared(colleague.login);
+      assert.equal(users.find(user => user.id === duplicate).namesake, adminId, 'Users is told whose name the derived name had to avoid');
+      await rowMark(page, duplicate, 'namesake').waitFor();
+      await shot(page, 'users-namesake');
+      const opened = await rowControl(page, duplicate, 'approve');
+      const distinct = opened.locator('input[type="checkbox"]');
+      assert.equal(await confirmButton(opened).isDisabled(), true, 'the approval cannot be sent before the confirmation');
+      await shot(page, 'approval-of-a-namesake');
+      const approval = await posted(operator, userRoute(duplicate, 'approve'), async () => {
+        // Enter in the box sends nothing either.
+        await distinct.press('Enter');
+        await distinct.check();
+        await confirmButton(opened).click();
+      });
+      assert.deepEqual([approval.status, approval.sent], [200, { distinctFrom: adminId }], 'the first approval on the wire is the confirmed one, and it names the declared user');
+      await opened.waitFor({ state: 'detached' });
+    });
+
+    await step('f. the person uses the second account; another declared user leaves an application, and an account that a rule admits', async () => {
+      const signedIn = await signInWithProvider(dana, persons.dana, userButton(dana.page, persons.dana.login));
+      assert.deepEqual([signedIn.word, signedIn.user], ['ok', duplicate]);
+      await signedInAs(dana.page, duplicate);
+      assert.deepEqual(await accountRead(dana), { status: 200, user: duplicate });
+      const applied = await signInWithProvider(egon, persons.egon, egon.page.locator('[data-view="sso-pending"]'));
+      assert.equal(applied.word, 'pending');
+      application = applied.user;
+      const admitted = await signInWithProvider(egon, persons.egonAtWork, userButton(egon.page, persons.egon.login));
+      assert.equal(admitted.word, 'ok');
+      disabledAccount = admitted.user;
+    });
+
+    await step('g. Users gives what assigns each identity; the administrator disables the admitted account, and the deletion is offered for that row alone', async () => {
+      const { page } = operator;
+      await openUsers(operator);
+      // An account in use that has the name of a declared user: "Link to … instead" gives the object and sends nothing.
+      for (const [id, login] of [[duplicate, admin.login], [disabledAccount, colleague.login]]) {
+        const link = await rowControl(page, id, 'link');
+        assert.equal(await confirmButton(link).count(), 0, 'the dialog has nothing to send');
+        assigned.push({ login, identity: await declarationIn(link) });
+        await shot(page, 'link-instead');
+        await dismiss(page, link);
+      }
+      // An application gives it in its approval, which is not given here.
+      const waiting = await rowControl(page, application, 'approve');
+      assigned.push({ login: colleague.login, identity: await declarationIn(waiting) });
+      await dismiss(page, waiting);
+      assert.deepEqual(assigned.map(entry => entry.identity.subject), [persons.dana, persons.egonAtWork, persons.egon].map(person => person.subject), 'each object names the identity of its account');
+
+      const disabling = await rowControl(page, disabledAccount, 'disable');
+      const disabled = await posted(operator, userRoute(disabledAccount, 'enabled'), () => confirmButton(disabling).click());
+      assert.equal(disabled.status, 200);
+      await disabling.waitFor({ state: 'detached' });
+      await userRow(page, disabledAccount).locator('[data-account-action="enable"]').waitFor();
+      // [what the list says, what the row offers] of the account in use, the application and the disabled account.
+      const deletion = await Promise.all([duplicate, application, disabledAccount].map(async id =>
+        [disabled.users.find(user => user.id === id).deletable === true, (await rowActions(page, id)).includes('delete')]));
+      assert.deepEqual(deletion, [[false, false], [false, false], [true, true]], 'the list calls the disabled account alone deletable, and that row alone offers the deletion');
+      await shot(page, 'users-before-the-assignment');
+      // The administrator's other browser shows the same list, with the enabling. Both pages stay as they are until
+      // step i.
+      await signInAsAdministrator(operatorElsewhere);
+      await openUsers(operatorElsewhere);
+      await userRow(operatorElsewhere.page, disabledAccount).locator('[data-account-action="enable"]').waitFor();
+    });
+
+    await step('h. the server starts again with the identities assigned: its start ends the second account and the application, and writes a line for each', async () => {
+      await server.restart(assigned);
+      // Nobody has asked this server for the users: what follows is what its start did.
+      assert.equal((await accountRead(dana)).status, 401, 'the session of the second account ended with the start');
+      // Its page, loaded again, is the sign-in card.
+      await openSignedOut(dana.page);
+      const byTarget = (left, right) => left.target.localeCompare(right.target);
+      const ended = (await server.events()).filter(event => event.event === SUPERSEDED).map(({ target, outcome, declared }) => ({ target, outcome, declared }));
+      assert.deepEqual(ended.sort(byTarget), [{ target: duplicate, outcome: 'disabled', declared: adminId }, { target: application, outcome: 'deleted', declared: colleagueId }].sort(byTarget),
+        'one line for each account that the start ended, with its declared user; the account that was disabled before is left as it was');
+    });
+
+    // The list that each of the administrator's pages reads after its refusal.
+    const lists = new Map();
+    await step('i. pages that show the list of before the start: the approval of the application and the enabling of the disabled account are refused, and the list is read again', async () => {
+      const refused = async (record, id, action, route, refusal) => {
+        const opened = await rowControl(record.page, id, action);
+        const distinct = opened.locator('input[type="checkbox"]');
+        const result = await posted(record, userRoute(id, route), async () => {
+          if (await distinct.count() > 0) await distinct.check();
+          await confirmButton(opened).click();
+        });
+        assert.deepEqual([result.status, result.answer.error.code], refusal, `the ${action} of ${id}`);
+        await opened.locator('[role="alert"]:visible').waitFor();
+        await shot(record.page, `${action}-refused`);
+        await dismiss(record.page, opened);
+        lists.set(record, result.users);
+      };
+      await refused(operator, application, 'approve', 'approve', [404, 'not-found']);
+      assert.equal(lists.get(operator).some(user => user.id === application), false, 'the list has no such application');
+      await userRow(operator.page, application).waitFor({ state: 'detached' });
+      await refused(operatorElsewhere, disabledAccount, 'enable', 'enabled', [403, 'forbidden']);
+    });
+
+    await step('j. the accounts are superseded: neither approved nor enabled nor given a role; they hold nothing, and the administrator deletes them', async () => {
+      for (const [record, id, by] of [[operator, duplicate, adminId], [operatorElsewhere, disabledAccount, colleagueId]]) {
+        const { page } = record;
+        const listed = lists.get(record).find(user => user.id === id);
+        assert.deepEqual([listed.status, listed.superseded, listed.deletable], ['disabled', { by }, true], `Users is told that ${id} is superseded`);
+        await rowMark(page, id, 'superseded').waitFor();
+        const controls = await rowActions(page, id);
+        assert.deepEqual(['approve', 'enable', 'admin', 'delete'].filter(action => controls.includes(action)), ['delete'], `the controls of ${id}`);
+        await shot(page, 'users-superseded');
+        const removal = await rowControl(page, id, 'delete');
+        await shot(page, 'deletion');
+        const deletion = await posted(record, userRoute(id, 'delete'), () => confirmButton(removal).click());
+        assert.deepEqual([deletion.status, deletion.users.some(user => user.id === id)], [200, false], `the deletion of ${id}`);
+        await removal.waitFor({ state: 'detached' });
+        await userRow(page, id).waitFor({ state: 'detached' });
+      }
+    });
+
+    await step('k. the person signs in with the provider and is the declared user; every identity has one account', async () => {
+      const result = await signInWithProvider(dana, persons.dana, userButton(dana.page, persons.dana.login));
+      assert.deepEqual([result.word, result.user], ['ok', adminId]);
+      await signedInAs(dana.page, adminId);
+      assert.deepEqual(await accountRead(dana), { status: 200, user: adminId });
+      const users = await openUsers(operator);
+      const accounts = person => users.filter(user => (user.identities ?? []).some(identity => identity.subject === person.subject)).map(user => user.id);
+      assert.deepEqual([persons.dana, persons.egon, persons.egonAtWork].map(accounts), [[adminId], [colleagueId], [colleagueId]], 'each identity is listed under its declared user and under no other account');
     });
 
     for (const record of pages) assert.deepEqual(record.errors, [], `page errors of ${record.name}`);
