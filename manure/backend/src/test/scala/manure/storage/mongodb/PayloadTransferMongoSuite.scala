@@ -104,12 +104,9 @@ final class PayloadTransferMongoSuite extends PayloadTransferContract:
           configured <- MainHttpFixture.configure(base,token)(_.mapObject(_.remove("database")
             .add("storage","mongodb".asJson).add("mongodb",section(fs))))
           _ <- MainHttpFixture.serve(configured) { origin =>
-            val requestId = java.util.UUID.randomUUID()
-            val envelope = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(requestId,"1.0.0",wire.Command.Whoami()))
-            MainHttpFixture.request(origin,"POST","/api/current",Some(Exact.utf8(envelope.noSpaces)),
-              "Content-Type" -> "application/json","Authorization" -> ("Bearer " + token)).map { response =>
+            MainHttpFixture.submit(origin,wire.Command.Whoami(),Some(token)).map { (requestId,response) =>
               assertEquals(response.status,200)
-              assertEquals(CurrentWire.decode(wire.ServerEnvelope.codecJson,response.json).requestId,requestId)
+              assertEquals(response.envelope.requestId,requestId)
             }
           }
         yield ()

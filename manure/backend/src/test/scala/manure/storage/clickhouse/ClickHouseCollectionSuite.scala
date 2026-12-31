@@ -8,7 +8,7 @@ import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.time.Clock
-import java.util.UUID
+import ponygirls.wire.Ueba
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 import manure.*
@@ -58,11 +58,11 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   private def stageAge(stage: String): Long = stage.takeWhile(_ != '-').toLong
   private def field(line: String,name: String): String = line.split(' ').find(_.startsWith(name + "=")).get.split('=')(1)
   private def submit(origin: String,settings: Settings,cmd: wire.Command): IO[wire.Result] =
-    val body = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(UUID.randomUUID(),"1.0.0",cmd))
-    request(origin,"POST","/api/current",Some(Exact.utf8(body.noSpaces)),"Authorization" -> ("Bearer " + settings.ownerToken),
-      "Content-Type" -> "application/json").map { response =>
-      assertEquals(response.status,200,clue(response.body))
-      CurrentWire.decode(wire.ServerEnvelope.codecJson,response.json).result
+    MainHttpFixture.submit(origin,cmd,Some(settings.ownerToken)).map { (id,response) =>
+      assertEquals(response.status,200)
+      val answer = response.envelope
+      assertEquals(answer.requestId,id)
+      answer.result
     }
   private def serving[A](settings: Settings,delay: IO[Unit],log: String => IO[Unit],limits: EngineConfig => EngineConfig)
     (work: String => IO[A]): IO[A] = for
@@ -78,18 +78,18 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     submit(origin,settings,wire.Command.InitUpload("collection",wire.ArtifactKind.File,wire.Visibility.Public,None,
       List(wire.ManifestEntry.File(File,bytes.length.toLong,SecretCodec.sha256(bytes))),Nil,None,None))
       .map(_.asInstanceOf[wire.Result.UploadInitialized].artifactId)
-  private def putChunk(origin: String,id: String,token: String,bytes: Array[Byte]): IO[HttpResponse[String]] = IO.blocking {
+  private def putChunk(origin: String,id: String,token: String,bytes: Array[Byte]): IO[HttpResponse[Array[Byte]]] = IO.blocking {
     val req = HttpRequest.newBuilder(URI.create(s"$origin/api/current/artifacts/$id/chunks?path=$File&offset=0"))
-      .header("Authorization","Bearer " + token).header("Content-Type","application/octet-stream")
+      .header("Authorization","Bearer " + token).header("Content-Type","application/octet-stream").header("Accept",Ueba.MediaType)
       .header("X-Chunk-SHA256",SecretCodec.sha256(bytes)).timeout(java.time.Duration.ofSeconds(15))
       .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
     val client = HttpClient.newHttpClient()
-    try client.send(req,HttpResponse.BodyHandlers.ofString()) finally client.close()
+    try client.send(req,HttpResponse.BodyHandlers.ofByteArray()) finally client.close()
   }
   private def assertFetched(origin: String,id: String,bytes: Array[Byte],sha: String): IO[Unit] =
     request(origin,"GET",s"/api/current/artifacts/$id/files/$File/content",None).map { contents =>
-      assertEquals((contents.status,contents.body),(200,Exact.string(bytes)))
-      assertEquals(SecretCodec.sha256(Exact.utf8(contents.body)),sha)
+      assertEquals((contents.status,contents.bytes.toVector),(200,bytes.toVector))
+      assertEquals(SecretCodec.sha256(contents.bytes),sha)
     }
 
   private def proxy(db: TestDatabase): Resource[IO,FaultProxy] =
@@ -1020,7 +1020,8 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
                 response.flatMap(_.embedNever).flatMap { lost => for
                   receipts <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ManureKinds.Receipt}'")
                   _ <- IO {
-                    val result = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(lost.body())).result
+                    assertEquals(lost.headers().firstValue("Content-Type").orElse(""),Ueba.MediaType)
+                    val result = TestWire.decode(wire.ServerEnvelope.codecUeba,lost.body()).result
                     assertEquals(lost.statusCode(),503)
                     assertEquals(lost.headers().firstValue("Retry-After").orElse(""),"5")
                     assertEquals(result,CurrentWire.error("unavailable",None))
@@ -1029,7 +1030,11 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
                 yield () }
             }
             retried <- putChunk(origin,id,settings.ownerToken,bytes)
-            _ <- IO(assertEquals(retried.statusCode(),200,clue(retried.body())))
+            _ <- IO {
+              assertEquals(retried.statusCode(),200)
+              assertEquals(retried.headers().firstValue("Content-Type").orElse(""),Ueba.MediaType)
+              assertEquals(TestWire.decode(wire.ChunkReceipt.codecUeba,retried.body()).receivedBytes,bytes.length.toLong)
+            }
             _ <- submit(origin,settings,wire.Command.FinishUpload(id))
             _ <- assertFetched(origin,id,bytes,SecretCodec.sha256(bytes))
           yield () }

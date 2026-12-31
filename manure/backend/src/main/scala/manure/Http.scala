@@ -1,5 +1,7 @@
 package manure
 
+import baboon.runtime.shared.BaboonBinCodec
+import cats.data.Kleisli
 import cats.effect.IO
 import cats.syntax.all.*
 import fs2.Stream
@@ -13,9 +15,10 @@ import scala.concurrent.duration.*
 import ponygirls.auth.{AccountEvent,AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
 import ponygirls.auth.boundary.{CallbackQuery,FlowCookie,PresentedCallback}
 import ponygirls.auth.http4s.AccountReplies
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO,UebaHttp}
+import ponygirls.wire.Ueba
 
-/** Domain HTTP adapter. Raw bytes are NEVER put in generated JSON or read as an
+/** Domain HTTP adapter. Raw bytes are NEVER put in generated messages or read as an
   * entire file. Security context is resolved before route/body/domain effects.
   */
 final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: ServingModels,access: RequestAccess[CheckedIO],
@@ -130,17 +133,19 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     Response[IO](Status.fromInt(status).getOrElse(Status.InternalServerError)).withEntity(value.noSpaces)
       .putHeaders(raw("Content-Type","application/json"))
   private def envelope(id: UUID,result: wire.Result,status: Int = 200): Response[IO] =
-    json(CurrentWire.encode(wire.ServerEnvelope.codecJson,wire.ServerEnvelope(id,result)),status)
-  private def failure(id: UUID,error: Throwable): Response[IO] =
+    UebaHttp.response(Status.fromInt(status).getOrElse(Status.InternalServerError),wire.ServerEnvelope.codecUeba,wire.ServerEnvelope(id,result))
+  private def failure(id: UUID,error: Throwable,model: Boolean = false): Response[IO] =
     val (code,reason) = error match
       case d: DomainError => (d.code,d.reason)
       case e: AccountFailure => (e.code,None)
       case _ => ("unavailable",None)
-    val response = envelope(id,CurrentWire.error(code,reason),CurrentWire.status(code))
+    val result = CurrentWire.error(code,reason)
+    val status = CurrentWire.status(code)
+    val response = if model then json(CurrentWire.encode(wire.ServerEnvelope.codecJson,wire.ServerEnvelope(id,result)),status)
+      else envelope(id,result,status)
     if Set("unavailable","rate-limited","session-limit")(code) then response.putHeaders(raw("Retry-After","5")) else response
-  /** Rejection has no credential/body effects and cannot retain a keep-alive slot. */
-  def overloaded: Response[IO] = secure(failure(new UUID(0L,0L),DomainError("unavailable")),false)
-    .putHeaders(raw("Connection","close"))
+  private def earlyFailure(req: Request[IO],error: Throwable): Response[IO] =
+    if accountPath(req) then planeAnswer(accountFailure(error)) else failure(new UUID(0L,0L),error,model = modelsPath(req))
   private def body(req: Request[IO],cap: Int): IO[Array[Byte]] = IO {
     Require(header(req,"Transfer-Encoding").isEmpty, "bad-envelope")
     header(req,"Content-Length").foreach { value =>
@@ -153,11 +158,16 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
   private def bodiless(req: Request[IO]): IO[Unit] =
     IO(Require(header(req,"Transfer-Encoding").isEmpty && header(req,"Content-Length").forall(_.matches("0+")), "bad-envelope")) *>
       req.body.take(1).compile.last.flatMap(first => IO(Require(first.isEmpty, "bad-envelope")))
-  private def readJson(req: Request[IO]): IO[io.circe.Json] =
-    IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")) *>
-      body(req,config.limits.maxRequestBodyBytes).map { bytes =>
-        CurrentWire.parse(try Exact.string(bytes) catch case _: java.nio.charset.CharacterCodingException => throw DomainError("bad-envelope"))
-      }
+  /** The client must be able to read the reply before even a credential lookup or a chunk admission. */
+  private def negotiated(req: Request[IO],structuredBody: Boolean)(action: => IO[Response[IO]]): IO[Response[IO]] =
+    if !UebaHttp.accepts(req) then IO.pure(UebaHttp.notAcceptable)
+    else if structuredBody && !UebaHttp.hasBodyType(req) then IO.pure(UebaHttp.unsupportedMediaType)
+    else action
+  private def readEnvelope[A](req: Request[IO],codec: BaboonBinCodec[A]): IO[A] =
+    body(req,config.limits.maxRequestBodyBytes).map(bytes => Ueba.decode(codec,bytes).getOrElse(throw DomainError("bad-envelope")))
+  /** Only a fully decoded frame supplies a correlation id; all earlier errors have the nil id. */
+  private def correlated(id: UUID,version: String)(action: => IO[Response[IO]]): IO[Response[IO]] =
+    IO.defer { CurrentWire.requireVersion(version); action }.handleError(e => failure(id,e))
   private def accountPath(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
     path == "/api/account/v1" || path.startsWith("/api/account/v1/")
@@ -323,7 +333,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
   private def modelsRefused(code: String): Response[IO] = failure(new UUID(0L,0L),DomainError(code match
     case "not-found" => "not-found"
     case "invalid" => "bad-envelope"
-    case "unavailable" | "internal" => "unavailable"))
+    case "unavailable" | "internal" => "unavailable"),model = true)
   /** The paths of the models' plane, decided on the raw path like the account's: every request under them is the
     * plane's (`ponygirls.retrieval.ModelsPlane`). */
   private def modelsPath(req: Request[IO]): Boolean = req.uri.path.renderString.startsWith("/api/models/")
@@ -384,51 +394,54 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
   private val dashboardUiAssets = Set("ui/tokens.css","ui/components.css","ui/theme-init.js","ui/icons.js","ui/query-combobox.js","ui/overlay-menu.js","ui/fonts/InterVariable.woff2")
   private def dashboardAsset(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
-    req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))
-  private def api(req: Request[IO],ctx: Context): IO[Response[IO]] =
+    req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account-ueba.js","/account.css","/models.js","/models-client.js","/models-ueba.js","/models.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))
+  private def withCaller(req: Request[IO],ctx: Context)(action: (Head,Option[RequestCaller]) => IO[Response[IO]]): IO[Response[IO]] =
     val r = new Head(req,ctx)
     access.caller(r,dashboardAsset(req)).rethrow.flatMap { caller =>
-      apiRequest(req,ctx,r,caller).map { response => caller match
+      action(r,caller).map { response => caller match
         case Some(c) if c.secret.cookie && response.status != Status.Unauthorized && !response.headers.headers.exists(_.name == CIString("Set-Cookie")) =>
           response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,c.secret.value,false)))
         case _ => response
       }
     }
-  private def apiRequest(req: Request[IO],ctx: Context,r: Head,caller: Option[RequestCaller]): IO[Response[IO]] =
+  private def api(req: Request[IO],ctx: Context): IO[Response[IO]] =
     val path = req.uri.path.renderString
     if req.method == Method.POST && path == "/api/current" then
-      readJson(req).flatMap { value =>
-        val id = CurrentWire.requestId(value)
-        IO(CurrentWire.command(value)).flatMap(dispatch(r,ctx,caller,_)).handleError(e => failure(id,e))
-      }
-    else if req.method == Method.POST && path == "/api/current/login" then
-      management.legacyLogin(r).rethrow
-    else if req.method == Method.POST && path == "/api/current/logout" then
-      run(management.formLogout(r,caller,input(form(req).void))).as(
-        Response[IO](Status.SeeOther).putHeaders(raw("Location","/"),raw("Set-Cookie",sessionCookie(ctx,"",true))))
+      negotiated(req,structuredBody = true) { withCaller(req,ctx) { (r,caller) =>
+        readEnvelope(req,wire.ClientEnvelope.codecUeba).flatMap(e => correlated(e.requestId,e.apiVersion)(dispatch(r,ctx,caller,e)))
+      }}
     else if req.method == Method.PUT && path.matches("/api/current/artifacts/[0-9a-f]{32}/chunks") then
-      val id = path.split("/")(4)
-      val chunk = IO {
-        val path = query(req,"path").getOrElse(throw DomainError("bad-envelope"))
-        val offset = query(req,"offset").getOrElse(throw DomainError("invalid-range"))
-        Require(offset.matches("[0-9]+"), "invalid-range")
-        val n = try offset.toLong catch case _: NumberFormatException => throw DomainError("invalid-range")
-        val hash = header(req,"X-Chunk-SHA256").getOrElse(throw DomainError("invalid-range"))
-        (path,n,hash)
-      }.flatMap { (file,offset,hash) => body(req,config.limits.chunkBytes).map(UploadChunk(file,offset,_,hash)) }
-      run(management.chunk(r,caller,id,input(chunk))).map(receipt => json(CurrentWire.encode(wire.ChunkReceipt.codecJson,receipt)))
-    else if req.method == Method.GET && path.matches("/api/current/artifacts/[0-9a-f]{32}/files/.+/content") then
-      val id = path.split("/")(4)
-      val encoded = path.substring(("/api/current/artifacts/" + id + "/files/").length).stripSuffix("/content")
-      val (file,_) = decoded("/" + encoded)
-      run(management.download(caller,id)).flatMap(serveFile(req,ctx,_,file,true,caller.map(_.identity)))
-    else if dashboardAsset(req) then
-      asset(config.dashboardDir,if path == "/" then "index.html" else path.drop(1),ctx,true)
-    else IO.raiseError(DomainError("not-found"))
+      negotiated(req,structuredBody = false) { withCaller(req,ctx) { (r,caller) =>
+        val id = path.split("/")(4)
+        val chunk = IO {
+          val path = query(req,"path").getOrElse(throw DomainError("bad-envelope"))
+          val offset = query(req,"offset").getOrElse(throw DomainError("invalid-range"))
+          Require(offset.matches("[0-9]+"), "invalid-range")
+          val n = try offset.toLong catch case _: NumberFormatException => throw DomainError("invalid-range")
+          val hash = header(req,"X-Chunk-SHA256").getOrElse(throw DomainError("invalid-range"))
+          (path,n,hash)
+        }.flatMap { (file,offset,hash) => body(req,config.limits.chunkBytes).map(UploadChunk(file,offset,_,hash)) }
+        run(management.chunk(r,caller,id,input(chunk))).map(receipt => UebaHttp.response(Status.Ok,wire.ChunkReceipt.codecUeba,receipt))
+      }}
+    else withCaller(req,ctx) { (r,caller) =>
+      if req.method == Method.POST && path == "/api/current/login" then
+        management.legacyLogin(r).rethrow
+      else if req.method == Method.POST && path == "/api/current/logout" then
+        run(management.formLogout(r,caller,input(form(req).void))).as(
+          Response[IO](Status.SeeOther).putHeaders(raw("Location","/"),raw("Set-Cookie",sessionCookie(ctx,"",true))))
+      else if req.method == Method.GET && path.matches("/api/current/artifacts/[0-9a-f]{32}/files/.+/content") then
+        val id = path.split("/")(4)
+        val encoded = path.substring(("/api/current/artifacts/" + id + "/files/").length).stripSuffix("/content")
+        val (file,_) = decoded("/" + encoded)
+        run(management.download(caller,id)).flatMap(serveFile(req,ctx,_,file,true,caller.map(_.identity)))
+      else if dashboardAsset(req) then
+        asset(config.dashboardDir,if path == "/" then "index.html" else path.drop(1),ctx,true)
+      else IO.raiseError(DomainError("not-found"))
+    }
   private def asset(directory: Option[Path],name: String,ctx: Context,dashboard: Boolean): IO[Response[IO]] = IO.blocking {
     val root = directory.getOrElse(throw DomainError(if dashboard then "dashboard-disabled" else "not-found"))
     val generated = name.matches("current/(?:manure/api/)?[A-Za-z][A-Za-z0-9_]*\\.js")
-    Require(Set("index.html","favicon.svg","app.js","styles.css","unlock.js","current-protocol.js","current-schema.js","quick-upload.js","sha256.js","common.js","detail.js","upload.js","upload.css","overlays.js","account.js","account-client.js","account.css","models.js","models-client.js","models.css","chrome.js","content.css")(name) || dashboard && generated || dashboardUiAssets(name), "not-found")
+    Require(Set("index.html","favicon.svg","app.js","styles.css","unlock.js","current-protocol.js","current-schema.js","quick-upload.js","sha256.js","common.js","detail.js","upload.js","upload.css","overlays.js","account.js","account-client.js","account-ueba.js","account.css","models.js","models-client.js","models-ueba.js","models.css","chrome.js","content.css")(name) || dashboard && generated || dashboardUiAssets(name), "not-found")
     val file = root.resolve(name)
     Require(Files.isRegularFile(file) && Files.size(file) <= 2097152, "not-found")
     var bytes = Files.readAllBytes(file)
@@ -823,9 +836,8 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/")))
     else if path.startsWith("/api/") then IO.raiseError(DomainError("not-found"))
     else if req.method == Method.POST && path == "/__manure/current" then
-      readJson(req).flatMap { value =>
-        val rid = CurrentWire.requestId(value)
-        IO(CurrentWire.content(value)).flatMap(e => contentCommand(r,ctx,e.command,e.requestId)).handleError(e => failure(rid,e))
+      negotiated(req,structuredBody = true) {
+        readEnvelope(req,wire.ContentEnvelope.codecUeba).flatMap(e => correlated(e.requestId,e.apiVersion)(contentCommand(r,ctx,e.command,e.requestId)))
       }
     else if req.method == Method.POST && Set("/__manure/unlock","/__manure/grant","/__manure/logout")(path) then
       form(req).flatMap { fields =>
@@ -836,7 +848,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
           case "/__manure/grant" => wire.ContentCommand.RedeemGrant(fields.getOrElse("grant",""))
           case _ => wire.ContentCommand.Logout()
         contentCommand(r,ctx,command,new UUID(0L,0L)).map { response =>
-          response.withStatus(Status.SeeOther).withBodyStream(Stream.empty)
+          response.withStatus(Status.SeeOther).withBodyStream(Stream.empty).removeHeader(CIString("Content-Type"))
             .putHeaders(raw("Content-Length","0"),raw("Location",ctx.mount + landing))
         }.handleErrorWith {
           case e: DomainError if path == "/__manure/unlock" && Set("password-invalid","rate-limited")(e.code) =>
@@ -941,9 +953,17 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         val query = req.uri.query.renderString
         (id,(if rest.isEmpty then "/" else rest) + (if query.isEmpty then "" else "?" + query))
     }
-  val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
-    IO(context(req)).attempt.flatMap {
-      case Left(error) => IO.pure(secure(if accountPath(req) then planeAnswer(accountFailure(error)) else failure(new UUID(0L,0L),error),false))
+  /** The same response-stream counter as MaxActiveRequests, but the overload reply depends on the plane. */
+  private[manure] def admitted: IO[HttpApp[IO]] =
+    org.http4s.server.middleware.ConcurrentRequests.app[IO](_ => IO.unit,_ => IO.unit).map { count =>
+      count(Kleisli(r => handle(r.req,r.context)))
+    }
+  val app: HttpApp[IO] = org.http4s.HttpApp[IO](req => handle(req,1L))
+  private def handle(req: Request[IO],active: Long): IO[Response[IO]] =
+    // Rejection has no credential/body effects and cannot retain a keep-alive slot.
+    if active > config.maxConnections then IO.pure(secure(earlyFailure(req,DomainError("unavailable")),false).putHeaders(raw("Connection","close")))
+    else IO(context(req)).attempt.flatMap {
+      case Left(error) => IO.pure(secure(earlyFailure(req,error),false))
       case Right(ctx) =>
         // The account plane: an account path under an origin of the service. Under a content host it is no route of
         // the plane, and is answered by the routes' envelope.
@@ -965,7 +985,6 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
                 if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
               else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
-          .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e))
+          .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e,model = !ctx.content && modelsPath(req)))
           .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))
     }
-  }

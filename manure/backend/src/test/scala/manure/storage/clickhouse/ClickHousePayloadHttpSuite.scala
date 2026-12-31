@@ -123,9 +123,12 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
           val part = bytes.slice(at,at + chunk)
           val put = request(Method.PUT,s"/api/current/artifacts/$id/chunks?path=$path&offset=$at")
             .withBodyStream(fs2.Stream.chunk(fs2.Chunk.array(part)).covary[IO]).putHeaders(header("Authorization","Bearer " + token),
-              header("Content-Type","application/octet-stream"),header("Content-Length",part.length.toString),
+              TestWire.accept,header("Content-Type","application/octet-stream"),header("Content-Length",part.length.toString),
               header("X-Chunk-SHA256",SecretCodec.sha256(part)))
-          running.http.app.run(put).flatMap(response => response.as[String].map(body => assertEquals(response.status,Status.Ok,clue(body))))
+          running.http.app.run(put).flatMap { response =>
+            assertEquals(response.status,Status.Ok)
+            TestWire.receipt(response).map(receipt => assertEquals(receipt.receivedBytes,(at + part.length).toLong))
+          }
         }
         finished <- running.artifacts.finish(identity,id)
         fetch = request(Method.GET,s"/api/current/artifacts/$id/files/$path/content")
@@ -146,15 +149,13 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
     import org.http4s.{Header,Method,Request,Status,Uri}
     import org.typelevel.ci.CIString
     import manure.{api => wire}
-    val body = CurrentWire.encode(wire.ClientEnvelope.codecJson,
-      wire.ClientEnvelope(java.util.UUID.randomUUID(),"1.0.0",wire.Command.GetCapabilities())).noSpaces
-    val request = Request[IO](Method.POST,Uri.unsafeFromString("/api/current")).withEntity(body).putHeaders(
-      Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Host"),PayloadHttpContract.authority))
+    val body = TestWire.command(java.util.UUID.randomUUID(),wire.Command.GetCapabilities())
+    val request = TestWire.post(Request[IO](Method.POST,Uri.unsafeFromString("/api/current")),body)
+      .putHeaders(Header.Raw(CIString("Host"),PayloadHttpContract.authority))
     ClickHousePayloadHttpLeg.deployment.use { (config,_) =>
       def verify(config: Config,expected: Long): IO[Unit] = Main.resources(config).use { running =>
-        running.http.app.run(request).flatMap(response => response.as[String].map { text =>
-          assertEquals(response.status,Status.Ok,clue(text))
-          val reply = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text))
+        running.http.app.run(request).flatMap(response => TestWire.answer(response).map { reply =>
+          assertEquals(response.status,Status.Ok)
           reply.result match
             case wire.Result.CapabilityInfo(capabilities) => assertEquals(capabilities.maxFileBytes,expected)
             case other => fail(s"expected capabilities, got ${other.getClass.getSimpleName}")
