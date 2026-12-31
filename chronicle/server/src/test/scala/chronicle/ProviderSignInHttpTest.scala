@@ -310,7 +310,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     (absent *> present *> off).unsafeRunSync()
   }
 
-  test("a start as `Main` makes it, under a configuration that assigns identities to declared users, ends what those identities signed in to before it listens: the routes refuse the session and the token of an account that was signed in to, the log has a line for each account the start ended, with its target and the declared user, and the users list has that account alone, superseded") {
+  test("a start as `Main` makes it, under a configuration that assigns identities to declared users, ends what those identities signed in to before it listens: the routes refuse the session and the token of an account that was signed in to, the log has a line for each account the start ended, with its target, what the start did to it and the declared user, the users list has the two accounts that were active, superseded and not offered for deletion, and the route of a deletion refuses the one that nobody signed in to and writes no line") {
     val persons=List("alice","bob","carol")
     val clock=new StoreClock(java.time.Instant.now())
     def identity(name: String): UserIdentityConfig = UserIdentityConfig("corp",None,s"subject-of-$name")
@@ -320,8 +320,8 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     }
     fixture(before,clock).use { f =>
       val assigning=f.config.copy(users=f.config.users.map(user => if(persons.contains(user.id)) user.copy(identities=Vector(identity(user.id))) else user))
-      // The users the case declared go with what was made for them when it ends: the projection row of an account that
-      // the start deleted has no account by which the fixture's own clearing would find it.
+      // The users the case declared go when it ends, with what was made for them: the fixture's own clearing removes
+      // the projection rows of the accounts alone.
       val own=f.config.copy(users=f.config.users.filterNot(user => persons.contains(user.id)))
       (for {
         applied <- persons.traverse(name => f.signIn("corp",s"code-of-$name"))
@@ -342,17 +342,29 @@ class ProviderSignInHttpTest extends munit.FunSuite {
         _ <- restarted(f,assigning,clock) { next => for {
           // Before any request of an administrator.
           refused <- (next.get(root,Some(session)),next.refresh(session),next.limits(token)).tupled
-          written <- IO(next.logged.filter(_.startsWith("account security")))
-          listed <- next.login("a").map(_.cookie(next.session)).flatMap(administrator => next.get(s"$root/admin/users",Some(administrator)))
+          security=IO(next.logged.filter(_.startsWith("account security")))
+          written <- security
+          administrator <- next.login("a").map(_.cookie(next.session))
+          listed <- next.get(s"$root/admin/users",Some(administrator))
+          // Nobody signed in to bob's account, and it holds no session and no token: its deletion is refused all the same.
+          earlier <- security
+          deletion <- next.post("/admin/users/bob-2/delete",administrator,"a","{}")
+          later <- security
+          again <- next.get(s"$root/admin/users",Some(administrator))
           _ <- IO {
             assertEquals(List(refused._1,refused._2,refused._3).map(_.status),List.fill(3)(Status.Unauthorized))
             assertEquals(written.size,3,written.toString)
-            List(("alice-2","deleted","alice"),("bob-2","deleted","bob"),("carol-2","disabled","carol")).zip(written).foreach { case ((target,outcome,declared),line) =>
+            List(("alice-2","deleted","alice"),("bob-2","disabled","bob"),("carol-2","disabled","carol")).zip(written).foreach { case ((target,outcome,declared),line) =>
               assert(Set("event=account.sso.superseded",s"target=$target",s"outcome=$outcome",s"declared=$declared").subsetOf(line.split(' ').toSet),line)
             }
-            val imperative=listed.json.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("source").contains("imperative"))
-            assertEquals(imperative.map(user => (user.get[String]("id").toOption,user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption)),
-              Vector((Some("carol-2"),Some("disabled"),Some("carol"))))
+            def imperative(users: Reply): Vector[(Option[String],Option[String],Option[String],Option[Boolean])] =
+              users.json.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("source").contains("imperative"))
+                .map(user => (user.get[String]("id").toOption,user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption,user.get[Boolean]("deletable").toOption))
+            val kept=Vector((Some("bob-2"),Some("disabled"),Some("bob"),Some(false)),(Some("carol-2"),Some("disabled"),Some("carol"),Some(false)))
+            assertEquals(imperative(listed),kept)
+            assertEquals((deletion.status,deletion.json.hcursor.downField("error").get[String]("code").toOption),(Status.Forbidden,Some("forbidden")))
+            assertEquals(later,earlier,"a refused deletion writes no line")
+            assertEquals(imperative(again),kept,"after the refused deletion")
           }
         } yield () }
       } yield ()).guarantee(IO.blocking(f.services.database.transaction(c => PostgresAdapter.unregistered(c,own))))
