@@ -54,14 +54,29 @@ trait AccountReload[F[+_, +_], S] {
 }
 
 /** `current` is synchronous for use in a store callback. Outside a unit `inspect` reads it at execution time.
-  * `installed` is the last successful installation, not necessarily what the service is publishing. */
+  * Neither of the three below is necessarily what the service is publishing.
+  * `lastInstalled` is the configuration whose installation of the declared directory last committed (`remember`),
+  * whether or not what follows that installation has ended: synchronous as `current` is, for a unit of work that
+  * compares what it read with it. `completed` is the configuration of the last installation that ended without a
+  * failure, the reconciliation of its imperative accounts included (`complete`): what a reload tells its changes
+  * against. `reconciled` is the configuration under which a whole reconciliation of the imperative accounts last
+  * committed in this process: none when the process starts, and none again from the moment a reconciliation begins
+  * until its last unit has committed (`reconciledUnder`), so that one that failed leaves none. */
 trait AccountDirectory[F[+_, +_], S] {
   def current(): S
   def inspect[A](view: S => A): F[AccountProblem, A]
   def ownInstallation: Option[S => F[AccountProblem, Unit]]
-  def installed: F[Nothing, Option[S]]
+  def lastInstalled(): Option[S]
   def remember(s: S): F[Nothing, Unit]
+  def completed: F[Nothing, Option[S]]
+  def complete(s: S): F[Nothing, Unit]
+  def reconciled: F[Nothing, Option[S]]
+  def reconciledUnder(s: Option[S]): F[Nothing, Unit]
 }
+
+/** Where a service's account events go that no reply carries: those of the units of work of an installation, at a
+  * start and at a reload. It is the sink the service gives its account plane for the events of a reply. */
+final case class AccountEventSink[F[+_, +_]](write: AccountEvent => F[Nothing, Unit])
 
 /** Advisory operations alone report a class name rather than the cause (which may contain secrets). */
 final case class NotificationFailure(kind: String)
@@ -93,6 +108,9 @@ trait ImperativeDispatch[F[+_, +_]] {
   def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeUnit[F],
     declarative: DeclaredSignIn[F], request: AccountRequest): F[AccountProblem, AccountReply]
   def admitLogin(clientAddress: String)(signIn: LoginAttempt => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply]
+  /** The whole reconciliation of the accounts that nobody can sign in to, at an installation: units of `transactions`
+    * until one leaves nothing to change. Whoever gives the units hands over the events of what each changed. */
+  def reconcile(settings: Option[ImperativeSettings], transactions: ImperativeUnit[F]): F[AccountProblem, Unit]
 }
 
 /** A reservation is decided inside the transaction, before the reply can be cancelled, and refunded at most once. */

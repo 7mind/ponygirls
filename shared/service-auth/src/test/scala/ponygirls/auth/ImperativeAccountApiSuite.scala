@@ -11,6 +11,7 @@ import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.sso.{Asserted, ConfiguredProvider, ExternalIdentity, ExternalSignIn, IdentityDisplay, IdentityKey, PasswordForm, ProviderFingerprint, ProviderKindName,
   ProviderName, ProviderSignIn, RuleOutcome, StoredIdentity}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** The dispatcher over the in-memory imperative store and the shared session store, with an injected clock. */
 final class ImperativeAccountApiSuite extends munit.FunSuite {
@@ -959,6 +960,76 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       // The new members follow those of before.
       assertEquals(listed("gina").keys.toVector.dropWhile(_ != "identities"), Vector("identities", "standing", "credentials", "superseded", "deletable"))
       assertEquals(listed("dora-2").keys.toVector.dropWhile(_ != "identities"), Vector("identities", "standing", "credentials", "namesake"))
+    }
+  }
+
+  test("the reconciliation at an installation: a unit of work that the store refused for another writer is run again, and what the unit that commits " +
+      "changed is written with the client of an installation; refused every time, the reconciliation ends with that refusal; any other failure ends it " +
+      "at once, a failure of the service's writer too") {
+    withFixture { fixture =>
+      fixture.assign()
+      Vector("fay", "gina").foreach(login => assertEquals(fixture.provided(login), ProviderSignIn.Waiting(login, created = true, byRule = false)))
+      var attempts = 0
+      /** The fixture's units, of which the first `times` fail with `failure` before they begin. A reconciliation that
+        * does not stop asking is ended by a failure of the case's own. */
+      def failing(times: Int, failure: Throwable): ImperativeTransactions = new ImperativeTransactions {
+        def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = IO.defer {
+          attempts += 1
+          if (attempts > 10 * ImperativeAccountApi.ReconciliationRepeats) IO.raiseError(new AssertionError("the reconciliation does not stop repeating its unit"))
+          else if (attempts <= times) IO.raiseError(failure)
+          else fixture.transactions.run(derived)(work)
+        }
+      }
+      /** One reconciliation: how it ended, the units it asked for, and what the service's writer was given. */
+      def reconciled(times: Int, failure: Throwable, write: AccountEvent => IO[Unit] = _ => IO.unit): (Option[Throwable], Int, Vector[Map[String, String]]) = {
+        attempts = 0
+        val written = Vector.newBuilder[Map[String, String]]
+        val ended = fixture.api.reconcile(fixture.settings, failing(times, failure), event => IO(written += event.fields.toMap) *> write(event)).attempt.unsafeRunSync()
+        (ended.left.toOption, attempts, written.result())
+      }
+      def superseded(account: String): Map[String, String] = Map("event" -> "account.sso.superseded", "target" -> account, "outcome" -> "deleted",
+        "clientAddress" -> "installation", "provider" -> "acme", "declared" -> "dora")
+      val conflict = StorageFailure(StorageFailureClass.ConflictWithWriter, None)
+      val outage = new IllegalStateException("synthetic storage outage")
+      fixture.assign("fay" -> "dora")
+      assertEquals(reconciled(Int.MaxValue, conflict), (Some(conflict), ImperativeAccountApi.ReconciliationRepeats + 1, Vector.empty))
+      assertEquals(reconciled(1, outage), (Some(outage), 1, Vector.empty))
+      assertEquals(reconciled(1, StorageFailure(StorageFailureClass.UnitTooLong, None))._2, 1)
+      assertEquals(stored(fixture).map(_._1), Vector("fay", "gina"))
+      assertEquals(reconciled(2, conflict), (None, 3, Vector(superseded("fay"))))
+      assertEquals(stored(fixture).map(_._1), Vector("gina"))
+      // The service's writer fails with what a store refuses a unit by: the unit has committed and is not run again,
+      // and the reconciliation ends with a failure that names the writer's as its cause.
+      fixture.assign("fay" -> "dora", "gina" -> "dora")
+      val (unwritten, asked, events) = reconciled(0, outage, _ => IO.raiseError(conflict))
+      assertEquals((unwritten.map(_.getCause), unwritten.collect { case refusal: AccountProblem => refusal }, asked, events),
+        (Option[Throwable](conflict), Option.empty[AccountProblem], 1, Vector(superseded("gina"))))
+      assertEquals(stored(fixture), Vector.empty)
+      // At rest: one unit, which changes nothing. With the master switch off: none.
+      assertEquals(reconciled(0, outage), (None, 1, Vector.empty))
+      fixture.settings = None
+      assertEquals(reconciled(0, outage), (None, 0, Vector.empty))
+    }
+  }
+
+  test("the reconciliation at an installation is not cancelled between a unit of work that committed and the writing of its events: a cancellation " +
+      "that comes while the service's writer has not answered waits for it") {
+    withFixture { fixture =>
+      fixture.assign()
+      Vector("fay", "gina").foreach(login => assertEquals(fixture.provided(login), ProviderSignIn.Waiting(login, created = true, byRule = false)))
+      fixture.assign("fay" -> "dora")
+      val written = (for {
+        asked <- Deferred[IO, Unit]
+        answer <- Deferred[IO, Unit]
+        events <- IO.ref(Vector.empty[Option[String]])
+        running <- fixture.api.reconcile(fixture.settings, fixture.transactions, event => asked.complete(()) *> answer.get *> events.update(_ :+ event.target)).start
+        _ <- asked.get.timeout(scala.concurrent.duration.Duration(20, "s"))
+        // The writer answers a while after the cancellation was asked for; the cancellation returns once the fiber ended.
+        _ <- (IO.sleep(scala.concurrent.duration.Duration(200, "ms")) *> answer.complete(())).start
+        _ <- running.cancel
+        taken <- events.get
+      } yield taken).unsafeRunSync()
+      assertEquals((written, stored(fixture).map(_._1)), (Vector(Option("fay")), Vector("gina")))
     }
   }
 }

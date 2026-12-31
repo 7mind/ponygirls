@@ -45,7 +45,7 @@ object AccountModule {
 
   private[auth] def declared[S <: AccountSnapshot[S]: Tag](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
       indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
-      lifecycle: AccountLifecycle): AccountPolicy[CheckedIO, S] =
+      lifecycle: AccountLifecycle, events: Option[AccountEvent => IO[Unit]]): AccountPolicy[CheckedIO, S] =
     CheckedModule.wire[AccountPolicy[CheckedIO, S]](checkedPolicy[S] ++ new ModuleDef {
       make[AccountStorage].fromValue(storage)
       make[() => S].fromValue(current)
@@ -57,6 +57,7 @@ object AccountModule {
       make[BearerSecretPasswords].fromValue(passwords)
       make[DeclaredInstallation[S]].fromValue(installation)
       make[AccountLifecycle].fromValue(lifecycle)
+      make[Option[AccountEventSink[CheckedIO]]].fromValue(events.map(write => AccountEventSink[CheckedIO](event => AccountIO.sink(write)(event).map(Right(_)))))
     })
 }
 
@@ -74,6 +75,14 @@ private[auth] object AccountIO {
   def indexing(transactions: IndexingAccountTransactions): IndexingUnit[CheckedIO] = new IndexingUnit[CheckedIO] {
     def run[A](derived: Derived)(work: ((ImperativeAccounts, IndexingPreferences)) => A): CheckedIO[AccountAbort, A] =
       password(transactions.run(derived)((core, preferences) => work((core, preferences))))
+  }
+
+  /** The service's sink of account events, for the events of a unit of work that committed. A failure of the sink is
+    * the sink's and never the unit's: one that is a refusal the account ports declare (a store's
+    * `conflict-with-writer` is one, and a reconciliation answers that by running the unit again) is raised as the
+    * cause of a failure that is none. */
+  def sink(write: AccountEvent => IO[Unit]): AccountEvent => IO[Unit] = event => IO.defer(write(event)).adaptError {
+    case refusal: AccountAbort => new IllegalStateException("the sink of account events refused an event", refusal)
   }
 
   // Lifecycle delivery is explicitly advisory. Even a synchronous failure to build a callback must not prevent
@@ -100,14 +109,20 @@ private[auth] object AccountIO {
 
 private final class PublishedDirectory[S](published: () => S, installation: DeclaredInstallation[S]) extends AccountDirectory[CheckedIO, S] {
   private val last = new AtomicReference[Option[S]](None)
+  private val lastCompleted = new AtomicReference[Option[S]](None)
+  private val lastReconciled = new AtomicReference[Option[S]](None)
   def current(): S = published()
   def inspect[A](view: S => A): CheckedIO[AccountProblem, A] = AccountIO.checked(IO(view(current())))
   val ownInstallation: Option[S => CheckedIO[AccountProblem, Unit]] = installation match {
     case DeclaredInstallation.Reconciled => None
     case DeclaredInstallation.Own(own) => Some(s => AccountIO.checked(own(s)))
   }
-  def installed: CheckedIO[Nothing, Option[S]] = IO(Right(last.get))
+  def lastInstalled(): Option[S] = last.get
   def remember(s: S): CheckedIO[Nothing, Unit] = IO(Right(last.set(Some(s))))
+  def completed: CheckedIO[Nothing, Option[S]] = IO(Right(lastCompleted.get))
+  def complete(s: S): CheckedIO[Nothing, Unit] = IO(Right(lastCompleted.set(Some(s))))
+  def reconciled: CheckedIO[Nothing, Option[S]] = IO(Right(lastReconciled.get))
+  def reconciledUnder(s: Option[S]): CheckedIO[Nothing, Unit] = IO(Right(lastReconciled.set(s)))
 }
 
 private final class StorageUnits(storage: AccountStorage) extends AccountWork[CheckedIO] {

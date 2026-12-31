@@ -6,9 +6,9 @@ import io.circe.Json
 import izumi.functional.bio.{Error2, F}
 import java.sql.Connection
 import java.time.{Clock, Duration}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import ponygirls.auth.boundary.{ConfiguredTokens, Presented}
-import ponygirls.auth.sso.{SignInAnswer, SignInDispatch, SignInProviders, SignInReturn, SignInStart, SignInStarted}
+import ponygirls.auth.sso.{IdentityKey, SignInAnswer, SignInDispatch, SignInProviders, SignInReturn, SignInStart, SignInStarted}
 import ponygirls.runtime.{CatsIOInjector, CheckedIO, JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
@@ -147,12 +147,16 @@ enum AccountLifecycle {
   /** `credentialEnded`: a browser session (`session-<uuid>`) that a sign-out deleted or a sign-in, sign-up, redemption or
     * recovery replaced, or an issued token (`issued-<uuid>`) revoked; the id is the one the committing operation
     * deleted or replaced. `accountChanged`: an account whose rights ended or changed (sessions or tokens revoked in
-    * bulk, disabled or enabled, activated by sign-up, redemption or approval, its password or administrator role
+    * bulk, disabled or enabled, disabled or deleted by a reconciliation of the accounts that nobody can sign in to,
+    * activated by sign-up, redemption or approval, its password or administrator role
     * changed, its declared entry, administrator flag or configured tokens changed or removed by a reload, its
     * imperative accounts suspended or restored by the master switch). Told once the commit succeeded, never after a
     * rollback, in a region that cannot be cancelled and whether or not releasing the connection afterwards fails; each
     * callback on its own: one that fails is reported to `log` (one line, kind and id, no secret) and changes neither
-    * the operation's result nor the other notifications. A reload tells after its consumer published the configuration.
+    * the operation's result nor the other notifications. A reload tells after its consumer published the configuration,
+    * and tells what differs from the configuration of the last installation that ended without a failure: one whose
+    * installation failed tells nothing, and the reload after it tells the changes of both. What the reconciliation of
+    * its installation ended is told before, when the unit of work that ended it committed.
     * The callbacks run on the operation's fiber: they must be quick and must not block. */
   case Observed(credentialEnded: String => IO[Unit], accountChanged: String => IO[Unit], log: String => IO[Unit])
 }
@@ -502,11 +506,21 @@ private[auth] final class ConnectionAccountStore private (c: Connection, history
 }
 
 /** Cats boundary for the existing http4s and service callers. Build the policy once at service startup; the
-  * service's credential runtime and transaction owner outlive it. */
+  * service's credential runtime and transaction owner outlive it.
+  *
+  * `events`: the sink of the service's account events, the function it gives its account plane for the events of a
+  * reply (`AccountPlaneSettings.audit`). A service built with it is reconciled at an installation (`install`): at the
+  * first of the process, and at that of a reload whose configuration differs, in the master switch or in the
+  * identities it assigns to declared users, from the one last reconciled. The accounts that nobody can sign in to are
+  * then ended in units of work of their own, whose events no reply carries: the sink is given those of each unit
+  * once it committed, and a sink that fails fails the installation. A service built without it, which is the
+  * construction of before, is not reconciled at an installation, so that nothing is ended without its event; it is
+  * reconciled by its requests, whose replies carry the events (the users list, the sign-in of an assigned identity,
+  * an approval). */
 final class DeclarativeAccountService[S <: AccountSnapshot[S]: Tag](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
     indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
-    lifecycle: AccountLifecycle) {
-  val policy: AccountPolicy[CheckedIO, S] = AccountModule.declared(storage, current, runtime, indexing, indexingPolicy, passwords, installation, lifecycle)
+    lifecycle: AccountLifecycle, events: Option[AccountEvent => IO[Unit]] = None) {
+  val policy: AccountPolicy[CheckedIO, S] = AccountModule.declared(storage, current, runtime, indexing, indexingPolicy, passwords, installation, lifecycle, events)
   def install(s: S): IO[Unit] = policy.install(s).rethrow
   def reloaded(next: IO[S], publish: Either[Throwable, S] => IO[Unit]): IO[Either[Throwable, S]] =
     policy.reloaded(AccountIO.reload(next, publish)).map(_.left.map(_.cause))
@@ -569,7 +583,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]: Tag](storage: Acc
 private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: AccountSnapshot[S]](storage: AccountWork[F],
     snapshots: AccountDirectory[F, S], runtime: CredentialProgram[F], clock: Clock, indexing: IndexingService,
     indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, observer: Option[AccountObserver[F]],
-    signIn: Option[SignInDispatch[F]]) extends AccountPolicy[F, S] {
+    signIn: Option[SignInDispatch[F]], events: Option[AccountEventSink[F]]) extends AccountPolicy[F, S] {
   import DeclarativeAccountPolicy.*
   import snapshots.current
   private def refuse(refusal: AccountRefusal): Nothing = throw AccountRefused(refusal)
@@ -589,15 +603,53 @@ private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: Accou
 
   /** Startup and every reload (design §4.8.5): under the directory lock, a declared id or login equal to an
     * active or disabled imperative account fails closed before the declared directory is reconciled; an `Own`
-    * installation adds the service's rule in the same transaction. */
+    * installation adds the service's rule in the same transaction. Then `s` is remembered as the configuration last
+    * installed, and after that, in a service that gave the sink of its events, the imperative accounts are reconciled
+    * under `s` (`reconcile`). An installation that ended so, without a failure, is the one a reload tells its changes
+    * against (`AccountDirectory.completed`): after one whose reconciliation failed, the next reload still tells what
+    * differs from the configuration before it. */
   def install(s: S): F[AccountProblem, Unit] = (snapshots.ownInstallation match {
     case None => storage.write((store, _) => store.installDeclared(s.declared, s.users), None)
     case Some(own) => own(s)
-  }) *> snapshots.remember(s)
+  }) *> snapshots.remember(s) *> F.traverse_(events.toList)(reconcile(s, _)) *> snapshots.complete(s)
+  /** The whole reconciliation of the accounts that nobody can sign in to, under `s`, the configuration just installed:
+    * when `s` differs, in the master switch of imperative accounts or in the identities it assigns to declared users,
+    * from the configuration under which a reconciliation last committed in this process. There is none when the
+    * process starts, and none from the moment a reconciliation begins until its last unit has committed: after one
+    * that failed the next installation reconciles again, also of a configuration that is already installed. The
+    * loop of units is the dispatcher's (`ImperativeDispatch.reconcile`), the units and their events `reconciling`'s.
+    * With the master switch off there is no unit, and `s` is the configuration last reconciled all the same: the
+    * switch going on is a difference. */
+  private def reconcile(s: S, sink: AccountEventSink[F]): F[AccountProblem, Unit] = snapshots.reconciled.flatMap { last =>
+    if (last.exists(before => before.imperative.isDefined == s.imperative.isDefined && assignments(before) == assignments(s))) F.unit
+    else snapshots.reconciledUnder(None) *> runtime.api.reconcile(s.imperative, reconciling(s, sink)) *> snapshots.reconciledUnder(Some(s))
+  }
+  /** The units of the core at an installation: under `s`, the configuration being installed, which they are handed
+    * and never ask the supplier for, since the service publishes it only afterwards. They are not units of
+    * `transactions`: they are what its check waits for.
+    *
+    * What a unit reconciled is told where an observed lifecycle is told of a unit of the core, and as that is: once
+    * the unit committed and never after a rollback, in a region that cannot be cancelled, and also when releasing
+    * the connection failed after the commit. The lifecycle is told first, then the sink is given every account the
+    * unit changed, as `account.sso.superseded` with the client `AccountEvent.Installation`. So the events of a unit
+    * are written before the next unit begins and before a failure of a later one ends the installation: no other
+    * record of them exists. */
+  private def reconciling(s: S, sink: AccountEventSink[F]): ImperativeUnit[F] = new ImperativeUnit[F] {
+    def run[A](derived: Derived)(work: ImperativeAccounts => A): F[AccountAbort, A] = F.unit.flatMap { _ =>
+      val changed = new AtomicReference(Vector.empty[Reconciled])
+      storage.password({ (store, record) =>
+        val core = store.imperative(s.imperative, s.declared, () => directory(store, s), derived, clock, record)
+        val result = work(core)
+        changed.set(core.reconciled)
+        result
+      }, Some(record => F.traverse_(afterCommit.toList)(_(record)) *>
+        F.traverse_(changed.get)(account => sink.write(AccountEvent.superseded(account, AccountEvent.Installation)))))
+    }
+  }
   /** One reload: the next configuration is installed and its result `publish`ed (a failure included: every request then
     * fails closed until the configuration is repaired); then, observed, the accounts it changed against the configuration
-    * installed before are told. Installing, publishing and telling cannot be cancelled; a notification that fails does
-    * not change the result. */
+    * of the last installation that ended without a failure are told. Installing, publishing and telling cannot be
+    * cancelled; a notification that fails does not change the result. */
   def reloaded(reload: AccountReload[F, S]): F[ReloadFailure, S] = {
     def publish(result: Either[ReloadFailure, S]): F[ReloadFailure, S] = reload.publish(result) *> F.fromEither(result)
     def installing(s: S): F[ReloadFailure, S] = reload.installing(install(s)).as(s)
@@ -606,7 +658,7 @@ private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: Accou
       case Some(watch) => reload.load.attempt.flatMap {
         case Left(failure) => publish(Left(failure))
         case Right(s) => reload.uncancelable {
-          snapshots.installed.flatMap { before =>
+          snapshots.completed.flatMap { before =>
             installing(s).attempt.flatMap(publish).flatMap(installed => F.traverse_(before.toList)(announce(watch, _, installed)).as(installed))
           }
         }
@@ -728,12 +780,22 @@ private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: Accou
     * the request: a reload published while the request waited (for its body, the credential gate or a derivation)
     * decides it — suspension, creation flags and admin flags take effect, and a failed reload fails it closed. With
     * `Refused`, an operation that completed with a bearer secret as its new password is `weak-password` and rolls back;
-    * one refused for another reason keeps that reason (its checks that do not depend on the password come first). */
+    * one refused for another reason keeps that reason (its checks that do not depend on the password come first).
+    *
+    * The unit's last act: when the identities that the configuration it read assigns to declared users are not those
+    * of the configuration last installed, it ends `unavailable` and nothing of it is kept. An installation is
+    * remembered before its reconciliation begins, so a unit that decided under other assignments either returned
+    * before that, and the reconciliation reads what it left, or is refused here: no unit decides under the earlier
+    * assignments once the accounts they left are ended. Until the service has published the configuration it
+    * installed, the units that read the earlier one are refused; a reload that changes no assignment refuses none.
+    * A service that has installed nothing has installed no assignment: under a configuration that assigns an
+    * identity its units are refused until it installs one. */
   private val transactions: ImperativeUnit[F] = new ImperativeUnit[F] {
     def run[A](derived: Derived)(work: ImperativeAccounts => A): F[AccountAbort, A] = storage.password({ (store, record) =>
       val s = current()
       val bearerPassword = new AtomicBoolean(false)
       val result = work(accountCore(store, s, () => directory(store, s), record, derived, bearerPassword))
+      if (assignments(s) != snapshots.lastInstalled().fold(Map.empty)(assignments)) throw AccountFailure(ImperativeAccountApi.UnavailableCode)
       (result: Any) match {
         case _: AccountOutcome.Completed[?] if bearerPassword.get => throw AccountFailure(WeakPassword)
         case _ => result
@@ -884,6 +946,9 @@ private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: Accou
   }, afterCommit)
 }
 private object DeclarativeAccountPolicy {
+  /** The identities that a configuration assigns to declared users: none with the master switch off or without
+    * provider sign-in. */
+  private def assignments[S <: AccountSnapshot[S]](s: S): Map[IdentityKey, String] = s.imperative.flatMap(_.sso).fold(Map.empty[IdentityKey, String])(_.declared)
   /** `POST /login` relative to `/api/account/v1`. */
   private val LoginPath = "/login"
   /** The account protocol's failure for an unacceptable new password. */

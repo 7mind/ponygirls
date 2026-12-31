@@ -14,7 +14,8 @@ import org.http4s.{Header, Headers, Method, Request, Response, Status, Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.*
 import ponygirls.auth.boundary.*
-import ponygirls.auth.sso.{Flow, IdentityProviders, MemoryHosts, ProviderName, ReturnPath, SignInProviders}
+import ponygirls.auth.sso.{Asserted, AttributeName, ExternalIdentity, Flow, IdentityDisplay, IdentityKey, IdentityProviders, MemoryHosts, ProviderName, ProviderSignIn, ReturnPath,
+  SignInProviders}
 import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
@@ -110,11 +111,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     path.toString
   }
   private lazy val passwordFile = write("password", ponygirls.auth.Password.hash(Password.toCharArray))
-  /** Alice: an admin with a password and the configured token `browser`; Bob: a password and the given tokens. */
-  private def declare(bobTokens: Vector[DeclaredTokenConfig]): Declared = DeclaredUsers.load(Vector(
+  /** Alice: an admin with a password and the configured token `browser`; Bob: a password and the given tokens; and
+    * `members` more users with a password. */
+  private def declare(bobTokens: Vector[DeclaredTokenConfig], members: Int = 0): Declared = DeclaredUsers.load(Vector(
       DeclaredUserConfig("alice", "human", "Alice", Vector(DeclaredTokenConfig("browser", write("alice.sha", Secrets.digest(Configured)))),
         Some("alice"), Some(passwordFile), true, true),
-      DeclaredUserConfig("bob", "human", "Bob", bobTokens, Some("bob"), Some(passwordFile), true, false)),
+      DeclaredUserConfig("bob", "human", "Bob", bobTokens, Some("bob"), Some(passwordFile), true, false)) ++
+      (1 to members).map(number => DeclaredUserConfig(s"member-$number", "human", s"Member $number", Vector.empty, Some(s"member-$number"), Some(passwordFile), true, false)),
     DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
   private lazy val declared: Declared = declare(Vector.empty)
   private lazy val switchedOff = PlaneSnapshot(declared.users, declared.directory, None, declared.tokens)
@@ -228,10 +231,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       }
     }
   }
-  /** What a world varies. */
+  /** What a world varies. `sink`: whether the service is built with the sink of its account events, and so reconciles
+    * the imperative accounts at an installation. */
   private final case class Choices(retryAfterOn503: Boolean, order: SecureAttribute, respond: (Status, Json) => Response[IO],
-    codes: Throwable => String, passwords: BearerSecretPasswords, policy: OriginPolicy)
-  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted, Policy)
+    codes: Throwable => String, passwords: BearerSecretPasswords, policy: OriginPolicy, sink: Boolean)
+  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted, Policy, sink = false)
 
   /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock, or
     * on the clock its case moves. `rowWrites` is the leg's count of the writes of imperative user rows. */
@@ -243,8 +247,10 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     /** The next `endSession` fails. */
     val failEnd = new AtomicBoolean(false)
     val admitted = new AtomicInteger
+    /** What the service's sink of account events was given: the events of the units of work of an installation. */
+    val installed = new ConcurrentLinkedQueue[AccountEvent]
     val service = new DeclarativeAccountService[PlaneSnapshot](store, () => snapshot.get, runtime, IndexingService.Haystack, Indexing,
-      choices.passwords, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
+      choices.passwords, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved, Option.when(choices.sink)(event => IO(installed.add(event)).void))
     val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
       current = () => snapshot.get, origins = _ => choices.policy, cookies = Cookies, cookieOrder = choices.order, respond = choices.respond,
       failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void,
@@ -2159,9 +2165,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }
   /** Imperative accounts with provider sign-in as `config` states it, loaded as a service loads it. */
   private def signedOn(registry: SignInProviders[CheckedIO], config: SignInConfig, allowed: Vector[String] = Vector(Origin),
-      change: ImperativeSettings => ImperativeSettings = identity): PlaneSnapshot =
-    switchedOn.copy(imperative = SignInSettings.load(switchedOn.imperative.map(change), Some(config), Vector.empty, declared.directory, allowed,
-      KeyFilePolicy.LiteralStorePrefix, DigestReader.Bounded, registry).fold(fault => fail(s"refused: $fault"), identity))
+      change: ImperativeSettings => ImperativeSettings = identity, identities: Vector[DeclaredIdentityConfig] = Vector.empty, of: Declared = declared): PlaneSnapshot =
+    PlaneSnapshot(of.users, of.directory, SignInSettings.load(switchedOn.imperative.map(change), Some(config), identities, of.directory, allowed,
+      KeyFilePolicy.LiteralStorePrefix, DigestReader.Bounded, registry).fold(fault => fail(s"refused: $fault"), identity), of.tokens)
+  /** The identity of the person `id` of the provider `people`, as configuration assigns it to the declared user `user`. */
+  private def assigned(user: String, id: String): DeclaredIdentityConfig = DeclaredIdentityConfig(user, "people", IdentityConfig(None, s"subject-of-$id"))
   /** A world whose runtime has the sign-in dispatcher, under a snapshot with provider sign-in. */
   private def signInWorld(config: SignInConfig = standardSignIn, choices: Choices = Defaults, clock: Clock = FrozenTime.clock, allowed: Vector[String] = Vector(Origin),
       change: ImperativeSettings => ImperativeSettings = identity)(body: (World, SignInProviders[CheckedIO]) => Unit): Unit = withProviders { registry =>
@@ -2503,6 +2511,225 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         empty.downField("providers").focus, empty.downField("rules").focus), (Some(Json.Null), Some(Json.Null), Some(Json.Null), Some(Json.Null), Some(Json.arr()), Some(Json.arr())))
     }}
   }
+  // ---- one account per person when configuration assigns an identity to a declared user: the reconciliation at an
+  // installation, and the units of the core beside a reload ----
+
+  /** The two ways in which a service publishes the configuration a reload installed: in the callback it gives
+    * `reloaded`, and once `reloaded` has returned, by a callback that does nothing. */
+  private enum Publishing { case InTheCallback, AfterTheReload }
+  /** One reload to `next`, published in the way given: the answer is what was published, a failure too (after one the
+    * world keeps serving the configuration of before). `installed` runs when the reload has ended its installing step
+    * and before the service publishes: the service still serves the configuration of before. */
+  private def reloaded[A](w: World, next: PlaneSnapshot, publishing: Publishing)(installed: IO[A]): (Either[Throwable, PlaneSnapshot], A) = {
+    def publish(result: Either[Throwable, PlaneSnapshot]): IO[(Either[Throwable, PlaneSnapshot], A)] =
+      installed.flatTap(_ => IO(result.foreach(w.snapshot.set))).map(result -> _)
+    (publishing match {
+      case Publishing.InTheCallback => IO.ref(Option.empty[(Either[Throwable, PlaneSnapshot], A)]).flatMap { published =>
+        w.service.reloaded(IO.pure(next), result => publish(result).flatMap(seen => published.set(Some(seen)))) *> published.get.map(_.get)
+      }
+      case Publishing.AfterTheReload => w.service.reloaded(IO.pure(next), _ => IO.unit).flatMap(publish)
+    }).unsafeRunSync()
+  }
+  private def listing(w: World, secret: String): (Response[IO], Json) = w.run(Method.GET, "/api/account/v1/admin/users", None, (read :+ session(secret))*)
+  private lazy val Reconciling = Defaults.copy(sink = true)
+  private def told(events: java.util.Collection[AccountEvent]): Vector[Map[String, String]] = events.asScala.toVector.map(_.fields.toMap)
+  /** The event of an account that a reconciliation changed because configuration assigns its identity of `people`. */
+  private def superseded(account: String, outcome: String, client: String, user: String): Map[String, String] =
+    Map("event" -> "account.sso.superseded", "target" -> account, "outcome" -> outcome, "clientAddress" -> client, "provider" -> "people", "declared" -> user)
+  private val AtInstallation = "installation"
+
+  // One account more than one unit of a reconciliation changes, each with an identity of its own. A declared user has
+  // at most eight identities, so they are assigned to as many declared users as that takes.
+  private val Applicants: Vector[String] = (1 to ImperativeAccounts.ReconciledPerUnit + 1).toVector.map(number => f"guest-$number%02d")
+  private def memberOf(applicant: String): String = s"member-${Applicants.indexOf(applicant) / SignInSettings.MaximumIdentitiesOfUser + 1}"
+  private lazy val manyDeclared: Declared = declare(Vector.empty, members = memberOf(Applicants.last).stripPrefix("member-").toInt)
+  private def roomy(settings: ImperativeSettings): ImperativeSettings = settings.copy(maxUsers = 2 * Applicants.size)
+  /** The configuration that assigns the identity of every applicant to a declared user. */
+  private def assigningAll(registry: SignInProviders[CheckedIO]): PlaneSnapshot =
+    signedOn(registry, standardSignIn, change = roomy, identities = Applicants.map(applicant => assigned(memberOf(applicant), applicant)), of = manyDeclared)
+  /** An application of each applicant, as the deciding operation of a provider sign-in leaves one for a person whom a
+    * rule sends to review, under the configuration the world serves. All of them in one unit of work: a store whose
+    * units cost a commit each would take as many commits for what no case here is about. */
+  private def applying(w: World): Unit = {
+    val s = w.snapshot.get
+    val people = s.imperative.flatMap(_.sso).flatMap(_.providers.find(_.name.value == "people")).getOrElse(fail("the provider is not configured"))
+    val decided = w.store.transaction { store =>
+      val core = store.imperative(s.imperative, s.declared, () => store.directory(s.imperative, s.declared), Derived.none, w.runtime.clock, new LifecycleRecord)
+      Applicants.map(applicant => core.providerSignIn(ExternalIdentity(IdentityKey(people.name, OneScope, s"subject-of-$applicant"),
+        IdentityDisplay(Some(applicant), None, None), Asserted(Map(AttributeName.parse("team").get -> Set("guests")))), people.fingerprint, None, applications = true))
+    }.unsafeRunSync()
+    assertEquals(decided, Applicants.map(applicant => AccountOutcome.Completed(ProviderSignIn.Waiting(applicant, created = true, byRule = true))))
+  }
+  private def allDeleted(client: String): Vector[Map[String, String]] = Applicants.map(applicant => superseded(applicant, "deleted", client, memberOf(applicant)))
+
+  test("an installation by a service that gave the sink of its events reconciles before anything is served, in as many units of work as it takes, and the " +
+      "sink is given the events with the client of an installation; a configuration without imperative accounts opens no unit of work for it") {
+    signInWorld(choices = Reconciling, change = roomy) { (w, registry) =>
+      applying(w)
+      val assigning = assigningAll(registry)
+      val before = w.store.transactions.get
+      w.service.install(assigning).unsafeRunSync()
+      // The installing unit, and two of the reconciliation: there is one account more than a unit changes.
+      assertEquals((w.store.transactions.get - before, told(w.installed)), (3, allDeleted(AtInstallation)))
+      // Nothing is left for a request to end: the list has none of them, and no reply an event of one.
+      w.snapshot.set(assigning)
+      val alice = w.login("alice")
+      assertEquals(listedUsers(w, alice).keySet.intersect(Applicants.toSet), Set.empty[String])
+      assertEquals(told(w.events).filter(_.get("event").contains("account.sso.superseded")), Vector.empty)
+      val off = w.store.transactions.get
+      w.service.install(switchedOff).unsafeRunSync()
+      assertEquals((w.store.transactions.get - off, w.installed.size), (1, Applicants.size))
+    }
+  }
+  test("what the units of an installation's reconciliation changed before one of them failed stays and was given to the sink; the next installation ends the rest") {
+    signInWorld(choices = Reconciling, change = roomy) { (w, registry) =>
+      applying(w)
+      val assigning = assigningAll(registry)
+      // The installing unit, the first unit of the reconciliation, and its second, which fails.
+      w.store.failing.set(w.store.transactions.get + 3)
+      val failed = w.service.install(assigning).attempt.unsafeRunSync()
+      assert(failed.left.exists(_.getMessage == "synthetic storage outage"), s"the installation: $failed")
+      assertEquals(told(w.installed), allDeleted(AtInstallation).take(ImperativeAccounts.ReconciledPerUnit))
+      w.store.failing.set(0)
+      w.service.install(assigning).unsafeRunSync()
+      assertEquals(told(w.installed), allDeleted(AtInstallation))
+    }
+  }
+  test("a service built without the sink is not reconciled at an installation: the installation opens its own unit of work alone, and the first list " +
+      "ends what is left, its reply carrying the event with the client of the request") { signInWorld() { (w, registry) =>
+    assertEquals(sentTo(providerSignIn(w, "people", "gail")), "/#account-sso=pending&provider=people&user=gail")
+    val assigning = signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "gail")))
+    val before = w.store.transactions.get
+    w.service.install(assigning).unsafeRunSync()
+    assertEquals((w.store.transactions.get - before, w.installed.size), (1, 0))
+    w.snapshot.set(assigning)
+    val alice = w.login("alice")
+    w.events.clear()
+    assertEquals(listedUsers(w, alice).contains("gail"), false)
+    assertEquals(told(w.events), Vector(superseded("gail", "deleted", "client-a", "bob")))
+  }}
+  test("the whole reconciliation by a service that runs its own units of work: units until nothing is left to change, the service's writer given what each " +
+      "unit changed once it committed, also where the unit after it fails; nothing more at rest, and with imperative accounts off no unit of work") {
+    signInWorld(change = roomy) { (w, registry) =>
+      applying(w)
+      val assigning = assigningAll(registry)
+      def units(s: PlaneSnapshot): ImperativeTransactions = new ImperativeTransactions {
+        def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = w.store.transaction(store =>
+          work(store.imperative(s.imperative, s.declared, () => store.directory(s.imperative, s.declared), derived, w.runtime.clock, new LifecycleRecord)))
+      }
+      val written = new ConcurrentLinkedQueue[AccountEvent]
+      /** One call under `s`: how it ended, the units of work it opened, and everything the writer was given so far. */
+      def reconciled(s: PlaneSnapshot): (Option[String], Int, Vector[Map[String, String]]) = {
+        val before = w.store.transactions.get
+        val ended = w.runtime.api.reconcile(s.imperative, units(s), event => IO(written.add(event)).void).attempt.unsafeRunSync()
+        (ended.left.toOption.map(_.getMessage), w.store.transactions.get - before, told(written))
+      }
+      w.store.transaction(_.installDeclared(assigning.declared, assigning.users)).unsafeRunSync()
+      // There is one account more than a unit changes. The second unit fails: what the first changed is committed, and
+      // the service has its events.
+      w.store.failing.set(w.store.transactions.get + 2)
+      assertEquals(reconciled(assigning), (Some("synthetic storage outage"), 2, allDeleted(AtInstallation).take(ImperativeAccounts.ReconciledPerUnit)))
+      w.store.failing.set(0)
+      assertEquals(reconciled(assigning), (None, 1, allDeleted(AtInstallation)))
+      assertEquals(reconciled(assigning), (None, 1, allDeleted(AtInstallation)))
+      assertEquals(reconciled(switchedOff), (None, 0, allDeleted(AtInstallation)))
+    }
+  }
+
+  for (publishing <- Publishing.values) {
+    test(s"a reload that changes the assignments reconciles under the configuration it installs, before that configuration is published; one that changes " +
+        s"none opens no unit of work for it (published ${publishing.toString})") { signInWorld(choices = Reconciling) { (w, registry) =>
+      assertEquals(sentTo(providerSignIn(w, "people", "gail")), "/#account-sso=pending&provider=people&user=gail")
+      val assigning = signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "gail")))
+      val before = w.store.transactions.get
+      // Seen when the reload has installed and the service still serves the configuration of before, which assigns nothing.
+      val (published, seen) = reloaded(w, assigning, publishing)(IO((w.snapshot.get eq assigning, told(w.installed), w.store.transactions.get - before)))
+      assert(published.exists(_ eq assigning), "the reload did not publish the configuration it installed")
+      assertEquals(seen, (false, Vector(superseded("gail", "deleted", AtInstallation, "bob")), 2))
+      val renamed = assigning.copy(imperative = assigning.imperative.map(_.copy(issuer = "Renamed")))
+      val again = w.store.transactions.get
+      reloaded(w, renamed, publishing)(IO.unit)
+      assertEquals((w.store.transactions.get - again, w.installed.size), (1, 1))
+      // The master switch is a difference too, between configurations that assign nothing: off, the reload opens no
+      // unit for it; on again, it reconciles.
+      val unassigning = signedOn(registry, standardSignIn)
+      reloaded(w, unassigning, publishing)(IO.unit)
+      val on = w.store.transactions.get
+      reloaded(w, switchedOff, publishing)(IO.unit)
+      val off = w.store.transactions.get
+      reloaded(w, unassigning, publishing)(IO.unit)
+      assertEquals((off - on, w.store.transactions.get - off, w.installed.size), (1, 2, 1))
+    }}
+    test(s"a reload whose reconciliation failed publishes the failure, and the next reload reconciles although its configuration is the one already " +
+        s"installed; after a reconciliation that failed, a reload to the configuration reconciled before it reconciles too (published ${publishing.toString})") {
+      signInWorld(choices = Reconciling) { (w, registry) =>
+        assertEquals(sentTo(providerSignIn(w, "people", "gail")), "/#account-sso=pending&provider=people&user=gail")
+        val assigning = signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "gail")))
+        /** A reload whose installing unit commits and whose reconciliation fails at its first unit. */
+        def failing(next: PlaneSnapshot): Either[Throwable, PlaneSnapshot] = {
+          w.store.failing.set(w.store.transactions.get + 2)
+          try reloaded(w, next, publishing)(IO.unit)._1 finally w.store.failing.set(0)
+        }
+        val failed = failing(assigning)
+        assert(failed.left.exists(_.getMessage == "synthetic storage outage"), s"published: $failed")
+        assertEquals(w.installed.size, 0)
+        val (published, _) = reloaded(w, assigning, publishing)(IO.unit)
+        assert(published.exists(_ eq assigning), "the reload did not publish the configuration it installed")
+        assertEquals(told(w.installed), Vector(superseded("gail", "deleted", AtInstallation, "bob")))
+        assert(failing(signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "gail"), assigned("bob", "stan")))).isLeft)
+        val before = w.store.transactions.get
+        reloaded(w, assigning, publishing)(IO.unit)
+        assertEquals(w.store.transactions.get - before, 2)
+      }
+    }
+    test(s"a sign-in whose unit of work returned before a reload's installation was remembered is seen and ended by that reload's reconciliation; one " +
+        s"that begins while the reconciliation runs is unavailable (published ${publishing.toString})") { signInWorld(choices = Reconciling) { (w, registry) =>
+      val assigning = signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "stan")))
+      // Stan signs in under the configuration of before while the reload is under way: when its installing unit begins,
+      // and again before the unit of work after that one, the first of the reconciliation, when the installation is
+      // remembered.
+      val (early, late) = (new AtomicReference(Option.empty[Response[IO]]), new AtomicReference(Option.empty[Response[IO]]))
+      w.store.beforeTransaction.set(IO.blocking(early.set(Some(providerSignIn(w, "people", "stan")))) *>
+        IO(w.store.pauses.put(w.store.transactions.get + 1, IO.blocking(late.set(Some(providerSignIn(w, "people", "stan")))))).void)
+      val (published, _) = reloaded(w, assigning, publishing)(IO.unit)
+      assert(published.exists(_ eq assigning), "the reload did not publish the configuration it installed")
+      val signedIn = early.get.getOrElse(fail("no sign-in ran when the installing unit began"))
+      assertEquals(sentTo(signedIn), SignedInStan)
+      assertEquals(sessionOf(signedIn).map(presenting(w, _)), Some(Status.Unauthorized))
+      assertEquals(late.get.map(refused => (sentTo(refused), sessionOf(refused))), Some(("/#account-sso=unavailable", None)))
+      assertEquals(told(w.installed), Vector(superseded("stan", "disabled", AtInstallation, "bob")))
+    }}
+  }
+
+  for (publishing <- Publishing.values)
+    test(s"a unit of the core that read other assignments than those of the configuration last installed is unavailable and leaves nothing, from the " +
+        s"installation until the service has published; a reload that changes no assignment refuses no unit (published ${publishing.toString})") { signInWorld() { (w, registry) =>
+      val alice = w.login("alice")
+      // The reload assigns Stan's identity to the declared user bob. Under the configuration the service still serves it
+      // is nobody's, and a rule admits it: a sign-in decided so would make an account beside the declared user.
+      val assigning = signedOn(registry, standardSignIn, identities = Vector(assigned("bob", "stan")))
+      val (result, (list, signIn)) = reloaded(w, assigning, publishing)(IO.blocking((listing(w, alice), providerSignIn(w, "people", "stan"))))
+      assert(result.exists(_ eq assigning), "the reload did not publish the configuration it installed")
+      assertEquals(turnedAway(list), TurnedAway)
+      assertEquals((sentTo(signIn), sessionOf(signIn)), ("/#account-sso=unavailable", None))
+      // Published: the list is served and has no account of the refused sign-in, and the identity signs in its declared user.
+      assertEquals(listedUsers(w, alice).contains("stan"), false)
+      assertEquals(sentTo(providerSignIn(w, "people", "stan")), "/#account-sso=ok&provider=people&user=bob")
+      val renamed = assigning.copy(imperative = assigning.imperative.map(_.copy(issuer = "Renamed")))
+      val (_, served) = reloaded(w, renamed, publishing)(IO.blocking(listing(w, alice)._1.status))
+      assertEquals(served, Status.Ok)
+      // A service that installed nothing has installed no assignment: it serves the list under a configuration that
+      // assigns none, and refuses it under one that assigns an identity.
+      val uninstalled = new DeclarativeAccountService[PlaneSnapshot](w.store, () => w.snapshot.get, w.runtime, IndexingService.Haystack, Indexing,
+        BearerSecretPasswords.Accepted, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
+      def listed(s: PlaneSnapshot): Int = {
+        w.snapshot.set(s)
+        uninstalled.imperativeRequest(s, s.imperative.getOrElse(fail("imperative accounts are off")), "GET", "/admin/users", None, Vector.empty, Some(alice), "client-a")
+          .unsafeRunSync().status
+      }
+      assertEquals((listed(signedOn(registry, standardSignIn)), listed(renamed)), (200, 503))
+    }}
+
   /** Moves the store's clock forward, on a leg whose store has a clock that the leg moves; none on a store whose clock
     * is not the leg's to move. */
   protected def advanceStoreClock: Option[Duration => Unit] = None

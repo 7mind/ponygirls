@@ -3,6 +3,7 @@ package ponygirls.auth.http4s
 import cats.effect.{Deferred, IO}
 import cats.effect.unsafe.IORuntime
 import io.circe.Json
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.time.Duration
@@ -13,6 +14,8 @@ import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 import ponygirls.auth.*
 import ponygirls.auth.boundary.*
+import ponygirls.auth.sso.{AdmissionRule, Asserted, ConfiguredProvider, ExternalIdentity, ExternalSignIn, IdentityDisplay, IdentityKey, PasswordForm, ProviderFingerprint,
+  ProviderKindName, ProviderName, ProviderSignIn, RuleName, RuleOutcome, RuleSubject}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -180,25 +183,35 @@ abstract class ServiceCallersContract extends munit.FunSuite {
   /** The store the service uses, with probes: an effect run once before the next unit of work starts, one that only
     * reads included (`gate`); a failure before the commit of the next transaction that changes sessions or tokens
     * (`failMutation`); an effect run once after the next commit (`afterCommitted`); a failure after the next commit
-    * (`failRelease`); the count of session lookups. */
+    * (`failRelease`); a transaction, counted from the next one, that fails whatever it does (`failing`,
+    * `failingReleased`); the count of session lookups. */
   private final class Probe(underlying: AccountStorage) extends AccountStorage {
     val gate = new AtomicReference[Option[IO[Unit]]](None)
     val failMutation = new AtomicBoolean(false)
     val afterCommitted = new AtomicReference[Option[IO[Unit]]](None)
     val failRelease = new AtomicBoolean(false)
+    /** Falls by one with every transaction that begins, and the transaction that brings it to zero fails: before it
+      * begins, so that nothing of it exists, or, with `failingReleased`, once it has committed, as a connection that
+      * does not close. */
+    val failing = new AtomicInteger(0)
+    val failingReleased = new AtomicBoolean(false)
     val sessionLookups = new AtomicInteger
     def afterCommit(failure: Throwable): Boolean = failure == ReleaseFailed || underlying.afterCommit(failure)
     /** `afterCommitted` and `failRelease` apply to the next transaction that changed sessions or tokens. */
-    def transaction[A](work: AccountStore => A): IO[A] = IO.defer(gate.getAndSet(None).getOrElse(IO.unit)) *> IO(new AtomicBoolean(false)).flatMap { mutated =>
-      underlying.transaction { store =>
-        val recording = new Recording(store)
-        val result = work(recording)
-        mutated.set(recording.mutated)
-        if (recording.mutated && failMutation.getAndSet(false)) throw new IllegalStateException("synthetic failure before commit")
-        result
-      }.flatTap(_ => IO.defer(
-        if (!mutated.get) IO.unit
-        else afterCommitted.getAndSet(None).getOrElse(IO.unit) *> IO(if (failRelease.getAndSet(false)) throw ReleaseFailed)))
+    def transaction[A](work: AccountStore => A): IO[A] = IO.defer(gate.getAndSet(None).getOrElse(IO.unit)) *> IO(failing.get > 0 && failing.decrementAndGet() == 0).flatMap { fails =>
+      val released = fails && failingReleased.get
+      if (fails && !released) IO.raiseError(new IllegalStateException("synthetic storage outage"))
+      else IO(new AtomicBoolean(false)).flatMap { mutated =>
+        underlying.transaction { store =>
+          val recording = new Recording(store)
+          val result = work(recording)
+          mutated.set(recording.mutated)
+          if (recording.mutated && failMutation.getAndSet(false)) throw new IllegalStateException("synthetic failure before commit")
+          result
+        }.flatTap(_ => IO.defer(
+          if (!mutated.get) IO.unit
+          else afterCommitted.getAndSet(None).getOrElse(IO.unit) *> IO(if (failRelease.getAndSet(false)) throw ReleaseFailed)))
+      }.flatTap(_ => IO.raiseWhen(released)(ReleaseFailed))
     }
     def read[A](work: AccountReads => A): IO[A] = IO.defer(gate.getAndSet(None).getOrElse(IO.unit)) *> underlying.read(store => work(new Counting(store)))
     private class Counting(store: AccountReads) extends AccountReads {
@@ -231,13 +244,19 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     def set(next: ChatSnapshot): Unit = value.set(Right(next))
   }
 
-  /** One consumer over a backend: its account service, account plane and routes, with a fresh credential runtime. */
-  private final class World(val backend: Backend, runtime: ImperativeRuntime, passwords: BearerSecretPasswords, ambiguity: RequestAmbiguity) {
+  /** One consumer over a backend: its account service, account plane and routes, with a fresh credential runtime.
+    * `audited`: whether the service is built with the sink of its account events, and so reconciles the imperative
+    * accounts at an installation. */
+  private final class World(val backend: Backend, runtime: ImperativeRuntime, passwords: BearerSecretPasswords, ambiguity: RequestAmbiguity, audited: Boolean) {
     val snapshot = new Published(configuration(everyone))
     val pause = new AtomicReference[IO[Unit]](IO.unit)
     val ended = new ConcurrentLinkedQueue[String]
     val probe = new Probe(backend.storage)
     private val telling = new ConcurrentLinkedQueue[Told]
+    /** What the service's sink of account events took, as the fields of each event, and what it fails with instead. */
+    private val audit = new ConcurrentLinkedQueue[Map[String, String]]
+    def written(): Vector[Map[String, String]] = drain(audit)
+    val failWrite = new AtomicReference[Option[Throwable]](None)
     private val logging = new ConcurrentLinkedQueue[String]
     /** The published configuration each `accountChanged` saw when it was told. */
     private val seeing = new ConcurrentLinkedQueue[Either[Throwable, ChatSnapshot]]
@@ -256,7 +275,7 @@ abstract class ServiceCallersContract extends munit.FunSuite {
       passwords, backend.installation, AccountLifecycle.Observed(
         id => callback(telling.add(Told.Ended(id))),
         id => callback { seeing.add(snapshot.value.get); telling.add(Told.Changed(id)) },
-        line => IO(logging.add(line)).void))
+        line => IO(logging.add(line)).void), Option.when(audited)(event => IO.defer(failWrite.get.fold(IO(audit.add(event.fields.toMap)).void)(IO.raiseError))))
     private val plane = new AccountPlane[ChatSnapshot](service, AccountPlaneSettings[ChatSnapshot](
       current = () => snapshot.get, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = json, failureCode = code,
       status = status, audit = _ => IO.unit, endSession = secret => IO(ended.add(secret)).void, clientAddress = client, admitted = _ => (),
@@ -327,11 +346,11 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     }
     def captured(secret: String, browser: Boolean): Captured = service.resolve(_ => Presented(secret, browser, true)).unsafeRunSync()
   }
-  private def world(passwords: BearerSecretPasswords = BearerSecretPasswords.Refused, ambiguity: RequestAmbiguity = RequestAmbiguity.OneHostAnyCookie)(
-      body: World => Unit): Unit = withBackend { backend =>
+  private def world(passwords: BearerSecretPasswords = BearerSecretPasswords.Refused, ambiguity: RequestAmbiguity = RequestAmbiguity.OneHostAnyCookie,
+      audited: Boolean = false)(body: World => Unit): Unit = withBackend { backend =>
     val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2).allocated.unsafeRunSync()
     try {
-      val w = new World(backend, runtime, passwords, ambiguity)
+      val w = new World(backend, runtime, passwords, ambiguity, audited)
       w.service.install(w.snapshot.get).unsafeRunSync()
       body(w)
     } finally release.unsafeRunSync()
@@ -652,6 +671,91 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     assert(w.reload(configuration(Vector(alice.copy(admin = false), bob, ci, dora), Set("bob"))).isRight)
     assert(w.told() == Vector(Told.Changed("bob")), "what was told differs")
   }}
+  // ---- the reconciliation of an installation, in a service that gave the sink of its events. Provider sign-in has one
+  // provider, which the deciding operation does not ask, and a rule that admits everyone. ----
+
+  private lazy val people: ConfiguredProvider = {
+    val kind = ProviderKindName.parse("dummy").getOrElse(fail("no kind"))
+    ConfiguredProvider(ProviderName.parse("people").getOrElse(fail("no name")), kind, true, "People", ProviderFingerprint.of(kind, Json.obj(), Vector.empty), Some("people.test"))
+  }
+  private lazy val zoe = ExternalIdentity(IdentityKey(people.name, "people.test", "subject-of-zoe"), IdentityDisplay(Some("zoe"), None, None), Asserted(Map.empty))
+  /** `users` declared, imperative accounts on, and provider sign-in with these identities assigned to declared users. */
+  private def signedOn(assigned: Map[IdentityKey, String], users: Vector[DeclaredUserConfig] = everyone): ChatSnapshot =
+    configuration(users).copy(imperative = Some(imperative.copy(sso = Some(ExternalSignIn(URI.create(Origin), Vector(people),
+      Vector(AdmissionRule(RuleName.parse("everyone").getOrElse(fail("no name")), people.name, RuleSubject.Everyone, RuleOutcome.Admit)),
+      RuleOutcome.Deny, Duration.ofDays(7), PasswordForm.Shown, assigned)))))
+  /** Zoe signs in under `s`, in a unit of the store beside the service: an account in use. Its session. */
+  private def zoeSignsIn(w: World, s: ChatSnapshot): String =
+    w.backend.storage.transaction(store => store.imperative(s.imperative, s.declared, () => store.directory(s.imperative, s.declared),
+      Derived.none, FrozenTime.clock, new LifecycleRecord).providerSignIn(zoe, people.fingerprint, None, applications = true)).unsafeRunSync() match {
+      case AccountOutcome.Completed(ProviderSignIn.Established(established, true)) => established.session.secret
+      case other => fail(s"the provider sign-in gave no session: $other")
+    }
+  private val zoeSuperseded = Map("event" -> "account.sso.superseded", "target" -> "zoe", "outcome" -> "disabled", "clientAddress" -> "installation",
+    "provider" -> "people", "declared" -> "bob")
+
+  test("the account that the reconciliation of a reload's installation ended is told as that of every unit of the core is: when its unit of work " +
+      "committed, which is before the reload is published") { world(audited = true) { w =>
+    val before = signedOn(Map.empty)
+    unchanged(w.reload(before))
+    val captured = w.captured(zoeSignsIn(w, before), browser = true)
+    assertEquals(w.service.standing(captured).unsafeRunSync().map(_.captured.authority.userId), Some("zoe"))
+    w.told()
+    w.seen()
+    unchanged(w.reload(signedOn(Map(zoe.key -> "bob"))))
+    assert(w.told() == Vector(Told.Changed("zoe")), "what was told differs")
+    assert(w.seen() == Vector(Right(before)), "the account was not told while the configuration of before was published")
+    assertEquals(w.written(), Vector(zoeSuperseded))
+    // What a consumer that was told checks again: the session that the account had no longer stands.
+    assertEquals(w.service.standing(captured).unsafeRunSync(), None)
+  }}
+  test("a unit of an installation's reconciliation that committed, and whose connection then did not close, fails the installation; the lifecycle " +
+      "was told of the account it ended, and the sink was given its event") { world(audited = true) { w =>
+    val before = signedOn(Map.empty)
+    unchanged(w.reload(before))
+    zoeSignsIn(w, before)
+    w.told()
+    // The consumer's installation runs in a unit of its own, beside the probe: the next transaction of the service's
+    // store is the unit of the reconciliation. It commits, and its connection does not close.
+    w.probe.failingReleased.set(true)
+    w.probe.failing.set(1)
+    val failed = w.reload(signedOn(Map(zoe.key -> "bob")))
+    assert(failed.left.exists(_ == ReleaseFailed), s"the reload: $failed")
+    assert(w.told() == Vector(Told.Changed("zoe")), "what was told differs")
+    assertEquals(w.written(), Vector(zoeSuperseded))
+  }}
+  test("a sink of account events that fails, and with what a store refuses a unit of work by, fails the installation: the unit committed and is not " +
+      "run again, and the lifecycle was told of the account it ended") { world(audited = true) { w =>
+    val before = signedOn(Map.empty)
+    unchanged(w.reload(before))
+    zoeSignsIn(w, before)
+    w.told()
+    val refusal = ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter, None)
+    w.failWrite.set(Some(refusal))
+    val failed = w.reload(signedOn(Map(zoe.key -> "bob")))
+    assert(failed.left.exists(failure => failure.getCause == refusal), s"the reload: $failed")
+    assert(w.told() == Vector(Told.Changed("zoe")), "what was told differs")
+    // The account is at rest: the reconciliation of the next reload finds nothing, and the sink is given nothing.
+    w.failWrite.set(None)
+    unchanged(w.reload(signedOn(Map(zoe.key -> "bob"))))
+    assert(w.told() == Vector.empty, "what was told differs")
+    assertEquals(w.written(), Vector.empty)
+  }}
+  test("a reload whose reconciliation failed tells nothing of the declared accounts it changed, and the reload after it tells them: what a reload " +
+      "tells compares with the configuration of the last installation that ended without a failure") { world(audited = true) { w =>
+    unchanged(w.reload(signedOn(Map.empty)))
+    w.told()
+    // The next configuration assigns an identity, and takes the administrator flag from Alice.
+    val next = signedOn(Map(zoe.key -> "bob"), Vector(alice.copy(admin = false), bob, ci, dora))
+    // The consumer's installation commits in a unit of its own, beside the probe; the next transaction of the service's
+    // store, the unit of the reconciliation, fails before it begins.
+    w.probe.failing.set(1)
+    assert(w.reload(next).isLeft, "the reload whose reconciliation failed was published as installed")
+    assert(w.told() == Vector.empty, "what was told differs")
+    unchanged(w.reload(next))
+    assert(w.told() == Vector(Told.Changed("alice")), "what was told differs")
+  }}
+
   // ---- the last review round of stage 3 ----
 
   private def unchanged(result: Either[Throwable, ChatSnapshot]): Unit = assert(result.isRight, "a reload failed")

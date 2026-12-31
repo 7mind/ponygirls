@@ -1,11 +1,13 @@
 package ponygirls.auth
 
 import cats.effect.IO
+import cats.syntax.all.*
 import io.circe.Json
 import izumi.functional.bio.{Error2, F}
 import java.time.Duration
 import ponygirls.auth.sso.{SignInAnswer, SignInDispatch, SignInReturn, SignInStart, SignInStarted}
 import ponygirls.runtime.CheckedIO
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** A request to the account plane, already through the service boundary (exact Host/Origin, no query string,
   * no bearer credential, body parsed by `AccountJson.parseUtf8`). `path` is relative to `/api/account/v1`
@@ -195,6 +197,31 @@ final class ImperativeAccountApi private[auth] (private[auth] val program: Crede
       (name, password, previous) => AccountIO.checked(IO.defer(declarative.login(name, password, previous))), request).rethrow
   def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
     program.api.admitLogin(clientAddress)(attempt => AccountIO.checked(signIn(attempt))).rethrow
+  /** The whole reconciliation of the accounts that nobody can sign in to, for a service that installs its
+    * configuration itself: once at its start, after its own installation and before it accepts a request. It runs
+    * units of `transactions`, whose core the service builds with `settings` as for `handle`, until one leaves nothing
+    * to change; with the master switch off (`settings` empty), none.
+    *
+    * `write` is the service's sink of account events, the one it writes the events of a reply to. It is given what
+    * each unit changed, every account as `account.sso.superseded` with the client `AccountEvent.Installation`, once
+    * that unit's `run` has returned and before the next unit begins; a unit and the writing of its events are not
+    * cancelled apart. Nothing else records these events, and a deleted account leaves no other trace. So a unit that
+    * fails ends the reconciliation with its failure, and the events of the units that committed before it are
+    * written by then; a `write` that fails ends it too, and is never taken for a failure of the unit
+    * (`AccountIO.sink`). The call is made again at the next start, and finds what was left. Not written: the events
+    * of a unit whose `run` failed although its changes are committed, a failure after the commit that this boundary
+    * is told nothing of; and those that a failing `write` did not take. */
+  def reconcile(settings: Option[ImperativeSettings], transactions: ImperativeTransactions, write: AccountEvent => IO[Unit]): IO[Unit] = {
+    val written = AccountIO.sink(write)
+    program.api.reconcile(settings, AccountIO.imperative(new ImperativeTransactions {
+      def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = IO.uncancelable { _ =>
+        transactions.run(derived) { core =>
+          val result = work(core)
+          (result, core.reconciled)
+        }.flatMap((result, changed) => changed.traverse_(account => written(AccountEvent.superseded(account, AccountEvent.Installation))).as(result))
+      }
+    })).rethrow
+  }
 }
 
 /** Cats boundary of provider sign-in for services with their own transaction owner, beside `ImperativeAccountApi`:
@@ -314,6 +341,24 @@ private[auth] final class ImperativeDispatcher[F[+_, +_]: Error2](limits: Creden
       case CookieEffect.Set(_) => true
       case CookieEffect.Keep => false
     }).map(_.fold(rateLimited, identity))
+
+  /** The whole reconciliation of the accounts that nobody can sign in to (`ImperativeAccounts.reconcileIdentities`)
+    * for a caller that is nobody, at an installation: units of `transactions` until one leaves nothing to change; with
+    * the master switch off, none. A unit that the store refused for another writer (`conflict-with-writer`) left
+    * nothing and is run again, `ReconciliationRepeats` times at the most; any other failure ends the reconciliation,
+    * and what the units before it changed stays. The events are not written here: who gives the units hands over what
+    * each reconciled (`ImperativeAccounts.reconciled`) once it has committed, as its own storage lets it know that
+    * (`ImperativeAccountApi.reconcile`, `DeclarativeAccountPolicy.install`). It derives nothing and takes no place of
+    * the credential gate. */
+  def reconcile(settings: Option[ImperativeSettings], transactions: ImperativeUnit[F]): F[AccountProblem, Unit] = {
+    def unit(refused: Int): F[AccountProblem, Boolean] = transactions.run(Derived.none)(_.reconcileIdentities()).catchAll {
+      case StorageFailure(StorageFailureClass.ConflictWithWriter, _) if refused < ReconciliationRepeats => unit(refused + 1)
+      case _: DerivationRequired => F.fail(AccountFailure(UnavailableCode))
+      case failure: AccountProblem => F.fail(failure)
+    }
+    def units: F[AccountProblem, Unit] = unit(0).flatMap(more => if (more) units else F.unit)
+    if (settings.isEmpty) F.unit else units
+  }
 
   private def dispatch(active: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeUnit[F],
     request: AccountRequest, found: AccountRoute): F[AccountProblem, AccountReply] = {
@@ -544,13 +589,16 @@ object ImperativeAccountApi {
   private[auth] val Accepted = 202
   private[auth] val NotFoundCode = "not-found"
   private[auth] val UnauthorizedCode = "unauthorized"
-  private val UnavailableCode = "unavailable"
+  private[auth] val UnavailableCode = "unavailable"
   private val RateLimitedCode = "rate-limited"
   private[auth] val RequiredOn = "on"
   private[auth] val RequiredOff = "off"
   /** The outcome of `account.approved` for an approval that carried the administrator's confirmation that the
     * applicant is another person than the declared user of the same name. */
   private[auth] val Distinct = "distinct"
+  /** How often one unit of a reconciliation at an installation is run again after another writer's commit refused it:
+    * twenty refusals in a row say that the other writer does not stop. */
+  val ReconciliationRepeats = 20
   /** `Retry-After` of a `503`, whose cause (saturation, a fault) gives no better estimate. */
   val UnavailableRetryAfterSeconds = 5L
   private val PathSeparator = "/"
