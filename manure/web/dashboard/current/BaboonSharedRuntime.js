@@ -646,7 +646,10 @@ export class BinTools {
         return reader.readF32();
     }
     static readF64(reader) {
-        return reader.readF64();
+        const value = reader.readF64();
+        if (!Number.isFinite(value))
+            throw new BaboonDecoderFailure("invalid UEBA F64");
+        return value;
     }
     static readDecimal(reader) {
         // .NET decimal format: lo (i32), mid (i32), hi (i32), flags (i32)

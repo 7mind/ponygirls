@@ -13,6 +13,9 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
+
 HOST = "127.0.0.1"
 SERVICES = ("haystack", "manure", "chronicle", "blabber")
 
@@ -22,8 +25,8 @@ def require(condition, reason):
         raise AssertionError(reason)
 
 
-def call(port, path, status, *, body=None, token=None, browser=None):
-    headers = {}
+def request(wire, service, port, path, status, reply_type, *, body=None, token=None, browser=None):
+    headers = {"Accept": MEDIA_TYPE}
     if token:
         headers["Authorization"] = "Bearer " + token
     if browser is not None:
@@ -31,54 +34,60 @@ def call(port, path, status, *, body=None, token=None, browser=None):
         if browser:
             headers["Cookie"] = browser
     if body is not None:
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = MEDIA_TYPE
     connection = http.client.HTTPConnection(HOST, port, timeout=10)
     try:
-        connection.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+        connection.request("GET" if body is None else "POST", path, body, headers)
         response = connection.getresponse()
         require(response.status == status, f"{path}: expected HTTP {status}, received {response.status}")
         data = response.read()
-        return (json.loads(data) if status == 200 else None), response.getheader("Set-Cookie")
+        require(response.getheader('Content-Type') == MEDIA_TYPE, f'{path}: wrong reply type')
+        return wire.decode(service, reply_type, data), response.getheader("Set-Cookie")
     finally:
         connection.close()
 
 
 def exercise(ports, secrets):
+    wire = UebaFixture()
+
+    def call(service, path, status, reply_type, **kwargs):
+        return request(wire, service, ports[service], path, status, reply_type, **kwargs)
+
     # Cross-service credentials have the right shape and must still fail authentication.
     for name in ("haystack", "blabber"):
-        port = ports[name]
-        identity, _ = call(port, "/api/v1/whoami", 200, token=secrets[name])
+        identity, _ = call(name, "/api/v1/whoami", 200, "Identity", token=secrets[name])
         require(identity["userId"] == "developer", f"{name} authenticated the wrong principal")
-        call(port, "/api/v1/whoami", 401, token=secrets["manure"])
-    capabilities, _ = call(ports["blabber"], "/api/v1/capabilities", 200, token=secrets["blabber"])
+        call(name, "/api/v1/whoami", 401, "Failure", token=secrets["manure"])
+    capabilities, _ = call("blabber", "/api/v1/capabilities", 200, "SearchCapabilities", token=secrets["blabber"])
     require("Semantic" in capabilities["modes"], "Blabber has no embedding provider")
 
     envelope = {"requestId": str(uuid.uuid4()), "apiVersion": "1.0.0", "command": {"Whoami": {}}}
-    reply, _ = call(ports["manure"], "/api/current", 200, token=secrets["manure"], body=envelope)
+    command = wire.encode('manure', 'ClientEnvelope', envelope)
+    reply, _ = call("manure", "/api/current", 200, "ServerEnvelope", token=secrets["manure"], body=command)
     require(reply["result"]["Identity"]["principal"]["userId"] == "developer", "wrong Manure principal")
-    call(ports["manure"], "/api/current", 401, token=secrets["blabber"], body=envelope)
+    call("manure", "/api/current", 401, "ServerEnvelope", token=secrets["blabber"], body=command)
 
     login = {"login": "developer", "password": secrets["chronicle"]}
-    _, session = call(ports["chronicle"], "/api/login", 200, body=login, browser="")
+    _, session = call("chronicle", "/api/login", 200, "LoginResponse", body=wire.encode('chronicle', 'LoginRequest', login), browser="")
     require(session is not None, "no Chronicle browser session")
-    call(ports["chronicle"], "/api/account/v1", 200, browser=session.split(";", 1)[0])
-    call(ports["chronicle"], "/api/login", 401, body={**login, "password": secrets["haystack"]}, browser="")
+    request(wire, 'account', ports["chronicle"], "/api/account/v1", 200, 'GET /api/account/v1 200', browser=session.split(";", 1)[0])
+    call("chronicle", "/api/login", 401, "Failure", body=wire.encode('chronicle', 'LoginRequest', {**login, "password": secrets["haystack"]}), browser="")
 
     document = {"title": "harbour", "description": "local", "fields": {}, "type": "fact", "status": "actual",
                 "importance": "low", "human-attention": "cleared", "links": []}
     put = {"key": "dev:harbour", "document": {"json": json.dumps(document)}, "expectedRevision": 0,
            "requestId": "0193e8d5-6f5c-7a1b-8c2d-000000000001"}
-    item = ports["haystack"]
-    call(item, "/api/v1/put", 200, body=put, token=secrets["haystack"])
+    call("haystack", "/api/v1/put", 200, "PutResult", body=wire.encode('haystack', 'PutRequest', put), token=secrets["haystack"])
     query = {"query": "harbour", "mode": "Semantic", "project": None, "includeArchived": False, "offset": 0, "limit": 10}
     deadline = time.monotonic() + 30
     while True:
-        result, _ = call(item, "/api/v1/retrieve", 200, body=query, token=secrets["haystack"])
+        result, _ = call("haystack", "/api/v1/retrieve", 200, "RetrieveResult", body=wire.encode('haystack', 'RetrieveRequest', query), token=secrets["haystack"])
         if int(result["pending"]) == 0:
             break
         require(time.monotonic() < deadline, "Haystack index did not publish")
         time.sleep(0.1)
     require([entry["key"] for entry in result["sources"]] == [put["key"]], "wrong published Haystack item")
+    wire.close()
 
 
 def ready(log, ports, directory):

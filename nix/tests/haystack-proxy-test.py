@@ -55,7 +55,11 @@ with tempfile.TemporaryDirectory(prefix='haystack-proxy-test-') as temporary:
             try:urllib.request.urlopen(request,timeout=5);raise AssertionError('missing backend did not fail')
             except urllib.error.HTTPError as response:
                 assert response.code==503
-                assert json.load(response)==expected
+                if route == '/mcp':
+                    assert json.load(response)==expected
+                else:
+                    assert response.read()==b''
+                    assert response.headers.get_content_type()=='application/octet-stream'
                 assert response.headers.get('Cache-Control')=='no-store'
         time.sleep(.1);log.flush()
         assert canary not in (root/'nginx.log').read_text()

@@ -7,8 +7,8 @@
 // events account:invalidate (in), account:changed and account:route (out).
 // Account v1 is deliberately independent of each application's domain protocol.
 import {
-  ACCOUNT_API_PATH, ACCOUNT_REQUEST_HEADERS, ACCOUNT_REQUEST_TIMEOUT_MS, AccountApiError, AccountOwnerChangedError, AccountResponseError,
-  actionStart, beginSignIn, captureEnrollmentFragment, captureSignInFragment, createAccountClient, declarationText, enrollmentLink,
+  ACCOUNT_API_PATH, ACCOUNT_REQUEST_TIMEOUT_MS, AccountApiError, AccountOwnerChangedError, AccountResponseError,
+  accountRequest, actionStart, beginSignIn, captureEnrollmentFragment, captureSignInFragment, createAccountClient, declarationText, enrollmentLink,
   generateTotpSecret, indexingControls, loadEnrollment, loadSignup, loginInitial, loginReduce, otpauthUri, parseSignInFragment, qrMatrix,
   recoveryInitial, runAction, signInReturnPath, submitEnrollment, submitLogin, submitRecovery, submitSignup
 } from './account-client.js';
@@ -33,7 +33,6 @@ const SHORT_WAIT_SECONDS = 90;
 const METER_BARS = 4;
 const METER_STRONG_EXTRA = 4;
 const DEFAULT_USERNAME_PATTERN = '^[a-z][a-z0-9_-]{2,31}$';
-const ACTOR_HEADER = 'X-Account-Actor';
 const KNOWN_SCOPES = ['api', 'Ingest', 'Read', 'Raw', 'OperateJobs'];
 // Chronicle's job operations for tokens: an explained choice of its own (it can start many model calls), never a default.
 const OPERATE_JOBS = 'OperateJobs';
@@ -164,12 +163,8 @@ function createCoordinator({ fetch, window, onSlotChange }) {
   async function endpoint(method, path, body, actor, signal) {
     const signals = [window.AbortSignal.timeout(ACCOUNT_REQUEST_TIMEOUT_MS)];
     if (signal !== null) signals.push(signal);
-    const options = { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: window.AbortSignal.any(signals), headers: { ...ACCOUNT_REQUEST_HEADERS } };
-    if (body !== null) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
-    if (actor !== null) options.headers[ACTOR_HEADER] = actor;
-    const response = await fetch(ACCOUNT_API_PATH + path, options);
-    if (!response.ok) throw new AccountApiError(response.status, null, null);
-    try { return await response.json(); } catch { throw new AccountResponseError(); }
+    const { data } = await accountRequest(fetch, method, path, body, actor, window.AbortSignal.any(signals));
+    return data;
   }
   async function readOwnAccount(owner, signal) {
     const account = await endpoint('GET', '', null, null, signal);
