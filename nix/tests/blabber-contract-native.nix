@@ -41,6 +41,7 @@ let
     root = ../..;
     fileset = fs.unions [
       ../../blabber/contract-suite
+      ../../shared/account-web/account-ueba.js
       # The suite imports the response shapes it shares with the dashboard by their path in the repository.
       ../../blabber/api-shapes
       ../../blabber/scripts/pilot-server.sh

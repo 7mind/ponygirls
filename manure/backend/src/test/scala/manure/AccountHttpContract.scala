@@ -52,8 +52,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private def adding(r: Request[IO],name: String,value: String): Request[IO] =
     r.withHeaders(org.http4s.Headers(r.headers.headers :+ Header.Raw(CIString(name),value)))
   protected def command(c: wire.Command,token: Option[String]): Request[IO] =
-    json(request(Method.POST,"/api/current",token),CurrentWire.encode(wire.ClientEnvelope.codecJson,
-      wire.ClientEnvelope(UUID.fromString("01234567-89ab-4def-8123-456789abcdef"),"1.0.0",c)).noSpaces)
+    TestWire.post(request(Method.POST,"/api/current",token),TestWire.command(UUID.fromString("01234567-89ab-4def-8123-456789abcdef"),c))
   private def http(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config): Http = gatedHttp(f,metadata,artifacts,adjust,gate)
   private def gatedHttp(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,gate: CredentialGate): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
@@ -403,7 +402,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       before <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
       _ <- IO.blocking(Files.writeString(digestFile(f,"other"),SecretCodec.sha256(secret) + "\n"))
       both <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
-      body <- both.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      body <- TestWire.answer(both)
       _ <- IO {
         assertEquals((before.status.code,both.status.code),(200,400))
         assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.AmbiguousCredentials)
@@ -453,7 +452,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     for
       digest <- IO.blocking(Files.readString(file))
       response <- h.app.run(rotating)
-      body <- response.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      body <- TestWire.answer(response)
       next <- h.app.run(command(wire.Command.Whoami(),Some(rotated)))
       _ <- IO.blocking(Files.writeString(file,digest))
       _ <- IO {
@@ -1038,9 +1037,10 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         issued <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"made","scopes":["api"]}"""),cookie),"stan"))
         token = CurrentWire.parse(issued._2).hcursor
         secret = token.get[String]("secret").toOption.get
-        who <- answer(h,command(wire.Command.Whoami(),Some(secret)))
+        who <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
+        identity <- TestWire.answer(who)
         revoked <- answer(h,actor(withCookie(json(request(Method.POST,s"$Root/tokens/${token.downField("token").get[String]("id").toOption.get}/revoke",None,Some(Origin)),"{}"),cookie),"stan"))
-        after <- answer(h,command(wire.Command.Whoami(),Some(secret)))
+        after <- h.app.run(command(wire.Command.Whoami(),Some(secret))).flatTap(_.body.compile.drain)
         out <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),"stan"))
         gone <- answer(h,withCookie(request(Method.GET,Root),cookie))
         _ <- IO {
@@ -1051,8 +1051,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
             "the callback did not set the session cookie beside the cleared flow cookie")
           assertEquals(cookiesSet(done).size,2)
           assertEquals((read._1,CurrentWire.parse(read._2).hcursor.downField("user").get[String]("id").toOption),(200,Some("stan")))
-          assertEquals((issued._1,who._1,revoked._1,after._1,out._1,gone._1),(200,200,200,401,200,401))
-          assertEquals(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(who._2)).result.asInstanceOf[wire.Result.Identity].principal.userId,"stan")
+          assertEquals((issued._1,who.status.code,revoked._1,after.status.code,out._1,gone._1),(200,200,200,401,200,401))
+          assertEquals(identity.result.asInstanceOf[wire.Result.Identity].principal.userId,"stan")
         }
       yield ()
     }

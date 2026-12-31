@@ -10,6 +10,7 @@ import manure.{api => wire}
 import munit.FunSuite
 import ponygirls.mongodb.{OwnedMongo,TestDatabase as MongoDatabase}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace}
+import ponygirls.wire.Ueba
 import scala.util.Using
 
 object MainHttpFixture:
@@ -33,8 +34,16 @@ object MainHttpFixture:
       case Right(value) => IO.pure(value)
   yield value
 
-  final case class Response(status: Int,body: String,contentRange: Option[String]):
-    def json: Json = CurrentWire.parse(body)
+  final case class Response(status: Int,bytes: Array[Byte],contentRange: Option[String],contentType: Option[String]):
+    def decode[A](codec: baboon.runtime.shared.BaboonBinCodec[A]): A =
+      require(contentType.contains(Ueba.MediaType),s"not UEBA: $status")
+      TestWire.decode(codec,bytes)
+    def envelope: wire.ServerEnvelope = decode(wire.ServerEnvelope.codecUeba)
+
+  def submit(origin: String,message: wire.Command,token: Option[String]): IO[(UUID,Response)] =
+    val id = UUID.randomUUID()
+    val headers = List("Accept" -> Ueba.MediaType,"Content-Type" -> Ueba.MediaType) ++ token.map(value => "Authorization" -> ("Bearer " + value))
+    request(origin,"POST","/api/current",Some(TestWire.command(id,message)),headers*).map(id -> _)
 
   /** A real loopback request. Close each connection so no idle keep-alive outlives the scenario. */
   def request(origin: String,method: String,path: String,body: Option[Array[Byte]],
@@ -54,8 +63,8 @@ object MainHttpFixture:
       }
       val status = connection.getResponseCode
       val stream = if status < 400 then connection.getInputStream else connection.getErrorStream
-      val text = Option(stream).fold("")(input => Using.resource(input)(s => Exact.string(s.readAllBytes())))
-      Response(status,text,Option(connection.getHeaderField("Content-Range")))
+      val bytes = Option(stream).fold(Array.emptyByteArray)(input => Using.resource(input)(_.readAllBytes()))
+      Response(status,bytes,Option(connection.getHeaderField("Content-Range")),Option(connection.getHeaderField("Content-Type")))
     finally connection.disconnect()
   }
 
@@ -73,16 +82,10 @@ abstract class MainHttpContract(persistent: Boolean,modelsAvailable: Boolean) ex
   protected def query(mode: wire.SearchMode): wire.Command =
     wire.Command.Search(wire.SearchQuery("needle",mode,wire.SearchFilter(None,None,None,Nil,None,None),1,None))
 
-  private def submit(origin: String,message: wire.Command,token: Option[String]): IO[(UUID,Response)] =
-    val id = UUID.randomUUID()
-    val envelope = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(id,"1.0.0",message))
-    val headers = List("Content-Type" -> "application/json") ++ token.map(value => "Authorization" -> ("Bearer " + value))
-    request(origin,"POST","/api/current",Some(Exact.utf8(envelope.noSpaces)),headers*).map(id -> _)
-
   protected def command(origin: String,message: wire.Command,token: Option[String]): IO[wire.Result] =
     submit(origin,message,token).map { (id,response) =>
-      assertEquals(response.status,200,clue(response.body))
-      val decoded = CurrentWire.decode(wire.ServerEnvelope.codecJson,response.json)
+      assertEquals(response.status,200)
+      val decoded = response.envelope
       assertEquals(decoded.requestId,id)
       decoded.result
     }
@@ -90,13 +93,17 @@ abstract class MainHttpContract(persistent: Boolean,modelsAvailable: Boolean) ex
   private def readback(origin: String,token: String,id: String): IO[Unit] = for
     got <- command(origin,wire.Command.GetArtifact(id),Some(token))
     found <- command(origin,query(wire.SearchMode.Lexical),Some(token))
+    requestId = UUID.randomUUID()
+    manifest <- request(origin,"POST",s"/view/$id/__manure/current",Some(TestWire.content(requestId,wire.ContentCommand.GetManifest())),
+      "Accept" -> Ueba.MediaType,"Content-Type" -> Ueba.MediaType)
     downloaded <- request(origin,"GET",s"/api/current/artifacts/$id/files/report.txt/content",None,"Range" -> "bytes=2-4")
     _ <- IO {
       val artifact = got.asInstanceOf[wire.Result.ArtifactInfo].artifact
       assertEquals((artifact.artifactId,artifact.name,artifact.state),(id,name,wire.ArtifactState.Ready))
       val page = found.asInstanceOf[wire.Result.SearchResults].page
       assertEquals(page.hits.map(_.artifact.artifactId),List(id))
-      assertEquals(downloaded,Response(206,"234",Some("bytes 2-4/10")))
+      assertEquals((manifest.status,manifest.envelope),(200,wire.ServerEnvelope(requestId,wire.Result.ArtifactManifest(wire.Manifest(id,wire.ArtifactState.Ready,List(file))))))
+      assertEquals((downloaded.status,Exact.string(downloaded.bytes),downloaded.contentRange),(206,"234",Some("bytes 2-4/10")))
     }
   yield ()
 
@@ -104,17 +111,32 @@ abstract class MainHttpContract(persistent: Boolean,modelsAvailable: Boolean) ex
     settings.use { cfg =>
       val token = cfg.ownerToken
       serve(cfg) { origin => for
+        legacy = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(UUID.randomUUID(),CurrentWire.version,wire.Command.Version()))
+        old <- request(origin,"POST","/api/current",Some(Exact.utf8(legacy.noSpaces)),"Content-Type" -> "application/json","Accept" -> "application/json")
+        _ <- IO(assertEquals((old.status,old.bytes.length),(406,0)))
         denied <- submit(origin,wire.Command.Whoami(),None)
-        _ <- IO(assertEquals(denied._2.status,401))
-        models <- request(origin,"GET","/api/models/v1/summary",None)
+        _ <- IO(assertEquals((denied._2.status,denied._2.envelope.requestId),(401,denied._1)))
+        models <- request(origin,"GET","/api/models/v1/summary",None,"Accept" -> Ueba.MediaType)
         _ <- IO(assertEquals(models.status,if modelsAvailable then 401 else 404))
         created <- command(origin,wire.Command.InitUpload(name,wire.ArtifactKind.File,wire.Visibility.Public,None,List(file),Nil,None,None),Some(token))
         id = created.asInstanceOf[wire.Result.UploadInitialized].artifactId
-        put <- request(origin,"PUT",s"/api/current/artifacts/$id/chunks?path=report.txt&offset=0",Some(bytes),
-          "Authorization" -> ("Bearer " + token),"Content-Type" -> "application/octet-stream","X-Chunk-SHA256" -> sha)
+        chunk = s"/api/current/artifacts/$id/chunks?path=report.txt&offset=0"
+        headers = List("Authorization" -> ("Bearer " + token),"Content-Type" -> "application/octet-stream","X-Chunk-SHA256" -> sha)
+        obsolete <- request(origin,"PUT",chunk,Some(bytes),headers*)
+        untouched <- command(origin,wire.Command.GetUploadStatus(id),Some(token))
+        current = ("Accept" -> Ueba.MediaType) :: headers
+        badHash <- request(origin,"PUT",chunk,Some(bytes.reverse),current*)
+        put <- request(origin,"PUT",chunk,Some(bytes),current*)
+        replay <- request(origin,"PUT",chunk,Some(bytes),current*)
         _ <- IO {
-          assertEquals(put.status,200,clue(put.body))
-          assertEquals(CurrentWire.decode(wire.ChunkReceipt.codecJson,put.json).receivedBytes,bytes.length.toLong)
+          assertEquals((obsolete.status,obsolete.bytes.length),(406,0))
+          assertEquals(untouched.asInstanceOf[wire.Result.UploadProgress].status.files,List(wire.FileProgress(file.path,bytes.length,0L,Nil)))
+          assertEquals((badHash.status,badHash.envelope.requestId,badHash.envelope.result.asInstanceOf[wire.Result.Error].failure.code),
+            (400,new UUID(0L,0L),wire.ErrorCode.InvalidRange))
+          assertEquals((put.status,replay.status),(200,200))
+          val receipt = put.decode(wire.ChunkReceipt.codecUeba)
+          assertEquals(receipt,wire.ChunkReceipt(file.path,0L,bytes.length,bytes.length.toLong))
+          assertEquals(replay.decode(wire.ChunkReceipt.codecUeba),receipt)
         }
         finished <- command(origin,wire.Command.FinishUpload(id),Some(token))
         _ <- IO(assertEquals(finished,wire.Result.UploadFinished(id,wire.ArtifactState.Ready,s"$origin/view/$id"): wire.Result))

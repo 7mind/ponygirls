@@ -3,6 +3,7 @@ package manure
 import munit.FunSuite
 import java.nio.file.Files
 import manure.{api => wire}
+import ponygirls.wire.Ueba
 
 /** Specified-origin BA: current codec/validation, no external state. */
 final class DomainSuite extends FunSuite:
@@ -58,20 +59,24 @@ final class DomainSuite extends FunSuite:
   test("current Baboon fixtures roundtrip all 85 Scala/TS/Python golden vectors") {
     val fixtures = BackendFixture.source.resolve("manure/models/fixtures")
     var count = 0
-    def check[A](file: String,codec: baboon.runtime.shared.BaboonJsonCodec[A]): Unit =
+    def check[A](file: String,codec: baboon.runtime.shared.BaboonJsonCodec[A],binary: baboon.runtime.shared.BaboonBinCodec[A]): Unit =
       val values = CurrentWire.parse(Files.readString(fixtures.resolve(file))).asArray.get
       values.foreach { value =>
         val decoded = CurrentWire.decode(codec,value)
-        assertEquals(CurrentWire.encode(codec,decoded),value); count += 1
+        assertEquals(CurrentWire.encode(codec,decoded),value)
+        assertEquals(TestWire.decode(binary,Ueba.encode(binary,decoded)),decoded)
+        count += 1
       }
-    check("commands.json",wire.ClientEnvelope.codecJson); check("results.json",wire.ServerEnvelope.codecJson)
-    check("content.json",wire.ContentEnvelope.codecJson); check("chunks.json",wire.ChunkReceipt.codecJson)
+    check("commands.json",wire.ClientEnvelope.codecJson,wire.ClientEnvelope.codecUeba)
+    check("results.json",wire.ServerEnvelope.codecJson,wire.ServerEnvelope.codecUeba)
+    check("content.json",wire.ContentEnvelope.codecJson,wire.ContentEnvelope.codecUeba)
+    check("chunks.json",wire.ChunkReceipt.codecJson,wire.ChunkReceipt.codecUeba)
     assertEquals(count,85)
   }
   test("duplicate keys, unknown fields, versions and non-string i64 rejected closed") {
     intercept[DomainError](CurrentWire.parse("{\"x\":1,\"x\":2}"))
     val command = CurrentWire.parse("""{"requestId":"01234567-89ab-4def-8123-456789abcdef","apiVersion":"0.0.0","command":{"Version":{}}}""")
-    assertEquals(intercept[DomainError](CurrentWire.command(command)).code,"unsupported-version")
-    intercept[DomainError](CurrentWire.command(command.mapObject(_.add("apiVersion",io.circe.Json.fromString("1.0.0")).add("unknown",io.circe.Json.True))))
+    assertEquals(intercept[DomainError](CurrentWire.requireVersion(CurrentWire.decode(wire.ClientEnvelope.codecJson,command).apiVersion)).code,"unsupported-version")
+    intercept[DomainError](CurrentWire.decode(wire.ClientEnvelope.codecJson,command.mapObject(_.add("apiVersion",io.circe.Json.fromString("1.0.0")).add("unknown",io.circe.Json.True))))
     intercept[DomainError](CurrentWire.decode(wire.ChunkReceipt.codecJson,CurrentWire.parse("""{"path":"x","offset":0,"length":1,"receivedBytes":"1"}""")))
   }

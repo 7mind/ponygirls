@@ -12,7 +12,13 @@ object Ueba {
 
   def encode[A](codec: BaboonBinCodec[A], value: A): Array[Byte] = {
     val bytes = new ByteArrayOutputStream()
-    codec.encode(BaboonCodecContext.Compact, new LEDataOutputStream(bytes), value)
+    val output = new LEDataOutputStream(bytes) {
+      override def writeDouble(number: Double): Unit = {
+        require(number.isFinite, "invalid UEBA F64")
+        super.writeDouble(number)
+      }
+    }
+    codec.encode(BaboonCodecContext.Compact, output, value)
     bytes.toByteArray
   }
 
@@ -20,6 +26,11 @@ object Ueba {
     val frame = new ByteArrayInputStream(bytes)
     val input = new LEDataInputStream(frame) {
       override def available(): Int = frame.available()
+      override def readDouble(): Double = {
+        val number = super.readDouble()
+        require(number.isFinite, "invalid UEBA F64")
+        number
+      }
     }
     val result = codec.decode(BaboonCodecContext.Compact, input).toTry.get
     require(frame.available() == 0, "trailing UEBA bytes")

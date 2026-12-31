@@ -4,7 +4,8 @@ import cats.effect.{Deferred,IO,Resource}
 import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import org.http4s.{Header,Method,Request,Uri}
+import org.http4s.{Header,Headers,Method,Request,Uri}
+import ponygirls.wire.Ueba
 import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.retrieval.UnavailableReason
@@ -61,9 +62,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }
   private val commandRequestId = UUID.fromString("01234567-89ab-4def-8123-456789abcdef")
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
-    request(Method.POST,"/api/current",token,origin).withEntity(CurrentWire.encode(wire.ClientEnvelope.codecJson,
-      wire.ClientEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
-      .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+    TestWire.post(request(Method.POST,"/api/current",token,origin),envelope(c))
   private def browserLogin(h: Http): IO[org.http4s.Response[IO]] = h.app.run(
     request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
       .withEntity("""{"login":"owner","password":"fixture-password"}""")
@@ -121,7 +120,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         _ <- releaseBody.complete(())
         response <- running.joinWithNever
       yield response }.timeout(deadline)
-      body <- response.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      body <- TestWire.answer(response)
       _ <- IO {
         assertEquals(response.status.code,401)
         assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unauthorized)
@@ -140,7 +139,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       before <- h.app.run(original)
       revoke = accounts.revoke(session,issued.token.id,actor)
       after <- h.app.run(original.withBodyStream(fs2.Stream.eval(revoke).drain ++ original.body))
-      answer <- after.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      answer <- TestWire.answer(after)
       _ <- IO {
         assertEquals((before.status.code,after.status.code),(200,401))
         assertEquals(answer.requestId,commandRequestId)
@@ -174,7 +173,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       cookie <- browserCookie(h)
       pulled <- Deferred[IO,Unit]
       body = fs2.Stream.eval(pulled.complete(()).void).drain
-      chunk = request(Method.PUT,s"/api/current/artifacts/$id/chunks",Some(f.token)).withBodyStream(body)
+      chunk = request(Method.PUT,s"/api/current/artifacts/$id/chunks",Some(f.token)).withBodyStream(body).putHeaders(TestWire.accept)
       denied <- h.app.run(chunk.putHeaders(Header.Raw(CIString("Origin"),"https://other.invalid")))
       missingPath <- h.app.run(chunk)
       logout = request(Method.POST,"/api/account/v1/logout",None,Some(origin)).withBodyStream(body).putHeaders(
@@ -331,14 +330,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       initialized <- f.artifacts.init(f.identity,InitUpload("imperative needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       _ <- f.artifacts.finish(f.identity,initialized.artifact.id)
       found <- h.app.run(command(wire.Command.Search(wire.SearchQuery("needle",wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),1,None)),None,Some(origin))
-        .putHeaders(Header.Raw(CIString("Cookie"),cookie))).flatMap(_.as[String])
+        .putHeaders(Header.Raw(CIString("Cookie"),cookie))).flatMap(TestWire.answer)
       logout <- h.app.run(account(Method.POST,"/logout",Some("{}"),Some(cookie),Some("alice")))
       replay <- h.app.run(account(Method.GET,"/profile",None,Some(cookie),None))
       _ <- IO {
         assertEquals((approved.status.code,signedIn.status.code),(200,200))
         assertEquals((profile.downField("user").get[String]("id").toOption,profile.get[String]("source").toOption),(Some("alice"),Some("imperative")))
         owners.foreach(rows => assert(rows.contains(SecretCodec.sha256("manure-account-owner-v1\u0000alice")) && !rows.contains("alice"),clue(rows)))
-        val page = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(found)).result.asInstanceOf[wire.Result.SearchResults].page
+        val page = found.result.asInstanceOf[wire.Result.SearchResults].page
         assertEquals(page.hits.map(_.artifact.artifactId),List(initialized.artifact.id))
         assertEquals((logout.status.code,replay.status.code),(200,401))
       }
@@ -491,11 +490,11 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     hostile <- h.app.run(command(c,Some(f.token),Some("http://attacker.test")))
     _ <- IO(assertEquals(hostile.status.code,403))
     allowed <- h.app.run(command(c,None,Some("http://127.0.0.1:47329")).putHeaders(Header.Raw(CIString("Cookie"),session)))
-    response <- allowed.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+    response <- TestWire.answer(allowed)
     _ <- IO { assertEquals(allowed.status.code,200);assertEquals(response.result,wire.Result.ExternalPasswordRetrieved(a.externalPassword));assert(allowed.headers.headers.exists(x => x.name == CIString("Cache-Control") && x.value == "no-store")) }
     _ <- f.metadata.transaction(_.putExternalPassword(a.artifact.id,None))
     legacy <- h.app.run(command(c,Some(f.token)))
-    legacyBody <- legacy.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+    legacyBody <- TestWire.answer(legacy)
     _ <- IO(assertEquals(legacyBody.result,wire.Result.ExternalPasswordRetrieved(None)))
     _ <- IO.blocking(java.nio.file.Files.writeString(f.config.users.find(_.id == f.identity.userId).get.tokens.head.hashFile,SecretCodec.sha256(SecretCodec.token())+"\n"))
     revoked <- h.app.run(command(c,Some(f.token)))
@@ -510,28 +509,37 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     _ <- f.artifacts.finish(f.identity,a.artifact.id)
     _ <- Vector[wire.Command](wire.Command.GetArtifact(a.artifact.id),wire.Command.GetManifest(a.artifact.id),
       wire.Command.ListArtifacts(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None))).traverse_ { c =>
-      h.app.run(command(c,Some(f.token))).flatMap(r => r.as[String].map { text =>
-        assertEquals(r.status.code,200);assert(!text.contains(a.externalPassword.get));assert(!text.contains("externalPassword"))
+      h.app.run(command(c,Some(f.token))).flatMap(r => r.body.compile.to(Array).map { bytes =>
+        val response = TestWire.decode(wire.ServerEnvelope.codecUeba,bytes)
+        assertEquals(r.status.code,200)
+        assert(!bytes.containsSlice(Exact.utf8(a.externalPassword.get)))
+        assert(!CurrentWire.encode(wire.ServerEnvelope.codecJson,response).noSpaces.contains("externalPassword"))
       })
     }
     _ <- f.metadata.transaction(_.putExternalPassword(a.artifact.id,Some(ExternalPasswordSecret("synthetic-integrity-mismatch"))))
     response <- h.app.run(command(wire.Command.GetExternalPassword(a.artifact.id),Some(f.token)))
-    error <- response.as[String]
-    _ <- IO { assertEquals(response.status.code,503);assert(!error.contains(a.externalPassword.get));assert(!error.contains("synthetic-integrity-mismatch"));assert(error.contains("Unavailable")) }
+    error <- response.body.compile.to(Array)
+    _ <- IO {
+      assertEquals(response.status.code,503)
+      assert(!error.containsSlice(Exact.utf8(a.externalPassword.get)))
+      assert(!error.containsSlice(Exact.utf8("synthetic-integrity-mismatch")))
+      assertEquals(failureCode(error),Some(wire.ErrorCode.Unavailable))
+    }
   yield () }}
   test("sole current generated route and unsupported version rejection; no old REST") { run { (f,h) => for
     version <- h.app.run(command(wire.Command.Version(),None))
-    json <- version.as[String].map(CurrentWire.parse)
-    decoded = CurrentWire.decode(wire.ServerEnvelope.codecJson,json)
-    _ <- IO { assertEquals(version.status.code,200); assert(decoded.result.isInstanceOf[wire.Result.Version]) }
+    decoded <- TestWire.answer(version)
+    _ <- IO { assertEquals((version.status.code,decoded.requestId),(200,commandRequestId)); assert(decoded.result.isInstanceOf[wire.Result.Version]) }
     old <- h.app.run(request(Method.GET,"/api/v1/artifacts",Some(f.token)))
     _ <- IO(assertEquals(old.status.code,404))
-    rejected <- h.app.run(command(wire.Command.Version(),None).withEntity("""{"requestId":"01234567-89ab-4def-8123-456789abcdef","apiVersion":"0.0.0","command":{"Version":{}}}"""))
-    _ <- IO(assertEquals(rejected.status.code,400))
+    rejected <- h.app.run(TestWire.post(request(Method.POST,"/api/current"),TestWire.command(commandRequestId,wire.Command.Version(),"0.0.0")))
+    refusal <- TestWire.answer(rejected)
+    _ <- IO(assertEquals((rejected.status.code,refusal.requestId,refusal.result.asInstanceOf[wire.Result.Error].failure.code),
+      (400,commandRequestId,wire.ErrorCode.UnsupportedVersion)))
   yield () }}
   test("anonymous capabilities advertise the exact policy used by current catalogue cursors") { run { (f,h) => for
     response <- h.app.run(command(wire.Command.GetCapabilities(),None))
-    body <- response.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+    body <- TestWire.answer(response)
     capabilities = body.result.asInstanceOf[wire.Result.CapabilityInfo].capabilities
     query = wire.CatalogueQuery("Straße",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,1,None,Nil,None,None)
     cursor = CataloguePolicy.encode(CataloguePolicy.Position(CataloguePolicy.Value.Text("Straße"),"a"*32),query)
@@ -556,7 +564,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     for
       denied <- h.app.run(command(wire.Command.DeleteArtifact(id),None,origin))
       form <- h.app.run(request(Method.POST,"/api/current/logout",None,origin))
-      chunk <- h.app.run(request(Method.PUT,s"/api/current/artifacts/$id/chunks",None,origin))
+      chunk <- h.app.run(request(Method.PUT,s"/api/current/artifacts/$id/chunks",None,origin).putHeaders(TestWire.accept))
       _ <- IO(assertEquals((denied.status.code,form.status.code,chunk.status.code),(401,401,403)))
     yield ()
   }}
@@ -602,7 +610,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
           }
         }
         who <- h.app.run(command(wire.Command.Whoami(),Some(agentToken)))
-        principal <- who.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+        principal <- TestWire.answer(who)
         _ <- IO { assertEquals(who.status.code,200); assert(principal.result.isInstanceOf[wire.Result.Identity]) }
         listed <- h.app.run(command(wire.Command.ListArtifacts(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)),Some(agentToken)))
         _ <- IO(assertEquals(listed.status.code,200))
@@ -680,9 +688,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         navigate(s"/view/$id/__manure/files/nested/secret.md/content?manure-continue=1",None),
         navigate(s"/view/$id/?manure-continue=1",None).putHeaders(Header.Raw(CIString("Authorization"),"Bearer invalid"))
       ).traverse_ { req => h.app.run(req).flatMap(r => IO { assertEquals(r.status.code,401); assert(!r.headers.headers.exists(_.name == CIString("Set-Cookie"))) }) }
-      apiMarker <- h.app.run(request(Method.POST,s"/view/$id/__manure/current?manure-continue=1").withEntity(
-        CurrentWire.encode(wire.ContentEnvelope.codecJson,wire.ContentEnvelope(new UUID(0L,0L),"1.0.0",wire.ContentCommand.GetManifest())).noSpaces)
-        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),session)))
+      apiMarker <- h.app.run(TestWire.post(request(Method.POST,s"/view/$id/__manure/current?manure-continue=1"),
+        envelope(wire.ContentCommand.GetManifest())).putHeaders(Header.Raw(CIString("Cookie"),session)))
       _ <- IO { assertEquals(apiMarker.status.code,401); assert(!apiMarker.headers.headers.exists(_.name == CIString("Set-Cookie"))) }
       escapedBridge <- h.app.run(navigate(s"/view/$id/a%22%3C%3E%26?manure-continue-fake=1",None))
       escapedHtml <- escapedBridge.as[String]
@@ -725,12 +732,72 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- IO(assertEquals(revoked.status.code,401))
     yield ()
   }}
-  test("bounded body, duplicate JSON and framing fail before initialization effects") { run { (f,h) => for
-    dup <- h.app.run(command(wire.Command.Version(),None).withEntity("{\"apiVersion\":\"1.0.0\",\"apiVersion\":\"1.0.0\"}").putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+  test("negotiation rejects legacy or ambiguous media on both APIs and chunk PUT before body, credentials or writes") { run { (f,_) =>
+    def wrong(req: Request[IO],name: String): Vector[Request[IO]] =
+      val key = CIString(name)
+      val extra = Header.Raw(key,Ueba.MediaType)
+      Vector(req.removeHeader(key),req.putHeaders(Header.Raw(key,"application/json")),req.putHeaders(Header.Raw(key,"*/*")),
+        req.putHeaders(Header.Raw(key,Ueba.MediaType + "; charset=utf-8")),req.withHeaders(Headers(req.headers.headers :+ extra)))
+    for
+      c <- counted(f)
+      session <- browserCookie(c.http)
+      cookie = Header.Raw(CIString("Cookie"),session)
+      external <- f.artifacts.init(f.identity,InitUpload("external",ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
+      _ <- f.artifacts.finish(f.identity,external.artifact.id)
+      logout = command(wire.Command.Logout(),None,Some(Api)).putHeaders(cookie)
+      unlock = TestWire.post(request(Method.POST,s"/view/${external.artifact.id}/__manure/current",None,Some(Api)),
+        envelope(wire.ContentCommand.Unlock(external.externalPassword.get)))
+      chunk = request(Method.PUT,s"/api/current/artifacts/${external.artifact.id}/chunks",Some(f.token)).putHeaders(TestWire.accept)
+      pulled <- Deferred[IO,Unit]
+      legacy = logout.withEntity(CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(commandRequestId,CurrentWire.version,wire.Command.Logout())).noSpaces)
+        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json"))
+      requests = ((Vector(logout,unlock,chunk).flatMap(wrong(_,"Accept")) :+ legacy).map(_ -> 406) ++
+        Vector(logout,unlock).flatMap(wrong(_,"Content-Type")).map(_ -> 415))
+      _ <- requests.traverse_ { (req,status) =>
+        c.run(req.withBodyStream(fs2.Stream.eval(pulled.complete(())).drain ++ req.body)).map { (answer,bytes,units) =>
+          assertEquals((answer.status.code,bytes.length,units),(status,0,0))
+          assertEquals(headerOf(answer,"Cache-Control"),Some("no-store"))
+          assertEquals(cookiesSet(answer),Vector.empty[String])
+        }
+      }
+      read <- pulled.tryGet
+      alive <- c.http.app.run(command(wire.Command.Whoami(),None).putHeaders(cookie))
+      _ <- IO(assertEquals((read,alive.status.code),(None,200)))
+    yield ()
+  }}
+  test("a held response spends the last connection until its body ends; overload uses each plane's own error") { run { (f,_) => for
+    listener <- app(f,_.copy(maxConnections=1)).admitted
+    probe = command(wire.Command.Version(),None)
+    held <- listener.run(probe)
+    account <- listener.run(request(Method.GET,"/api/account/v1").putHeaders(TestWire.accept))
+    accountError <- account.as[String].map(CurrentWire.parse)
+    models <- listener.run(request(Method.GET,"/api/models/v1").putHeaders(TestWire.accept))
+    modelError <- models.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+    commandBusy <- listener.run(probe)
+    error <- TestWire.answer(commandBusy)
+    _ <- held.body.compile.drain
+    released <- listener.run(probe).flatTap(_.body.compile.drain)
+    _ <- IO {
+      Vector(account,models,commandBusy).foreach { response =>
+        assertEquals((response.status.code,headerOf(response,"Retry-After"),headerOf(response,"Connection")),(503,Some("5"),Some("close")))
+        assertEquals((headerOf(response,"Cache-Control"),cookiesSet(response)),(Some("no-store"),Vector.empty[String]))
+      }
+      assertEquals(accountError,AccountJson.failure("unavailable"))
+      assertEquals(modelError,error)
+      assertEquals((error.requestId,error.result.asInstanceOf[wire.Result.Error].failure.code),(new UUID(0L,0L),wire.ErrorCode.Unavailable))
+      assertEquals((held.status.code,released.status.code),(200,200))
+    }
+  yield () }}
+  test("bounded body, duplicate messages and framing fail before initialization effects") { run { (f,h) => for
+    init = envelope(wire.Command.InitUpload("empty",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,Nil,Nil,None,None))
+    req = request(Method.POST,"/api/current",Some(f.token))
+    dup <- h.app.run(TestWire.post(req,init ++ init))
     _ <- IO(assertEquals(dup.status.code,400))
-    large <- h.app.run(command(wire.Command.Version(),None).withEntity("x"*(f.config.limits.maxRequestBodyBytes+1)).putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+    legacy <- h.app.run(TestWire.post(req,Exact.utf8("{\"apiVersion\":\"1.0.0\",\"apiVersion\":\"1.0.0\"}")))
+    _ <- IO(assertEquals(legacy.status.code,400))
+    large <- h.app.run(TestWire.post(req,new Array[Byte](f.config.limits.maxRequestBodyBytes+1)))
     _ <- IO(assertEquals(large.status.code,413))
-    framing <- h.app.run(command(wire.Command.Version(),None).putHeaders(Header.Raw(CIString("Transfer-Encoding"),"chunked")))
+    framing <- h.app.run(TestWire.post(req,init).putHeaders(Header.Raw(CIString("Transfer-Encoding"),"chunked")))
     _ <- IO(assertEquals(framing.status.code,400))
     rows <- f.metadata.transaction(_.artifacts(None,100))
     _ <- IO(assertEquals(rows.size,0))
@@ -741,16 +808,18 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       initialized <- f.artifacts.init(f.identity,InitUpload("range",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a+b.txt",false,bytes.length,SecretCodec.sha256(bytes))),None,Vector.empty,None,None))
       id = initialized.artifact.id
       put <- h.app.run(request(Method.PUT,s"/api/current/artifacts/$id/chunks?path=a%2Bb.txt&offset=0",Some(f.token))
-        .withEntity(bytes).putHeaders(Header.Raw(CIString("X-Chunk-SHA256"),SecretCodec.sha256(bytes))))
+        .withEntity(bytes).putHeaders(TestWire.accept,Header.Raw(CIString("X-Chunk-SHA256"),SecretCodec.sha256(bytes))))
       _ <- IO(assertEquals(put.status.code,200))
-      receipt <- put.as[String].map(s => CurrentWire.decode(wire.ChunkReceipt.codecJson,CurrentWire.parse(s)))
+      receipt <- TestWire.receipt(put)
       _ <- IO(assertEquals(receipt.receivedBytes,10L))
       _ <- f.artifacts.finish(f.identity,id)
       fetched <- h.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a+b.txt/content").putHeaders(Header.Raw(CIString("Range"),"bytes=2-4")))
       content <- fetched.body.compile.to(Array)
       _ <- IO { assertEquals(fetched.status.code,206); assertEquals(Exact.string(content),"234"); assert(fetched.headers.headers.exists(x => x.name == CIString("Content-Range") && x.value == "bytes 2-4/10")) }
       bad <- h.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a+b.txt/content").putHeaders(Header.Raw(CIString("Range"),"bytes=99-")))
-      _ <- IO(assertEquals(bad.status.code,416))
+      invalidRange <- TestWire.answer(bad)
+      _ <- IO(assertEquals((bad.status.code,headerOf(bad,"Content-Range"),invalidRange.result.asInstanceOf[wire.Result.Error].failure.code),
+        (416,Some("bytes */10"),wire.ErrorCode.InvalidRange)))
       invalid <- h.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/%ff/content"))
       _ <- IO(assertEquals(invalid.status.code,400))
     yield ()
@@ -796,7 +865,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val bytes = Exact.utf8(text)
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     def failure(body: Array[Byte]): wire.ErrorCode =
-      CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result.asInstanceOf[wire.Result.Error].failure.code
+      TestWire.decode(wire.ServerEnvelope.codecUeba,body).result.asInstanceOf[wire.Result.Error].failure.code
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       actor = Vector(AccountJson.actor(session.credential.userId))
@@ -865,9 +934,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val digest = SecretCodec.sha256(Exact.utf8("x"))
     Vector("__manure/x.txt","api/y.txt","__manure","api").traverse_ { path =>
       h.app.run(command(wire.Command.InitUpload("reserved",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,
-        List(wire.ManifestEntry.File(path,1L,digest)),Nil,None,None),Some(f.token))).flatMap(r => r.as[String].map { text =>
+        List(wire.ManifestEntry.File(path,1L,digest)),Nil,None,None),Some(f.token))).flatMap(r => TestWire.answer(r).map { reply =>
         assertEquals(r.status.code,400,path)
-        assertEquals(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.InvalidPath,path)
+        assertEquals(reply.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.InvalidPath,path)
       })
     }
   }}
@@ -945,17 +1014,17 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       .traverse_((fields,expected) => answered(fields).map(assertEquals(_,expected,fields)))
   yield () }}
   private def posted(h: Http,path: String,body: Array[Byte],cookie: Option[String] = None): IO[org.http4s.Response[IO]] =
-    val json = request(Method.POST,path,None,Some(Api)).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
-    h.app.run(cookie.fold(json)(withCookie(json,_)))
-  private def envelope(c: wire.Command): Array[Byte] =
-    Exact.utf8(CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
-  private def envelope(c: wire.ContentCommand): Array[Byte] =
-    Exact.utf8(CurrentWire.encode(wire.ContentEnvelope.codecJson,wire.ContentEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
-  test("a JSON body of bytes that are not UTF-8 is a bad request on both routes that read one, and spends nothing: a byte that no UTF-8 holds and a " +
-    "character cut short, after the envelope and inside its last string") { leg.resource.use { f =>
+    val req = TestWire.post(request(Method.POST,path,None,Some(Api)),body)
+    h.app.run(cookie.fold(req)(withCookie(req,_)))
+  private def envelope(c: wire.Command): Array[Byte] = TestWire.command(commandRequestId,c)
+  private def envelope(c: wire.ContentCommand): Array[Byte] = TestWire.content(commandRequestId,c)
+  test("trailing bytes and malformed UTF-8 in a UEBA string, on either route, spend nothing") { leg.resource.use { f =>
     // One unlock and one mutation a minute: a refused body that counted as either would leave none for the password or for the session's logout.
     val h = app(f,_.copy(unlockRatePerMinute=1,rateLimitPerMinute=1))
-    val inString = (more: Int) => (valid: Array[Byte]) => valid.patch(valid.lastIndexOf('"'.toByte),Array(more.toByte),0)
+    val inString = (more: Int) => (valid: Array[Byte]) => {
+      val version = Exact.utf8(CurrentWire.version)
+      valid.updated(valid.indexOfSlice(version) + version.length - 1,more.toByte)
+    }
     val broken = Vector[(String,Array[Byte] => Array[Byte])]("<0xFF> after the envelope" -> (_ :+ 0xff.toByte),"<0xFF> in a string" -> inString(0xff),
       "the first byte of two after the envelope" -> (_ :+ 0xc3.toByte),"the first byte of two in a string" -> inString(0xc3))
     for
@@ -982,30 +1051,33 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- IO(assertEquals(after,Vector(200,200,200,200)))
     yield ()
   }.unsafeRunSync() }
-  test("a JSON body that is UTF-8 is judged as the text it is, on both routes: no text at all, text that is no JSON and a byte-order mark before the " +
-    "envelope are bad-envelope; JSON without this version is unsupported-version, and with it and nothing else bad-envelope") { run { (f,h) => for
+  test("both routes require one whole compact UEBA envelope; only decoded requests supply a correlation id") { run { (f,h) => for
     a <- site(f,Visibility.Public)
-    routes = Vector("/api/current" -> envelope(wire.Command.Version()),s"/view/${a.artifact.id}/__manure/current" -> envelope(wire.ContentCommand.GetManifest()))
-    refusal = (code: wire.ErrorCode) => (400,Option(code))
-    bodies = (valid: Array[Byte]) => Vector(("the envelope",valid,(200,Option.empty[wire.ErrorCode])),
-      ("no text",Array.emptyByteArray,refusal(wire.ErrorCode.BadEnvelope)),("{",Exact.utf8("{"),refusal(wire.ErrorCode.BadEnvelope)),
-      ("a byte-order mark and the envelope",Exact.utf8("\ufeff") ++ valid,refusal(wire.ErrorCode.BadEnvelope)),
-      ("[]",Exact.utf8("[]"),refusal(wire.ErrorCode.UnsupportedVersion)),
-      ("the version alone",Exact.utf8("""{"apiVersion":"1.0.0"}"""),refusal(wire.ErrorCode.BadEnvelope)))
-    _ <- routes.traverse_ { (path,valid) => bodies(valid).traverse_ { (name,body,expected) =>
-      posted(h,path,body).flatMap(refusalOf).map(answer => assertEquals((answer._1,answer._2),expected,s"$path $name"))
-    } }
+    routes = Vector("/api/current" -> ((version: String) => TestWire.command(commandRequestId,wire.Command.Version(),version)),
+      s"/view/${a.artifact.id}/__manure/current" -> ((version: String) => TestWire.content(commandRequestId,wire.ContentCommand.GetManifest(),version)))
+    _ <- routes.traverse_ { (path,encoded) =>
+      val valid = encoded(CurrentWire.version)
+      val malformed = Vector(Array.emptyByteArray,Exact.utf8("{"),Exact.utf8("\ufeff") ++ valid,Exact.utf8("[]"),Exact.utf8("""{"apiVersion":"1.0.0"}"""),
+        valid.dropRight(1),valid.updated(0,1.toByte),valid :+ 0.toByte)
+      val bad = (400,new UUID(0L,0L),Option(wire.ErrorCode.BadEnvelope))
+      val cases = malformed.map(_ -> bad) ++ Vector(valid -> (200,commandRequestId,Option.empty[wire.ErrorCode]),
+        encoded("0.0.0") -> (400,commandRequestId,Option(wire.ErrorCode.UnsupportedVersion)))
+      cases.traverse_ { (body,expected) => posted(h,path,body).flatMap { response => TestWire.answer(response).map { answer =>
+        val code = Option(answer.result).collect { case wire.Result.Error(failure) => failure.code }
+        assertEquals((response.status.code,answer.requestId,code),expected,path)
+      }}}
+    }
   yield () }}
-  test("an unlock whose password is no text is a wrong password, 401 password-invalid: a surrogate without its pair, which a JSON body holds as an " +
-    "escape; the password itself then unlocks") { run { (f,h) => for
+  test("unlock refuses UTF-8 surrogates as malformed, a literal escape as the wrong password, then accepts the password") { run { (f,h) => for
     external <- f.artifacts.init(f.identity,InitUpload("external",ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
     _ <- f.artifacts.finish(f.identity,external.artifact.id)
-    unlock = (password: String) => posted(h,s"/view/${external.artifact.id}/__manure/current",
-      Exact.utf8(s"""{"requestId":"$commandRequestId","apiVersion":"1.0.0","command":{"Unlock":{"password":"$password"}}}"""))
-    _ <- Vector("a high surrogate alone" -> "\\ud800","a low surrogate alone" -> "\\udc00").traverse_ { (name,escape) =>
-      unlock(escape).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(401,wire.ErrorCode.PasswordInvalid),Option.empty[String]),name)))
+    unlock = (body: Array[Byte]) => posted(h,s"/view/${external.artifact.id}/__manure/current",body)
+    _ <- Vector(0xa0 -> "\\ud800",0xb0 -> "\\udc00").traverse_ { (middle,escape) =>
+      val malformed = envelope(wire.ContentCommand.Unlock("abc")).dropRight(3) ++ Array(0xed.toByte,middle.toByte,0x80.toByte)
+      unlock(malformed).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(400,wire.ErrorCode.BadEnvelope),Option.empty[String]),escape))) *>
+        unlock(envelope(wire.ContentCommand.Unlock(escape))).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(401,wire.ErrorCode.PasswordInvalid),Option.empty[String]),escape)))
     }
-    opened <- unlock(external.externalPassword.get).flatMap(refusalOf)
+    opened <- unlock(envelope(wire.ContentCommand.Unlock(external.externalPassword.get))).flatMap(refusalOf)
     _ <- IO(assertEquals((opened._1,opened._4.size),(200,1)))
   yield () }}
   test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password, " +
@@ -1123,13 +1195,13 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       unauthorized <- h.app.run(command(wire.Command.Search(query),None))
       _ <- IO(assertEquals(unauthorized.status.code,401))
       response <- h.app.run(command(wire.Command.Search(query),Some(f.token)))
-      result <- response.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+      result <- TestWire.answer(response)
       _ <- IO { assertEquals(response.status.code,200); assertEquals(result.result.asInstanceOf[wire.Result.SearchResults].page.hits.map(_.artifact.artifactId),List(a.artifact.id)) }
       missing <- h.app.run(command(wire.Command.Search(query.copy(query="secret")),Some(f.token)))
-      absent <- missing.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+      absent <- TestWire.answer(missing)
       _ <- IO(assertEquals(absent.result.asInstanceOf[wire.Result.SearchResults].page.hits,Nil))
       lexicalOnly <- h.app.run(command(wire.Command.Search(query.copy(mode=wire.SearchMode.Semantic)),Some(f.token)))
-      refused <- lexicalOnly.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)))
+      refused <- TestWire.answer(lexicalOnly)
       _ <- IO {
         assertEquals(lexicalOnly.status.code,503)
         assertEquals(refused.result,wire.Result.Error(wire.Failure(wire.ErrorCode.SearchUnavailable,UnavailableReason.NotConfigured.text,None)))
@@ -1141,7 +1213,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val tags=List("tagneedle"," release ","CASE")
     val host="hostneedle.例"
     val project="/projectneedle/𐀀"
-    def result(response: org.http4s.Response[IO]): IO[wire.Result] = response.as[String].map(s => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(s)).result)
+    def result(response: org.http4s.Response[IO]): IO[wire.Result] = TestWire.answer(response).map(_.result)
     def search(q: wire.SearchQuery): IO[wire.SearchPage] = h.app.run(command(wire.Command.Search(q),Some(f.token))).flatMap(result).map(_.asInstanceOf[wire.Result.SearchResults].page)
     for
       response <- h.app.run(command(wire.Command.InitUpload("artifact",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,Nil,tags,Some(host),Some(project)),Some(f.token)))
@@ -1698,9 +1770,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
       _ <- faults.fail(port,cause,point,skip)
       response <- h.app.run(r)
-      text <- response.as[String]
-    yield (response.status.code,
-      scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result).toOption.collect { case wire.Result.Error(failure) => failure.code },
+      body <- response.body.compile.to(Array)
+    yield (response.status.code,failureCode(body),
       response.headers.headers.find(_.name == CIString("Retry-After")).map(_.value))
     /** The units of the metadata port that `r` takes when nothing fails. */
     def unitsOf(r: Request[IO]): IO[Int] = faults.units *> h.app.run(r).flatMap(_.body.compile.drain) *> faults.units.map(_.count(_.startsWith("metadata.")))
@@ -1750,9 +1821,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     def finish(id: String): Request[IO] = command(wire.Command.FinishUpload(id),Some(f.token))
     /** The status, the failure's code and the Retry-After of a finish of `id`. */
     def answered(id: String): IO[(Int,Option[wire.ErrorCode],Option[String])] = h.app.run(finish(id)).flatMap { response =>
-      response.as[String].map { text =>
-        (response.status.code,
-          scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result).toOption.collect { case wire.Result.Error(failure) => failure.code },
+      response.body.compile.to(Array).map { body =>
+        (response.status.code,failureCode(body),
           response.headers.headers.find(_.name == CIString("Retry-After")).map(_.value))
       }
     }
@@ -1898,7 +1968,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private def headerOf(response: org.http4s.Response[IO],name: String): Option[String] = response.headers.headers.find(_.name == CIString(name)).map(_.value)
   /** The failure's code of an answer that is the routes' envelope. */
   private def failureCode(body: Array[Byte]): Option[wire.ErrorCode] =
-    scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result).toOption.collect { case wire.Result.Error(failure) => failure.code }
+    Ueba.decode(wire.ServerEnvelope.codecUeba,body).toOption.collect { case wire.ServerEnvelope(_,wire.Result.Error(failure)) => failure.code }
   /** How long [[eventually]] asks: the bound of a defect, never of a step that passes. */
   private val Within = 20.seconds
   /** Until `condition` holds, asked every few milliseconds: for what another fiber is about to do. */
@@ -2296,7 +2366,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   yield () }}.unsafeRunSync() }
 
   test("an external password that is rotated between the authorisation of a file's request and the open of the file is answered the open's refusal, 401 password-required, in the route's two units of work, at the artifact's root, at a document navigation of the root and at the file's path: no unlock page, no 404 and no grant; the same request after the rotation is refused by its first unit and answered the unlock page as before") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
-    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"),2)
+    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option(Ueba.MediaType),2)
     for
       artifact <- uploaded(f,Exact.utf8("0123456789"),Visibility.External)
       id = artifact.artifact.id
@@ -2367,13 +2437,13 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     _ <- routes.units.reset()
     _ <- IO {
       assertEquals((whole.status.code,Exact.string(body),units),(200,"0123456789",3))
-      assertEquals((refused.status.code,failureCode(refusedBody),headerOf(refused,"Content-Type"),after),(401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"),2))
+      assertEquals((refused.status.code,failureCode(refusedBody),headerOf(refused,"Content-Type"),after),(401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option(Ueba.MediaType),2))
       assertEquals((routes.files.opened,routes.files.stillOpen),(1,0))
     }
   yield () }}.unsafeRunSync() }
 
   test("an internal artifact that is made external between a document navigation's first authorisation and the route's entry into its content again is answered that later authorisation's refusal, 401 password-required, at the root and at the file's path, in the units of the navigation that nothing changed: not the unlock page and not 404; a navigation that its first authorisation refuses password-required is answered the unlock page by that refusal, in one unit of work") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
-    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"))
+    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option(Ueba.MediaType))
     /** The status, the failure's code and the content type of the answer to a document navigation of `path` by a bearer. */
     def asked(path: String): IO[(Int,Option[wire.ErrorCode],Option[String])] = routes.http.app.run(navigated(request(Method.GET,path,Some(f.token)))).flatMap { response =>
       response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Content-Type")))
@@ -2403,7 +2473,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       landingUnits <- routes.units.count
       _ <- routes.units.reset()
       _ <- IO {
-        assertEquals(unchanged,(401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option("application/json")))
+        assertEquals(unchanged,(401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option(Ueba.MediaType)))
         assertEquals((atRoot,rootUnits),(refusal,units),"the artifact's root")
         assertEquals((atPath,pathUnits),(refusal,units),"the file's path")
         assertEquals((landing.status.code,headerOf(landing,"Content-Type").exists(_.startsWith("text/html")),page.contains("password"),landingUnits),(200,true,true,1))
