@@ -1,6 +1,24 @@
-import { BaboonCodecContext, encodeUeba, ServerEnvelope, Result_McpTestRun, McpTestEvent_JsonCodec, McpTestItem_ToolCall, McpTestItem_ToolResult, McpTestItem_Response, type McpTestEvent, type McpTestSnapshot, type McpTestLimits } from './api.ts';
+import { encodeUeba, ServerEnvelope, Result_McpTestRun, McpTestSnapshot, McpTestState, McpTestItem_ToolCall, McpTestItem_ToolResult, McpTestItem_Response, type McpTestEvent, type McpTestLimits } from './api.ts';
 import { scalarUtf8Bytes } from './completion.ts';
 export const MCP_EVENT_PAGE_LIMIT = 40;
+const SIZING_REQUEST_ID = '00000000-0000-0000-0000-000000000000';
+function frameBytes(page: McpTestSnapshot): number {
+  const envelope = new ServerEnvelope(SIZING_REQUEST_ID, new Result_McpTestRun(page));
+  return encodeUeba(ServerEnvelope.binCodec(), envelope).byteLength;
+}
+// McpRunService.appendEvents charges one envelope per event at capture, before any
+// later pagination or terminal failure. UUIDs and the entry's i64 cursor are fixed-width.
+function traceFits(events: readonly McpTestEvent[], page: McpTestSnapshot, limits: McpTestLimits): boolean {
+  if (events.length > limits.maximumEvents) return false;
+  let remaining = limits.maximumTraceBytes;
+  for (const event of events) {
+    const capture = new McpTestSnapshot(page.instanceId, page.runId, McpTestState.Running, event.observedAt, [event], 0n, false, undefined);
+    const bytes = frameBytes(capture);
+    if (bytes > limits.pageBytes || bytes > remaining) return false;
+    remaining -= bytes;
+  }
+  return true;
+}
 export function validateMcpPage(page: McpTestSnapshot, instanceId: string, runId: string, limits: McpTestLimits): void {
   if (page.instanceId !== instanceId || page.runId !== runId) throw new Error('MCP run identity changed.');
   if (page.events.length > MCP_EVENT_PAGE_LIMIT) throw new Error('MCP page exceeds the declared page byte/event limit.');
@@ -11,9 +29,7 @@ export function validateMcpPage(page: McpTestSnapshot, instanceId: string, runId
     else if (item instanceof McpTestItem_Response) scalarUtf8Bytes(item.textPart);
     else throw new Error('Unknown MCP trace item.');
   }
-  // The page limit covers the complete server envelope; all request UUIDs occupy the same 16 bytes.
-  const envelope = new ServerEnvelope(runId, new Result_McpTestRun(page));
-  if (encodeUeba(ServerEnvelope.binCodec(), envelope).byteLength > limits.pageBytes) throw new Error('MCP page exceeds the declared page byte/event limit.');
+  if (frameBytes(page) > limits.pageBytes) throw new Error('MCP page exceeds the declared page byte/event limit.');
 }
 export type TraceKind = 'call' | 'result' | 'response';
 export interface TraceItem { key: string; kind: TraceKind; callId: string | null; tool: string | null; title: string; text: string | null; received: number; total: number }
@@ -57,7 +73,7 @@ export function appendMcpPage(events: readonly McpTestEvent[], page: McpTestSnap
   for (const event of page.events) { if (event.sequence !== sequence + 1n) throw new Error('MCP trace sequence gap or duplicate.'); sequence = event.sequence; }
   if (page.lastSequence < sequence || (page.hasMore && page.events.length === 0)) throw new Error('Invalid MCP page cursor.');
   const combined = [...events, ...page.events];
-  if (combined.length > limits.maximumEvents || scalarUtf8Bytes(JSON.stringify(combined.map(event => McpTestEvent_JsonCodec.instance.encode(BaboonCodecContext.Default, event)))) > limits.maximumTraceBytes) throw new Error('MCP trace exceeds the declared limit; content cleared, not truncated.');
+  if (!traceFits(combined, page, limits)) throw new Error('MCP trace exceeds the declared limit; content cleared, not truncated.');
   const items = traceItems(combined);
   if (!page.hasMore && ['Complete', 'Failed', 'Cancelled'].includes(page.state) && items.some(item => item.text === null)) throw new Error('Terminal MCP trace has incomplete multipart items.');
   return combined;
