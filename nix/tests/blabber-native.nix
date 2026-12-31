@@ -12,6 +12,8 @@ in pkgs.runCommand "blabber-native" ({
   cp -r ${sources.blabberNativeTests} source
   chmod -R u+w source
   cd source
+  mkdir -p node_modules/@ponygirls
+  ln -s ${pkgs.callPackage ../pkg/pi-extensions/blabber-api.nix { }} node_modules/@ponygirls/blabber-api
   readelf -lW ${executable} > headers.txt
   readelf -dW ${executable} > dynamic.txt
   # Static: no program interpreter, no needed shared object. (`! grep` would not stop the build under errexit.)
