@@ -36,8 +36,8 @@ def decoded(texts):
 def reader_command(content_url: str, command: cp.ContentCommand, *, origin: str | None) -> tuple[int, cp.Result]:
     """One content command as a browser on the artifact's page sends it: no credential, and the page's origin."""
     parsed = urllib.parse.urlparse(content_url)
-    payload = cp.dumps(cp.ContentEnvelope(uuid4(), cp.API_VERSION, command))
-    headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+    payload = cp.encode_ueba(cp.ContentEnvelope(uuid4(), cp.API_VERSION, command))
+    headers = {"Accept": cp.UEBA_MEDIA_TYPE, "Content-Type": cp.UEBA_MEDIA_TYPE, "Content-Length": str(len(payload))}
     if origin is not None:
         headers["Origin"] = origin
     with _LocalhostResolver():
@@ -45,7 +45,8 @@ def reader_command(content_url: str, command: cp.ContentCommand, *, origin: str 
         try:
             connection.request("POST", parsed.path.rstrip("/") + "/__manure/current", body=payload, headers=headers)
             response = connection.getresponse()
-            return response.status, cp.decode(cp.ServerEnvelope, cp.loads(response.read())).result
+            assert response.getheader('Content-Type') == cp.UEBA_MEDIA_TYPE
+            return response.status, cp.decode_ueba(cp.ServerEnvelope, response.read()).result
         finally:
             connection.close()
 

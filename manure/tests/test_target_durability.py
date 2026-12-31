@@ -305,7 +305,7 @@ class TargetDurabilityTests(unittest.TestCase):
                 aid=c.init_upload('active-body','file','public',[{'path':'file.bin','kind':'file','size':len(data),'sha256':hashlib.sha256(data).hexdigest()}])['artifact_id']
                 sock=socket.create_connection(('127.0.0.1',server.bound_port),timeout=10);sock.settimeout(10)
                 query=urlencode({'path':'file.bin','offset':0})
-                head=(f'PUT /api/current/artifacts/{aid}/chunks?{query} HTTP/1.1\r\nHost: 127.0.0.1:{server.bound_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len(data)}\r\nX-Chunk-Sha256: {hashlib.sha256(data).hexdigest()}\r\nConnection: close\r\n\r\n').encode()
+                head=(f'PUT /api/current/artifacts/{aid}/chunks?{query} HTTP/1.1\r\nHost: 127.0.0.1:{server.bound_port}\r\nAuthorization: Bearer {token}\r\nAccept: {cp.UEBA_MEDIA_TYPE}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len(data)}\r\nX-Chunk-Sha256: {hashlib.sha256(data).hexdigest()}\r\nConnection: close\r\n\r\n').encode()
                 sock.sendall(head+data[:65536]);time.sleep(.1)
                 closer=threading.Thread(target=close_active,daemon=True);closer.start();time.sleep(.1)
                 sock.sendall(data[65536:]);status,fields,body=response_head(sock)
@@ -314,7 +314,8 @@ class TargetDurabilityTests(unittest.TestCase):
                     if not part:raise AssertionError('target closed before acknowledged chunk receipt body')
                     body+=part
                 sock.close();self.assertEqual(status,200)
-                receipt=cp.decode(cp.ChunkReceipt,cp.loads(body));self.assertEqual(receipt.receivedBytes,len(data))
+                self.assertEqual(fields['content-type'],cp.UEBA_MEDIA_TYPE)
+                receipt=cp.decode_ueba(cp.ChunkReceipt,body);self.assertEqual(receipt.receivedBytes,len(data))
                 closer.join(timeout=30);self.assertFalse(closer.is_alive());self.assertEqual(errors,[]);server=None
                 server=TargetServer(config,str(root),owned_database=database,close_database=False);c=client(server,token,root,'after-close')
                 self.assertEqual(c.get_upload_status(aid)['files'][0]['received_bytes'],len(data));c.publish(aid)
@@ -339,9 +340,9 @@ class TargetDurabilityTests(unittest.TestCase):
         with fixture(max_connections=1) as (root,config,database,token,_):
             server=TargetServer(config,str(root),owned_database=database,close_database=False);stalled=None
             try:
-                rid=uuid4();payload=cp.dumps(cp.ClientEnvelope(rid,cp.API_VERSION,cp.Command_InitUpload('pending',cp.ArtifactKind.Directory,cp.Visibility.Internal,None,[],[],None,None)))
+                rid=uuid4();payload=cp.encode_ueba(cp.ClientEnvelope(rid,cp.API_VERSION,cp.Command_InitUpload('pending',cp.ArtifactKind.Directory,cp.Visibility.Internal,None,[],[],None,None)))
                 stalled=socket.create_connection(('127.0.0.1',server.bound_port),timeout=10)
-                head=(f'POST /api/current HTTP/1.1\r\nHost: 127.0.0.1:{server.bound_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n').encode()
+                head=(f'POST /api/current HTTP/1.1\r\nHost: 127.0.0.1:{server.bound_port}\r\nAuthorization: Bearer {token}\r\nAccept: {cp.UEBA_MEDIA_TYPE}\r\nContent-Type: {cp.UEBA_MEDIA_TYPE}\r\nContent-Length: {len(payload)}\r\n\r\n').encode()
                 # The server counts a request out when its response's stream has ended, which can be after the client has
                 # read the reply, and a request whose head is parsed while another is counted is refused for good. The
                 # stalled request follows the fixture's readiness request at once: in 1 of 1,000 runs on one processor it
@@ -361,11 +362,12 @@ class TargetDurabilityTests(unittest.TestCase):
                     stalled.close();stalled=socket.create_connection(('127.0.0.1',server.bound_port),timeout=10)
                 probe=http.client.HTTPConnection('127.0.0.1',server.bound_port,timeout=5)
                 try:
-                    version=cp.dumps(cp.ClientEnvelope(uuid4(),cp.API_VERSION,cp.Command_Version()))
-                    probe.request('POST','/api/current',version,{'Content-Type':'application/json','Connection':'close'})
+                    version=cp.encode_ueba(cp.ClientEnvelope(uuid4(),cp.API_VERSION,cp.Command_Version()))
+                    probe.request('POST','/api/current',version,{'Accept':cp.UEBA_MEDIA_TYPE,'Content-Type':cp.UEBA_MEDIA_TYPE,'Connection':'close'})
                     response=probe.getresponse();wire=response.read();self.assertEqual(response.status,503)
                     self.assertEqual(response.getheader('Retry-After'),'5')
-                    result=cp.decode(cp.ServerEnvelope,cp.loads(wire));self.assertIsInstance(result.result,cp.Result_Error)
+                    self.assertEqual(response.getheader('Content-Type'),cp.UEBA_MEDIA_TYPE)
+                    result=cp.decode_ueba(cp.ServerEnvelope,wire);self.assertIsInstance(result.result,cp.Result_Error)
                     self.assertEqual(result.result.failure.code,cp.ErrorCode.Unavailable)
                 finally:probe.close()
                 stalled.close();stalled=None
