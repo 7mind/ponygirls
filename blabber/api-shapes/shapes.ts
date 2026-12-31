@@ -1,10 +1,9 @@
 /**
- * Exact shapes of the JSON of blabber.api 0.2.0 (`blabber/models/current.baboon`), written by hand: every member present
- * (an absent optional value is `null`), no other member, numbers of their kind (`i32` a 32-bit integer, `f64` a finite
- * number, `i64` a decimal string, as the server encodes it), enum values their names. The generated TypeScript decoders
- * check none of this (they cast; only an enum value and an `i64` are checked), so a client reads every response through
- * its shape before decoding it: the dashboard (`blabber/web`) and the contract suite (`blabber/contract-suite`), which
- * also reads the bridge's requests through the same constructors.
+ * Exact shapes of the local generated JSON projection of blabber.api 0.2.0 (`blabber/models/current.baboon`): every
+ * member present (an absent optional value is `null`), no other member, numbers of their kind (`i32` a 32-bit integer,
+ * `f64` a finite number, `i64` a decimal string), enum values their names. The dashboard (`blabber/web`) and the
+ * contract suite (`blabber/contract-suite`) use these checks in addition to decoding UEBA: a valid binary value may
+ * still contain an unknown failure code or a non-finite score. The projection is never a wire format.
  *
  * Imported by its path from both; it imports nothing, so that every build that lists it can run it as it is. The enum
  * values below are the model's; the contract suite's `tests/http-bridge.test.ts` holds them equal to the generated

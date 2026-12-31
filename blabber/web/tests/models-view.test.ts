@@ -57,5 +57,5 @@ test("the question is one GET of the view's own resource at the page's origin, w
   const init = asked[0]!.init;
   if (init === undefined) throw new Error("the question carries no options");
   const { signal, ...sent } = init;
-  assert.deepEqual([asked[0]!.input, sent, signal instanceof AbortSignal], [MODELS_PATH, { headers: { Accept: "application/json" }, credentials: "same-origin", cache: "no-store" }, true]);
+  assert.deepEqual([asked[0]!.input, sent, signal instanceof AbortSignal], [MODELS_PATH, { headers: { Accept: "application/x-baboon-ueba" }, credentials: "same-origin", cache: "no-store" }, true]);
 });

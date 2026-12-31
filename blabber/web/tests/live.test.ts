@@ -5,7 +5,9 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CLOSE_SIGNED_OUT, LIVE_TIMING, LiveConnection, pingText, readFrame, type LiveState, type SocketLike } from "../src/live.ts";
+import { decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { CLOSE_SIGNED_OUT, LIVE_TIMING, LiveConnection, pingBytes, readFrame, type LiveState, type SocketLike } from "../src/live.ts";
 import { PageClock } from "./support.ts";
 
 class ScriptedSocket implements SocketLike {
@@ -15,20 +17,24 @@ class ScriptedSocket implements SocketLike {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: ((event: { code: number }) => void) | null = null;
-  send(text: string): void {
-    const frame = JSON.parse(text) as { kind: string; nonce: string; clientTs: number; room: string | null; serverTs: null; head: null };
-    assert.deepEqual(Object.keys(frame).sort(), ["clientTs", "head", "kind", "nonce", "room", "serverTs"], "a ping is the six members of LiveFrame");
+  send(bytes: Uint8Array): void {
+    const frame = decodeUeba(LiveFrame.binCodec(), bytes);
     assert.equal(frame.kind, "ping");
-    this.sent.push({ nonce: frame.nonce, clientTs: frame.clientTs, room: frame.room });
+    assert.deepEqual([frame.serverTs, frame.head], [undefined, undefined]);
+    assert.ok(frame.nonce !== undefined && frame.clientTs !== undefined);
+    this.sent.push({ nonce: frame.nonce, clientTs: frame.clientTs, room: frame.room ?? null });
   }
   close(code: number): void { this.closed.push(code); this.readyState = 3; }
   open(): void { this.readyState = 1; this.onopen?.(); }
   /** The server's pong to the ping sent `index`-th (the last one by default). */
   pong(index = this.sent.length - 1): void {
     const ping = this.sent[index]!;
-    this.onmessage?.({ data: JSON.stringify({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs, serverTs: 1, room: null, head: null }) });
+    this.frame(new LiveFrame("pong", ping.nonce, ping.clientTs, 1, undefined, undefined));
   }
-  frame(json: unknown): void { this.onmessage?.({ data: typeof json === "string" ? json : JSON.stringify(json) }); }
+  frame(frame: LiveFrame | Uint8Array<ArrayBuffer>): void {
+    const bytes = frame instanceof LiveFrame ? encodeUeba(LiveFrame.binCodec(), frame) : frame;
+    this.onmessage?.({ data: bytes.buffer });
+  }
   end(code: number): void { this.readyState = 3; this.onclose?.({ code }); }
 }
 
@@ -71,21 +77,36 @@ test("connecting, then live on the first pong; a ping every 10 s names the room 
 test("hints are passed on as which reads to make; a frame the page cannot understand is read as rooms, the socket stays", async () => {
   const { last, events, kind, sockets } = connection();
   last().open(); last().pong();
-  last().frame({ kind: "room", nonce: null, clientTs: null, serverTs: null, room: "a", head: 7 });
-  last().frame({ kind: "rooms", nonce: null, clientTs: null, serverTs: null, room: null, head: null });
+  const hint = new LiveFrame("room", undefined, undefined, undefined, "a", 7);
+  last().frame(hint);
+  last().frame(new LiveFrame("rooms", undefined, undefined, undefined, undefined, undefined));
   assert.deepEqual(events.filter((event) => event.startsWith("room")), ["room:a", "rooms"]);
-  // Not exactly a LiveFrame: six members without their types (a room that is no string), five members, no JSON; and a
-  // kind the page does not know, a room hint without its room. The contract says nothing of such a frame: each is the
-  // widest hint, read whoami and rooms again, and nothing of it is used.
-  const unreadable: unknown[] = [{ kind: "room", nonce: null, clientTs: null, serverTs: null, room: 5, head: 7 }, { kind: "room", room: "a", head: 7 }, "not json",
-    { kind: "hello", nonce: null, clientTs: null, serverTs: null, room: null, head: null }, { kind: "room", nonce: null, clientTs: null, serverTs: null, room: null, head: 7 }];
+  // Trailing bytes, missing bytes, not UEBA, unknown kind, room without an id. No part of them is used.
+  const bytes = encodeUeba(LiveFrame.binCodec(), hint);
+  const unreadable = [new Uint8Array([...bytes, 0]), bytes.slice(0, -1), new TextEncoder().encode("not UEBA"),
+    hint.with({ kind: "hello" }), hint.with({ room: undefined })];
   for (const frame of unreadable) last().frame(frame);
   assert.deepEqual(events.filter((event) => event.startsWith("room")), ["room:a", "rooms", "rooms", "rooms", "rooms", "rooms", "rooms"]);
   assert.equal(kind(), "live", "the socket stays");
   assert.equal(sockets.length, 1);
-  assert.equal(readFrame("not json"), null);
-  assert.equal(readFrame(JSON.stringify({ kind: "pong", nonce: "x", clientTs: 1, serverTs: 1, room: null, head: null, extra: 1 })), null);
-  assert.equal(JSON.parse(pingText("n", 5, null)).room, null);
+  assert.equal(readFrame(new TextEncoder().encode("not UEBA")), null);
+  assert.equal(readFrame(new Uint8Array([...bytes, 0])), null);
+  assert.equal(readFrame(encodeUeba(LiveFrame.binCodec(), hint.with({ room: "a".repeat(65_536) }))), null);
+  const ping = pingBytes("n", 5, null);
+  assert.equal(decodeUeba(LiveFrame.binCodec(), ping).room, undefined);
+  // The generated decoder can read a non-finite f64; the wire contract does not allow that timestamp.
+  new DataView(ping.buffer).setFloat64(ping.length - 3 - 8, NaN, true); // clientTs precedes three absent options
+  assert.equal(readFrame(ping), null);
+});
+
+test("legacy text is rejected before delivering hints or accepting a pong", () => {
+  const { last, events, kind } = connection();
+  last().open();
+  const ping = last().sent[0]!;
+  last().onmessage?.({ data: JSON.stringify({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs, serverTs: 1, room: null, head: null }) });
+  assert.deepEqual(events, ["opened"]);
+  assert.deepEqual(last().closed, [4003]);
+  assert.equal(kind(), "reconnecting");
 });
 
 test("a pong overdue ends the socket; the back-off doubles with a countdown; offline after the attempts; Reconnect", async () => {

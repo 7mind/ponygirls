@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { failure, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { openWorld, type World } from "./harness.ts";
 import { composer, fillIn, operations, puller, textArea } from "./participants.ts";
 import { goOffline, main, message, roster, same, scene, shows, text, timeline, until } from "./scenes.ts";
@@ -34,8 +35,8 @@ test("1h, 1i, 1j and a join that creates the room: the join form checks the id f
     await fillIn(form(page).getByLabel("Room id"), "closed-room");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await shows(form(page).getByRole("alert"), "The room closed-room is archived. Nobody can join it until an administrator unarchives it.", "1i (R36: said to any caller)");
-    await page.route("**/api/v1/join", (route) => route.fulfill({ status: 429, contentType: "application/json", headers: { "Retry-After": "40" },
-      body: JSON.stringify({ code: "rate-limited", message: "too many requests", reason: null }) }));
+    await page.route("**/api/v1/join", (route) => route.fulfill({ status: 429, contentType: UEBA_MEDIA_TYPE, headers: { "Retry-After": "40" },
+      body: failure("rate-limited", "too many requests") }));
     await fillIn(form(page).getByLabel("Room id"), "new-room");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await shows(form(page).getByRole("alert"), "Too many requests. Try again in 40 s.", "1j");
