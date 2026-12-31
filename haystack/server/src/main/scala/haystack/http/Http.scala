@@ -11,6 +11,7 @@ import haystack.application.FindService
 import haystack.query.{SearchInput,SearchSort,Search}
 import baboon.runtime.shared.BaboonBinCodec
 import ponygirls.runtime.{CheckedIO,UebaHttp}
+import ponygirls.retrieval.ModelsHttp
 import org.http4s.*
 import org.http4s.dsl.io.*
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -35,13 +36,15 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
   private val authenticatedPrincipal:Key[domain.Principal]=Key.newKey[SyncIO,domain.Principal].unsafeRunSync()
   private def all(r:Request[IO],name:String):Vector[String]=r.headers.headers.filter(_.name==CIString(name)).map(_.value).toVector
   private def headers(r:Request[IO]):RequestHeaders=RequestHeaders(all(r,"Host").headOption.getOrElse(""),all(r,"Authorization"),all(r,"Cookie"),all(r,"Origin"),all(r,"Sec-Fetch-Site").headOption,all(r,Sessions.AccountRequestHeader))
-  private def json(status:Status,value:Json):Response[IO]=Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer"))
   private val noReferrer=Header.Raw(CIString("Referrer-Policy"),"no-referrer")
+  private val noStore=Header.Raw(CIString("Cache-Control"),"no-store")
+  private def mcpJson(status:Status,value:Json):Response[IO]=Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),noStore,noReferrer)
+  private def projected(status:Status,value:Json):Response[IO]=UebaHttp.projected(status,value).putHeaders(noReferrer)
   private def ok[A](codec:BaboonBinCodec[A],value:A):Response[IO]=UebaHttp.response(Status.Ok,codec,value).putHeaders(noReferrer)
   /** Opt in before any handler can take effect. In particular a client that cannot read the receipt must not write. */
   private def endpoint(r:Request[IO],hasBody:Boolean=false)(operation: =>IO[Response[IO]]):IO[Response[IO]]=
-    if(!UebaHttp.accepts(r)) IO.pure(UebaHttp.notAcceptable.putHeaders(noReferrer))
-    else if(hasBody && !UebaHttp.hasBodyType(r)) IO.pure(UebaHttp.unsupportedMediaType.putHeaders(noReferrer))
+    if(!UebaHttp.accepts(r)) IO.pure(UebaHttp.notAcceptable)
+    else if(hasBody && !UebaHttp.hasBodyType(r)) IO.pure(UebaHttp.unsupportedMediaType)
     else handled(operation)
   private def body[A](r:Request[IO],refused:Http.RefusedBody,codec:BaboonBinCodec[A]):IO[IO[A]]=
     boundedBody(r,Wire.MaxBodyBytes,refused,Wire.request(codec,_))
@@ -180,13 +183,13 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
   }
   private def modelsFailure(error:Throwable):Response[IO]={
     val value=problem(error)
-    json(status(value.code),Wire.encode(api.Failure.codecJson,value))
+    projected(status(value.code),Wire.encode(api.Failure.codecJson,value))
   }
   private def handled(operation: =>IO[Response[IO]]):IO[Response[IO]]=IO.defer(operation).handleError(e=>failure(e))
   /** A failure of the `/mcp` route itself: a JSON-RPC error under the code's status. */
   private def mcpFailure(error:Throwable):Response[IO]={
     val code=error match{case f:AccountFailure=>f.code;case f:Fault if f.code=="config"=>"unavailable";case f:Fault=>f.code;case f:StorageFailure=>Http.storeFailure(f);case _=>"unavailable"}
-    json(status(code),Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.Null,"error"->Json.obj("code"->Json.fromInt(if(code=="unauthorized"||code=="ambiguous-credentials") -32001 else -32000),"message"->Json.fromString(code))))
+    mcpJson(status(code),Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.Null,"error"->Json.obj("code"->Json.fromInt(if(code=="unauthorized"||code=="ambiguous-credentials") -32001 else -32000),"message"->Json.fromString(code))))
   }
   /** Haystack's account failure codes: the shared refusals as Haystack's `Fault`s, then the account protocol's codes. */
   private def accountCode(raw:Throwable):String={
@@ -209,7 +212,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
   /** The shared account plane with Haystack's origin policy, cookies, responses, failure codes, application-log
     * security events (exactly the shared field allowlist), live-socket ends, per-principal rate limit and log label. */
   private val accountPlane=new AccountPlane[Auth](accounts.shared,AccountPlaneSettings[Auth](
-    current=getAuth,origins=_.config.originPolicy,cookies=Sessions.Cookies,cookieOrder=SecureAttribute.Last,respond=json,failureCode=accountCode,
+    current=getAuth,origins=_.config.originPolicy,cookies=Sessions.Cookies,cookieOrder=SecureAttribute.Last,respond=projected,failureCode=accountCode,
     status=status,audit=event=>IO.println(Json.obj(event.fields.map((name,value)=>name->Json.fromString(value))*).noSpaces),endSession=hub.endSession,
     clientAddress=clientAddress,admitted=a=>limiter.check(AccountService.principal(a.authority),getAuth().config.rateLimit),
     delivered=(response,a)=>response.withAttribute(authenticatedPrincipal,AccountService.principal(a.authority)),bodyTimeout=Http.BodyTimeout,
@@ -228,7 +231,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     *
     * Who reads: every signed-in user of the dashboard, and nobody else. The plane's own `authorized` admits whatever
     * it is given, because it is given only what [[modelsRoute]] admitted. */
-  private val modelsPlane=models.map(_.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized=_=>IO.unit,respond=json,refused=modelsRefused,report=line=>IO.println("haystack: "+line))))
+  private val modelsPlane=models.map(_.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized=_=>IO.unit,respond=projected,refused=modelsRefused,report=line=>IO.println("haystack: "+line))))
   /** A request under `/api/models/`, taken as every handler of Haystack that waits takes its caller, from the same
     * parts: the admission first (`admitted`: the version, the host, no query, one credential, the rate limit); then
     * only a browser session passes (a bearer token is refused before the plane is asked, having read nothing of the
@@ -247,8 +250,11 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     }).handleError(modelsFailure) }
   }
   def routes(ws:WebSocketBuilder2[IO]):HttpRoutes[IO]={
-    val core=HttpRoutes.of[IO](accountPlane.routes.orElse(modelsRoute).orElse {
-    case r if r.uri.path.renderString.startsWith("/api/models/")=>IO.pure(modelsRefused("not-found"))
+    val core=HttpRoutes.of[IO](accountPlane.routes.orElse {
+    // Encode only after the final identity check, including admission errors and unmounted routes.
+    case r if r.uri.path.renderString.startsWith("/api/models/")=>ModelsHttp.serve(r) {
+      modelsRoute.applyOrElse(r,(_:Request[IO])=>IO.pure(modelsRefused("not-found")))
+    }
     case r @ GET -> Root / "api" / "versions" =>endpoint(r)(IO.pure(ok(api.VersionInfo.codecUeba,Wire.versions)))
     case r @ GET -> Root / "api" / "v1" / "health" =>endpoint(r)(IO.pure(ok(api.Ack.codecUeba,api.Ack(true))))
     case r @ POST -> Root / "api" / "v1" / "login" =>endpoint(r,hasBody=true) {
@@ -260,7 +266,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     // it with its own failure.
     case r @ POST -> Root / "api" / "v1" / "logout" =>endpoint(r) {
       version(r)
-      if(all(r,"Content-Type").nonEmpty) IO.pure(UebaHttp.unsupportedMediaType.putHeaders(noReferrer))
+      if(all(r,"Content-Type").nonEmpty) IO.pure(UebaHttp.unsupportedMediaType)
       else {
         val nonempty=if(r.contentLength.exists(_>0)) IO.pure(true) else r.body.take(1).compile.last.map(_.isDefined).timeout(Http.BodyTimeout)
         nonempty.flatMap(present=>IO.raiseWhen(present)(Fault("bad-envelope","logout has no body"))) *> access.logout(headers(r)).rethrow.flatMap { a=>
@@ -314,20 +320,22 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
         if(!r.contentType.exists(_.mediaType==MediaType.application.json)) throw Fault("bad-envelope","application/json required")
         boundedBody(r,Wire.MaxBodyBytes,Http.RefusedBody.Dropped,Wire.parse).flatMap(reading=>afterWait(r,a,mutate=false,mcp=true)(reading)(mcpFailure)((raw,_)=>
           afterWait(r,a,mutate=false,mcp=true)(tools.handle(a.principal,raw))(mcpFailure)((result,current)=>
-            IO.pure(labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current)))))
+            IO.pure(labelled(result.fold(mcpJson(Status.Accepted,Json.Null))(mcpJson(Status.Ok,_)),current)))))
       }
     }.handleError(mcpFailure)
-    case r if r.uri.path.renderString=="/mcp"=>IO.pure(json(Status.MethodNotAllowed,Json.Null).putHeaders(Header.Raw(CIString("Allow"),"POST")))
+    case r if r.uri.path.renderString=="/mcp"=>IO.pure(mcpJson(Status.MethodNotAllowed,Json.Null).putHeaders(Header.Raw(CIString("Allow"),"POST")))
     case r if r.method==Method.GET && !r.uri.path.renderString.startsWith("/api/")=>handled(static(r))
     case r if r.uri.path.renderString.startsWith("/api/")=>endpoint(r)(IO.pure(failure(Fault("not-found","unknown API operation"))))
   })
     cats.data.Kleisli { request=>
       val start=System.nanoTime()
-      core(request).semiflatMap { response=>
+      core(request).semiflatMap { answer=>
+        val refusedMedia=answer.status==Status.NotAcceptable || answer.status==Status.UnsupportedMediaType
+        val response=if(refusedMedia) answer.putHeaders(noReferrer) else answer
         val path=request.uri.path.renderString
         val label=if(path=="/mcp") "mcp" else if(path.startsWith("/api/")) AccountPlane.label(request.method,path).orElse(Option.when(modelsRoute.isDefinedAt(request))("models")).orElse(path.split("/").lastOption.filter(Set("login","logout","whoami","get","put","search","find","find-analyze","history","analyze","complete","values","live","retrieve","capabilities","health","versions"))).getOrElse("unknown") else "static"
-        // A refused sign-in costs no lookup: a client the sign-in window refused may send any number of them.
-        val unlabelled=if(response.attributes.lookup(AccountPlane.WindowRefusal).nonEmpty) IO.pure(None) else accounts.resolve(headers(request),mcp=label=="mcp").attempt.map(_.toOption.map(_.principal))
+        // Neither old media nor a sign-in refused by its window should trigger a credential lookup for the log.
+        val unlabelled=if(refusedMedia || response.attributes.lookup(AccountPlane.WindowRefusal).nonEmpty) IO.pure(None) else accounts.resolve(headers(request),mcp=label=="mcp").attempt.map(_.toOption.map(_.principal))
         response.attributes.lookup(authenticatedPrincipal).fold(unlabelled)(principal=>IO.pure(Some(principal))).flatMap { principal=>
           val event=Json.obj("requestId"->Json.fromString(java.util.UUID.randomUUID().toString),"route"->Json.fromString(label),"status"->Json.fromInt(response.status.code),"result"->Json.fromString(if(response.status.isSuccess) "ok" else "fault"),"durationMs"->Json.fromLong((System.nanoTime()-start)/1000000)).deepMerge(principal.fold(Json.obj())(p=>Json.obj("userId"->Json.fromString(p.userId),"tokenId"->Json.fromString(p.tokenId))))
           IO.println(event.noSpaces).as(response)
@@ -335,18 +343,19 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
       }
     }
   }
+  private def staticNotFound=IO.pure(Response[IO](Status.NotFound).putHeaders(noStore,noReferrer))
   private def static(r:Request[IO]):IO[Response[IO]]=webRoot match {
-    case None=>IO.pure(json(Status.NotFound,Json.Null))
+    case None=>staticNotFound
     case Some(root)=>IO.blocking {
       val base=root.toRealPath();val relative=r.uri.path.renderString.stripPrefix("/")
       val target=base.resolve(if(relative.isEmpty) "index.html" else relative).normalize()
       if(!target.startsWith(base)|| !Files.isRegularFile(target)|| !target.toRealPath().startsWith(base)) None else Some(target)
     }.flatMap {
-      case None=>IO.pure(json(Status.NotFound,Json.Null))
+      case None=>staticNotFound
       case Some(file)=>
         // Fixed account, models and shared-ui entrypoints cannot use normalized mtime/size as content identity.
         val fixedEntry=Http.FixedEntries.contains(file.getFileName.toString) || r.uri.path.renderString.startsWith("/ui/")
-        StaticFile.fromPath(fs2.io.file.Path.fromNioPath(file),if(fixedEntry)None else Some(r)).getOrElseF(IO.pure(json(Status.NotFound,Json.Null))).map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer"),Header.Raw(CIString("Cache-Control"),if(file.getFileName.toString.matches("[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\\.(js|css|woff2?|svg|png|jpg|webp)")) "public, max-age=31536000, immutable" else "no-store")))
+        StaticFile.fromPath(fs2.io.file.Path.fromNioPath(file),if(fixedEntry)None else Some(r)).getOrElseF(staticNotFound).map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer"),Header.Raw(CIString("Cache-Control"),if(file.getFileName.toString.matches("[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\\.(js|css|woff2?|svg|png|jpg|webp)")) "public, max-age=31536000, immutable" else "no-store")))
     }
   }
   private def upgradeRejection(r:Request[IO]):Option[Response[IO]]={
