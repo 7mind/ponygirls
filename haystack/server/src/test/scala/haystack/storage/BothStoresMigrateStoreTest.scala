@@ -6,6 +6,7 @@ import haystack.api
 import haystack.auth.{AuthFixtures, MainFixtures}
 import haystack.http.{ApiClient, Wire}
 import ponygirls.wire.Ueba
+import ponygirls.auth.http4s.{AccountFrames, AccountWire}
 import haystack.storage.clickhouse.{ClickHouseStorage, HaystackKinds}
 import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import io.circe.Json
@@ -105,11 +106,14 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   /** One request of the account plane from a browser at the server's own origin: the status, the body and the cookie
     * the answer set, if it set one. */
   private def account(port: Int, method: String, path: String, body: Option[String], cookie: Option[String] = None, actor: Option[String] = None): (Int, String, Option[String]) = {
-    val headers = Vector("Origin" -> s"http://127.0.0.1:$port", "Content-Type" -> "application/json") ++ cookie.map("Cookie" -> _) ++ actor.map(id => "X-Account-Actor" -> ponygirls.auth.AccountJson.actor(id))
+    val headers = Vector("Origin" -> s"http://127.0.0.1:$port", "Accept" -> Ueba.MediaType) ++ body.map(_ => "Content-Type" -> Ueba.MediaType) ++
+      cookie.map("Cookie" -> _) ++ actor.map(id => "X-Account-Actor" -> ponygirls.auth.AccountJson.actor(id))
     val request = headers.foldLeft(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(60)))((builder, header) => builder.header(header._1, header._2))
-      .method(method, body.fold(HttpRequest.BodyPublishers.noBody())(HttpRequest.BodyPublishers.ofString)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    (answer.statusCode, answer.body, Option(answer.headers.firstValue("Set-Cookie").orElse(null)).map(_.takeWhile(_ != ';')))
+      .method(method, body.fold(HttpRequest.BodyPublishers.noBody())(text => HttpRequest.BodyPublishers.ofByteArray(AccountFrames.bytes(method, path, text)))).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
+    assertEquals(answer.headers.firstValue("Content-Type").orElse(""), Ueba.MediaType)
+    val result = AccountWire.decodeResponse(method, path, answer.statusCode, answer.body).fold(throw _, identity)
+    (answer.statusCode, result.noSpaces, Option(answer.headers.firstValue("Set-Cookie").orElse(null)).map(_.takeWhile(_ != ';')))
   }
   private def failure(stage: String, code: String, error: String, message: String): String = s"haystack failure stage=$stage code=$code error=$error message=\"$message\""
 

@@ -2,6 +2,8 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.http.{ApiClient, ServerUnderTest}
+import ponygirls.auth.http4s.AccountFrames
+import ponygirls.wire.Ueba
 import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, MemoryStorageAdapter, PostgresStorageAdapter, StorageAdapter}
 import io.circe.Json
 import java.nio.file.Path
@@ -40,11 +42,11 @@ abstract class ProviderSignInHttpContract(adapter: StorageAdapter) extends Contr
   private final class Browser(server: ServerUnderTest, ws: WebSocketBuilder2[IO]) {
     private def send(request: Request[IO], headers: (String, String)*): IO[(Response[IO], String)] =
       server.http.routes(ws).orNotFound(headers.foldLeft(request)((r, header) => r.putHeaders(Header.Raw(CIString(header._1), header._2))))
-        .flatMap(response => response.bodyText.compile.string.map(response -> _))
+        .flatMap(response => AccountFrames.result(request, response).map(value => response -> value.noSpaces))
     /** A request of the page on the sign-in origin. */
     def page(method: Method, path: String, body: Option[String], more: (String, String)*): IO[(Response[IO], String)] = {
-      val request = Request[IO](method, Uri.unsafeFromString(path))
-      send(body.fold(request)(request.withEntity(_)), (Vector("Host" -> "ts.test:8445", "Origin" -> Secure) ++ body.map(_ => "Content-Type" -> "application/json") ++ more)*)
+      val headers = Vector("Host" -> "ts.test:8445", "Origin" -> Secure) ++ body.map(_ => "Content-Type" -> Ueba.MediaType) ++ more
+      send(AccountFrames.request(method, path, body, headers*))
     }
     def start(returnTo: String): IO[(Response[IO], String)] = page(Method.POST, s"$Root/sso/people/start", Some(Json.obj("returnTo" -> Json.fromString(returnTo)).noSpaces))
     /** The whole sign-in of the person `id`: the start, then the callback as the provider's site sends the browser to
