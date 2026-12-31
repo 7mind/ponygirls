@@ -1,0 +1,94 @@
+model ponygirls.accounts.api
+version "1.0.0"
+
+// /api/account/v1. The method, route and HTTP status select one root value.
+// IDs and scope names are service-defined. Passwords and proofs are request-only;
+// only issue replies contain a one-time token secret or enrollment code.
+root data EmptyRequest {}
+root data Acknowledged { ok: bit }
+data AccountError { code: str message: str }
+root data Failure { error: AccountError }
+
+data User { id: str login: str displayName: str actor: str }
+data Token { id: str name: str source: str createdAt: opt[str] revoked: bit scopes: lst[str] }
+root data Account { user: User tokens: lst[Token] scopes: lst[str] }
+root data LoginRequest { login: str password: str totp: opt[str] }
+root data SignedIn { user: User }
+root data IssueTokenRequest { name: str scopes: lst[str] }
+root data IssuedToken { token: Token secret: str }
+
+// Public policy, registration, recovery and enrollment.
+data UsernamePolicy { pattern: str }
+data PasswordPolicy { minLength: i32 maxLength: i32 }
+data TotpPolicy { algorithm: str digits: i32 period: i32 secretBytes: i32 }
+data Provider { name: str label: str }
+root data Policy {
+  signup: bit approval: bit enrollment: bit reset: bit issuer: str
+  username: UsernamePolicy password: PasswordPolicy totp: TotpPolicy
+  providers: opt[lst[Provider]] passwordForm: opt[str]
+}
+root data SignupRequest { username: str email: str password: str totpSecret: str totpCode: str requireTotp: bit }
+root data SignupActive { status: str user: User }
+root data SignupPending { status: str }
+root data RecoverRequest { username: str totp: str password: str }
+root data InspectEnrollmentRequest { code: str }
+root data InspectedEnrollment { username: str kind: str expiresAt: str }
+root data RedeemEnrollmentRequest { code: str email: opt[str] password: str totpSecret: str totpCode: str requireTotp: bit }
+
+// A profile carries only its own public identities, not administrator details.
+data TotpStatus { required: bit state: str }
+data Permissions { email: bit password: bit totp: bit users: bit enrollment: bit reset: bit }
+data OwnIdentity { provider: str label: str login: opt[str] name: opt[str] checkedAt: opt[str] }
+root data Profile {
+  user: User source: str admin: bit email: opt[str] totp: TotpStatus manage: Permissions identities: opt[lst[OwnIdentity]]
+}
+root data ChangeEmailRequest { email: str }
+root data ChangePasswordRequest { currentPassword: str newPassword: str }
+root data ReplaceTotpRequest { currentPassword: str totpSecret: str totpCode: str currentTotp: opt[str] }
+root data RequireTotpRequest { required: bit totp: str }
+
+// Administration.
+data Declaration { provider: str subject: str scope: opt[str] }
+data ManagedIdentity {
+  provider: str scope: opt[str] subject: str login: opt[str] name: opt[str] email: opt[str]
+  checkedAt: opt[str] outcome: opt[str] rule: opt[str] declaration: opt[Declaration]
+}
+data ManagedUser {
+  id: str login: opt[str] displayName: str type: str source: str status: str admin: bit email: opt[str]
+  createdAt: opt[str] createdVia: opt[str] createdBy: opt[str] approvedBy: opt[str]
+  totpRequired: opt[bit] totpState: str locked: bit pendingEnrollment: opt[str]
+  identities: opt[lst[ManagedIdentity]] standing: opt[str] credentials: opt[str]
+}
+root data ManagedUsers { users: lst[ManagedUser] }
+root data SetEnabledRequest { enabled: bit }
+root data SetAdminRequest { admin: bit currentPassword: str }
+root data IssueResetRequest { currentPassword: str }
+root data InviteRequest { username: str }
+data Enrollment { id: str username: str kind: str createdBy: str createdAt: str expiresAt: str }
+root data OpenEnrollments { enrollments: lst[Enrollment] }
+root data IssuedEnrollment { enrollment: Enrollment code: str }
+
+// Provider sign-in. The callback is a browser navigation, not a structured request.
+root data SignInStartRequest { returnTo: str }
+root data SignInStarted { location: str }
+data PublicSetting { name: str value: str }
+data SignInProvider {
+  name: str kind: str enabled: bit label: str redirect: str settings: lst[PublicSetting] keysFetchedAt: opt[str]
+}
+data Requirement { attribute: str values: lst[str] }
+data RuleIdentity { subject: str scope: opt[str] }
+data AdmissionRule { name: str provider: str everyone: bit asserted: lst[Requirement] identity: opt[RuleIdentity] outcome: str }
+data Switches { signup: bit approval: bit enrollment: bit reset: bit }
+root data SignInMethods {
+  origin: opt[str] sessionDays: opt[i32] otherwise: opt[str] passwordForm: opt[str]
+  providers: lst[SignInProvider] rules: lst[AdmissionRule] switches: Switches
+}
+
+// Indexing is available independently of signup.
+root data SetIndexingRequest { choice: str }
+root data SetOverrideRequest { userId: str override: str currentPassword: str }
+root data IndexingProfile {
+  userId: str admin: bit allowOptIn: bit allowOptOut: bit defaultEnabled: bit enabled: bit choice: str override: str
+}
+data IndexingUser { userId: str displayName: str defaultEnabled: bit enabled: bit choice: str override: str }
+root data IndexingUsers { users: lst[IndexingUser] }
