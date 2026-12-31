@@ -2,8 +2,8 @@
 // origin); each file is a plain `download` link to the server's byte endpoint, so the browser streams it to disk and no
 // script ever holds the file.
 import { useEffect, useState } from 'react';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.ts';
-import { RawManifest_JsonCodec, type RawManifest } from '../../generated/typescript/chronicle/api/RawManifest.ts';
+import { Failure, RawManifest } from './api.ts';
+import { acceptUeba, isUeba, readUeba } from './transport/http.ts';
 const RAW_ROOT = '/api/raw';
 const NOT_FOUND = 404;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -24,9 +24,7 @@ function rawPath(sessionId: string, revision: number): string { return `${RAW_RO
 export function rawFileHref(sessionId: string, revision: number, index: number): string { return `${rawPath(sessionId, revision)}/${index}`; }
 
 class InvalidManifest extends Error { constructor(detail: string) { super(`The server returned an invalid raw manifest: ${detail}`); } }
-function validManifest(json: unknown, sessionId: string, revision: number): RawManifest {
-  if (json === null || typeof json !== 'object' || !Array.isArray((json as { files?: unknown }).files)) throw new InvalidManifest('not a manifest');
-  const manifest = RawManifest_JsonCodec.instance.decode(BaboonCodecContext.Default, json);
+function validManifest(manifest: RawManifest, sessionId: string, revision: number): RawManifest {
   if (typeof manifest.sessionId !== 'string' || manifest.sessionId.toLowerCase() !== sessionId.toLowerCase()) throw new InvalidManifest(`session ${String(manifest.sessionId)} instead of ${sessionId}`);
   if (manifest.revision !== revision) throw new InvalidManifest(`revision ${String(manifest.revision)} instead of ${revision}`);
   manifest.files.forEach((file, position) => {
@@ -37,24 +35,16 @@ function validManifest(json: unknown, sessionId: string, revision: number): RawM
   });
   return manifest;
 }
-function isJson(response: Response): boolean { return response.headers.get('Content-Type')?.split(';', 1)[0]?.trim() === 'application/json'; }
-/** The server's `Failure` body ({code, message}), or null when the body is something else. */
-async function failureOf(response: Response): Promise<{ code: string; message: string } | null> {
-  if (!isJson(response)) return null;
-  const body: unknown = await response.json();
-  if (body === null || typeof body !== 'object') return null;
-  const { code, message } = body as { code?: unknown; message?: unknown };
-  return typeof code === 'string' && typeof message === 'string' ? { code, message } : null;
-}
 /** Reads the manifest of `revision`; never rejects (an abort included: the caller ignores what an aborted read returns). */
 export async function readRawManifest(fetcher: Fetch, sessionId: string, revision: number, signal: AbortSignal): Promise<Exclude<RawManifestState, { kind: 'loading' }>> {
   try {
-    const response = await fetcher(rawPath(sessionId, revision), { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal });
-    if (response.ok) {
-      if (!isJson(response)) throw new InvalidManifest(`HTTP ${response.status} without JSON`);
-      return { kind: 'ready', manifest: validManifest(await response.json(), sessionId, revision) };
+    const response = await fetcher(rawPath(sessionId, revision), { credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: acceptUeba, signal });
+    if (!isUeba(response)) {
+      await response.body?.cancel().catch(() => {});
+      if (response.ok) throw new InvalidManifest(`HTTP ${response.status} without UEBA`);
     }
-    const failure = await failureOf(response);
+    if (response.ok) return { kind: 'ready', manifest: validManifest(await readUeba(response, RawManifest.binCodec()), sessionId, revision) };
+    const failure = isUeba(response) ? await readUeba(response, Failure.binCodec()) : null;
     if (response.status === NOT_FOUND) return failure === null ? { kind: 'unsupported' } : failure.code === 'not-found' ? { kind: 'not-found' } : { kind: 'failed', message: failure.message };
     return { kind: 'failed', message: failure === null ? `The server answered HTTP ${response.status}` : failure.message };
   } catch (cause) { return { kind: 'failed', message: cause instanceof Error ? cause.message : 'The raw manifest could not be read' }; }

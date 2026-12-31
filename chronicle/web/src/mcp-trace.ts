@@ -1,9 +1,9 @@
-import { BaboonCodecContext, McpTestSnapshot_JsonCodec, McpTestEvent_JsonCodec, McpTestItem_ToolCall, McpTestItem_ToolResult, McpTestItem_Response, type McpTestEvent, type McpTestSnapshot, type McpTestLimits } from './api.ts';
+import { BaboonCodecContext, encodeUeba, ServerEnvelope, Result_McpTestRun, McpTestEvent_JsonCodec, McpTestItem_ToolCall, McpTestItem_ToolResult, McpTestItem_Response, type McpTestEvent, type McpTestSnapshot, type McpTestLimits } from './api.ts';
 import { scalarUtf8Bytes } from './completion.ts';
 export const MCP_EVENT_PAGE_LIMIT = 40;
 export function validateMcpPage(page: McpTestSnapshot, instanceId: string, runId: string, limits: McpTestLimits): void {
   if (page.instanceId !== instanceId || page.runId !== runId) throw new Error('MCP run identity changed.');
-  if (page.events.length > MCP_EVENT_PAGE_LIMIT || scalarUtf8Bytes(JSON.stringify(McpTestSnapshot_JsonCodec.instance.encode(BaboonCodecContext.Default, page))) > limits.pageBytes) throw new Error('MCP page exceeds the declared page byte/event limit.');
+  if (page.events.length > MCP_EVENT_PAGE_LIMIT) throw new Error('MCP page exceeds the declared page byte/event limit.');
   for (const event of page.events) {
     const item = event.item;
     if (item instanceof McpTestItem_ToolCall) scalarUtf8Bytes(item.argumentsJsonPart);
@@ -11,6 +11,9 @@ export function validateMcpPage(page: McpTestSnapshot, instanceId: string, runId
     else if (item instanceof McpTestItem_Response) scalarUtf8Bytes(item.textPart);
     else throw new Error('Unknown MCP trace item.');
   }
+  // The page limit covers the complete server envelope; all request UUIDs occupy the same 16 bytes.
+  const envelope = new ServerEnvelope(runId, new Result_McpTestRun(page));
+  if (encodeUeba(ServerEnvelope.binCodec(), envelope).byteLength > limits.pageBytes) throw new Error('MCP page exceeds the declared page byte/event limit.');
 }
 export type TraceKind = 'call' | 'result' | 'response';
 export interface TraceItem { key: string; kind: TraceKind; callId: string | null; tool: string | null; title: string; text: string | null; received: number; total: number }

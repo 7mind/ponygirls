@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Operation_Receipt, Result_Mutation, type UserInfo } from './api.ts';
+import { encodeUeba, Failure, Operation_Receipt, ProfileSwitchPreview, ProfileSwitchReceipt, ProfileSwitchRequest, Result_Mutation, UEBA_MEDIA_TYPE, type UserInfo } from './api.ts';
+import { acceptUeba, readUeba } from './transport/http.ts';
 import { read, type ChronicleConnection } from './client.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { randomUUID } from './uuid.ts';
@@ -8,29 +9,21 @@ const path = '/api/maintenance/v1/profile-switch';
 const operation = 'owner-profile-switch';
 const profileId = /^[0-9a-f]{64}$/;
 const requestTimeoutMs = 30_000;
-interface Preview { ownerId: string; actor: string; currentProfile: string; targetProfile: string; selectionHash: string; backfillJobs: 0 }
 interface Props { connection: ChronicleConnection; user: UserInfo; connected: boolean; mutationBlocked: boolean; pending: string | null; setPending: (id: string | null) => void; refresh: () => void }
 
-function previewOf(value: unknown, ownerId: string): Preview {
-  if (typeof value === 'object' && value !== null && 'ownerId' in value && value.ownerId === ownerId &&
-      'actor' in value && typeof value.actor === 'string' && value.actor.length > 0 &&
-      'currentProfile' in value && typeof value.currentProfile === 'string' && profileId.test(value.currentProfile) &&
-      'targetProfile' in value && typeof value.targetProfile === 'string' && profileId.test(value.targetProfile) &&
-      'selectionHash' in value && typeof value.selectionHash === 'string' && profileId.test(value.selectionHash) &&
-      'backfillJobs' in value && value.backfillJobs === 0) {
-    return { ownerId, actor: value.actor, currentProfile: value.currentProfile, targetProfile: value.targetProfile, selectionHash: value.selectionHash, backfillJobs: 0 };
-  }
+function previewOf(value: ProfileSwitchPreview, ownerId: string): ProfileSwitchPreview {
+  if (value.ownerId === ownerId && value.actor.length > 0 && value.backfillJobs === 0 &&
+      profileId.test(value.currentProfile) && profileId.test(value.targetProfile) && profileId.test(value.selectionHash)) return value;
   throw new Error('Profile switch preview could not be verified.');
 }
 
-function accepted(value: unknown, id: string, target: string): boolean {
-  return typeof value === 'object' && value !== null && 'requestId' in value && value.requestId === id &&
-    'targetProfile' in value && value.targetProfile === target && 'backfillJobs' in value && value.backfillJobs === 0;
+function accepted(value: ProfileSwitchReceipt, id: string, target: string): boolean {
+  return value.requestId === id && value.targetProfile === target && value.backfillJobs === 0;
 }
 
 export function OwnerProfileSwitch({ connection, user, connected, mutationBlocked, pending, setPending, refresh }: Props) {
   const heading = useId(), trigger = useRef<HTMLButtonElement>(null), serial = useRef(0);
-  const [open, setOpen] = useState(false), [plan, setPlan] = useState<Preview | null>(null), [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false), [plan, setPlan] = useState<ProfileSwitchPreview | null>(null), [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null), [error, setError] = useState<string | null>(null);
   const blocked = !connected || mutationBlocked || busy;
   useEffect(() => {
@@ -43,9 +36,9 @@ export function OwnerProfileSwitch({ connection, user, connected, mutationBlocke
     const request = ++serial.current;
     setOpen(true); setPlan(null); setBusy(true); setError(null); setMessage(null);
     try {
-      const response = await fetch(path, { credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(requestTimeoutMs) });
+      const response = await fetch(path, { credentials: 'same-origin', redirect: 'error', headers: acceptUeba, signal: AbortSignal.timeout(requestTimeoutMs) });
       if (!response.ok) throw new Error('Profile switch is unavailable. It requires a compatible deployed embedding profile.');
-      const next = previewOf(await response.json(), user.id);
+      const next = previewOf(await readUeba(response, ProfileSwitchPreview.binCodec()), user.id);
       if (serial.current === request) setPlan(next);
     } catch (cause) { if (serial.current === request) setError(cause instanceof Error ? cause.message : 'Profile preview failed.'); }
     finally { if (serial.current === request) setBusy(false); }
@@ -61,13 +54,15 @@ export function OwnerProfileSwitch({ connection, user, connected, mutationBlocke
     setPending(id); setBusy(true); setError(null);
     try {
       const response = await fetch(path, { method: 'POST', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(requestTimeoutMs),
-        headers: { 'Content-Type': 'application/json', 'X-Account-Actor': plan.actor },
-        body: JSON.stringify({ requestId: id, targetProfile: plan.targetProfile, selectionHash: plan.selectionHash, confirm: true }) });
+        headers: { ...acceptUeba, 'Content-Type': UEBA_MEDIA_TYPE, 'X-Account-Actor': plan.actor },
+        body: encodeUeba(ProfileSwitchRequest.binCodec(), new ProfileSwitchRequest(id, plan.targetProfile, plan.selectionHash, true)) });
       if (serial.current !== request) return;
       if ([400, 401, 403, 409].includes(response.status)) {
+        await readUeba(response, Failure.binCodec());
+        if (serial.current !== request) return;
         setPending(null); setOpen(false); setPlan(null);
         setError('Profile switch was rejected. Review a fresh preview before trying again.');
-      } else if (response.ok && accepted(await response.json(), id, plan.targetProfile) && serial.current === request) committed();
+      } else if (response.ok && accepted(await readUeba(response, ProfileSwitchReceipt.binCodec()), id, plan.targetProfile) && serial.current === request) committed();
       else throw new Error('Unverified response');
     } catch {
       if (serial.current === request) { setOpen(false); setPlan(null); setError('The switch outcome is unknown. Check its receipt before trying again.'); }

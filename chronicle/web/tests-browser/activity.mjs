@@ -5,7 +5,7 @@
 // (fixture.mjs, `models`), so the tab Models opens the live table's own section, named Model usage; the section with the view
 // is activity-models.mjs.
 import assert from 'node:assert/strict';
-import { ChronicleFixture, UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
+import { ChronicleFixture, UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis, replyUeba, structuredRequest } from './fixture.mjs';
 import { NOW } from './goal50-fixture.mjs';
 import { ACTIVITY_POLL_INTERVAL_MS } from '../src/progress.ts';
 import {
@@ -35,6 +35,27 @@ function leaseFixture(fixture) {
 }
 
 try {
+  await rig.run('the overview reads the owner’s typed indexing counters without rounding i64', async () => {
+    const indexed = 9007199254740993n;
+    const { context, page } = await scene(rig, { route: '/activity', configure: (fixture, page) => page.route('**/api/indexing/v1/progress', route => {
+      structuredRequest(route.request());
+      const progress = api.IndexingProgress.jsonCodec().decode(api.BaboonCodecContext.Default, {
+        owner: fixture.user.id,
+        sessions: { total: String(indexed + 2n), indexedCurrent: String(indexed), olderProfile: 1, awaiting: 2, queued: 1, running: 1, failed: 0, orphaned: 0 },
+        annotation: { servingModel: 'controlled', servingRevision: 'initial', servingPolicy: 'controlled', profileIdentity: 'synthetic', slots: 2, claimOrder: 'waiting', bulkLanes: 0, largeLanes: 0,
+          provenance: [{ model: 'controlled', count: String(indexed) }], windowBuckets: [{ label: '1', done: 5, queued: 3 }], knownWindowsCompleted: 5, knownWindowsTotal: 8,
+          activeJobs: [{ jobId: HELD, project: 'fixture', completedWindows: 1, totalWindows: null, bulk: false }] },
+        tagging: { totalPassages: 13, taggedSessions: 1, totalTags: 12 }, embedding: { model: 'controlled', revision: 'initial', embeddedPieces: 7, pendingPieces: 3, waitingSessions: 2 }, failures: [],
+      });
+      return replyUeba(route, 200, progress);
+    }) });
+    const pipeline = region(page, 'Overview').locator('[data-section="indexing-pipeline"]');
+    assert.equal(await pipeline.locator('.tile-value').first().textContent(), await page.evaluate(n => n.toLocaleString(), indexed));
+    assert.equal(await pipeline.locator('.pipeline-hist-num').textContent(), '8');
+    assert.equal(await pipeline.locator('.pipeline-lanes strong').textContent(), 'fixture');
+    await context.close();
+  });
+
   await rig.run('the sub-navigation routes five sections, each with the document as its only scroller and sticky chrome', async () => {
     const { context, page, fixture } = await scene(rig, { route: '/activity', configure: largeFixture });
     await region(page, 'Overview').waitFor();

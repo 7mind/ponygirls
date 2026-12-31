@@ -2,6 +2,8 @@
 // Activity mounts above its live table. The page learns it from the view's own resource: it has one answered question
 // for the user that it shows (App, `useModelsView`); the view itself is the shared module's, which reads that resource
 // again with its own client.
+import { decodeModelsResponse } from 'models-web/models-ueba.js';
+import { acceptUeba, boundedBytes, isUeba } from './transport/http.ts';
 export const MODELS_VIEW_PATH = '/api/models/v1';
 const NO_SUCH_PATH = 404;
 /** What a question takes of its page: the request and the timer of its deadline. A window is one. */
@@ -15,10 +17,11 @@ export interface ModelsViewQuestion { readonly answer: Promise<boolean>; cancel(
 
 /** Whether an answer's body is the server's `Failure` ({code, message}); a body that cannot be read rejects. */
 async function hasFailure(response: Response): Promise<boolean> {
-  const text = await response.text();
-  if (response.headers.get('Content-Type')?.split(';', 1)[0]?.trim() !== 'application/json') return false;
+  // A bare 404 must finish, not look like the page aborted its question.
+  const bytes = await boundedBytes(response);
+  if (!isUeba(response)) return false;
   let body: unknown;
-  try { body = JSON.parse(text); } catch { return false; }
+  try { body = decodeModelsResponse(MODELS_VIEW_PATH, response.status, bytes); } catch { return false; }
   if (body === null || typeof body !== 'object') return false;
   const { code, message } = body as { code?: unknown; message?: unknown };
   return typeof code === 'string' && typeof message === 'string';
@@ -39,7 +42,7 @@ export function askModelsView(page: QuestionPage, deadlineMs: number): ModelsVie
   const deadline = page.setTimeout(() => request.abort(), deadlineMs);
   const answer = (async () => {
     try {
-      const response = await page.fetch(MODELS_VIEW_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: request.signal });
+      const response = await page.fetch(MODELS_VIEW_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: acceptUeba, signal: request.signal });
       return response.status !== NO_SUCH_PATH || await hasFailure(response);
     } catch { return true; } finally { page.clearTimeout(deadline); }
   })();
