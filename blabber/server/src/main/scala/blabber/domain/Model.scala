@@ -162,6 +162,8 @@ final case class Handle(owner: String, nick: String) {
 }
 object Handle {
   val Separator = "/"
+  /** The owner of a handle as it is written ([[Handle.text]]): what precedes the separator, which no owner holds. */
+  def ownerOf(text: String): String = text.split(Separator, 2).head
   def parse(text: String): Option[Handle] = text.split(Separator, -1) match {
     case Array(owner, nick) if owner.matches(Syntax.UserId) && nick.matches(Syntax.Nick) => Some(Handle(owner, nick))
     case _ => None

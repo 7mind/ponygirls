@@ -1,6 +1,6 @@
 package blabber.storage.clickhouse
 
-import blabber.domain.Limits
+import blabber.domain.{Handle, Limits}
 import blabber.retrieval.SearchIndex
 import blabber.storage.*
 import cats.effect.IO
@@ -68,7 +68,7 @@ final class ClickHouseTransfer(engine: ClickHouseEngine, retrieval: ClickHouseRe
         inserted(view, BlabberRows.message(stored, bucket))
         for (id <- request; sender <- message.sender) inserted(view, BlabberRows.request(sender.participantId, id, message.room, message.seq))
         inserted(view, BlabberRows.due(stored))
-        (message.actor +: message.to.map(_.owner)).distinct.foreach(name(view, _))
+        (message.actor +: (message.to.map(_.owner) ++ outlooks.map(outlook => Handle.ownerOf(outlook.handle)))).distinct.foreach(name(view, _))
       case TransferRecord.DeclaredId(id, removed) => inserted(view, BlabberRows.declared(id, view.stamp, Option.when(removed)(view.stamp)))
       case Manifest(a) =>
         if (ledger.current(view).nonEmpty) throw Invalid

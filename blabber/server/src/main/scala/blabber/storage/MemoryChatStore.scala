@@ -50,13 +50,14 @@ final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval:
   /** Whether chat data names the account id, for a caller that holds the composition's lock, in a unit of work of the
     * composition that is none of this store's (an account unit that asks which identities chat data retains): the
     * chat state as the units that ended left it, read without a unit of this store. True exactly while a room (its
-    * creator, whoever archived it), a participant (its owner), a message (its account) or a recipient names the id.
-    * Refused for a caller that does not hold the lock. */
+    * creator, whoever archived it), a participant (its owner), a message (its account, the owner of a handle among
+    * the outlooks of its post) or a recipient names the id. Refused for a caller that does not hold the lock. */
   private[storage] def owns(id: String): Boolean = {
     if (!monitor.held) throw new IllegalStateException("the chat state was read by a caller that does not hold the storage's monitor")
     state.rooms.valuesIterator.exists(room => room.createdBy == id || room.archived.exists(_.by == id)) ||
       state.participants.valuesIterator.exists(_.owner == id) ||
-      state.messages.valuesIterator.exists(_.valuesIterator.exists(stored => stored.message.actor == id || stored.message.to.exists(_.owner == id)))
+      state.messages.valuesIterator.exists(_.valuesIterator.exists(stored => stored.message.actor == id || stored.message.to.exists(_.owner == id) ||
+        stored.outlooks.exists(outlook => Handle.ownerOf(outlook.handle) == id)))
   }
   /** The rule in one unit of work, as PostgreSQL runs it: one state for the participant, the judgement, the
     * acknowledgement and the messages, and nothing of a pull that answers empty or whose judgement throws. */

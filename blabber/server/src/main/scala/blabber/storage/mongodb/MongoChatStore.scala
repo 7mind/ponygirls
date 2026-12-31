@@ -5,6 +5,7 @@ import blabber.storage.*
 import cats.effect.IO
 import com.mongodb.client.model.{Filters, Projections, Sorts}
 import java.time.Instant
+import java.util.regex.Pattern
 import org.bson.BsonDocument
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoStore, Query, ReadUnit, Stored, WriteUnit}
@@ -44,10 +45,13 @@ object MongoChatStore {
   private def visible(reader: Reader): Bson =
     if (reader.othersDirect) Query.all.filter else or(Public, equal("actor", reader.account), equal("to.owner", reader.account))
 
+  /** A handle of the owner among the outlooks of a post: the owner, then the separator or the end ([[Handle.ownerOf]]). */
+  private def reported(owner: String): Bson =
+    Filters.regex("outlooks.handle", s"^${Pattern.quote(owner)}(${Pattern.quote(Handle.Separator)}|$$)")
   private[mongodb] def names(view: ReadUnit, id: String): Boolean =
     view.in(Rooms).first(Query(or(equal("createdBy", id), equal("archive.by", id))).projected(IdOnly)).nonEmpty ||
       view.in(Participants).first(Query(equal("owner", id)).projected(IdOnly)).nonEmpty ||
-      view.in(Messages).first(Query(or(equal("actor", id), equal("to.owner", id))).projected(IdOnly)).nonEmpty
+      view.in(Messages).first(Query(or(equal("actor", id), equal("to.owner", id), reported(id))).projected(IdOnly)).nonEmpty
 
   private class Reads(view: ReadUnit, retrieval: RetrievalReads, callerStanding: CallerStanding) extends ChatReads {
     protected def checked[A](work: => A): A = work

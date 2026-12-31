@@ -31,14 +31,15 @@ abstract class ChatIdentitiesContract(leg: StorageLeg) extends ChatSuite {
   /** An agent session of `owner` in `room`, as the chat store keeps one. */
   private def session(unit: ChatTransaction, room: String, owner: String, key: String): Participant =
     unit.insertParticipant(NewParticipant(room, owner, key.replace(':', '-'), ParticipantKind.Agent, "", Some(Fixtures.agentOf(key)), Some(key), "", Accept.Room, 0, None, At))
-  /** The next message of `room`: posted by `actor` through the session `through`, to `to` when it is direct. */
-  private def message(unit: ChatTransaction, room: String, actor: String, through: Participant, to: Vector[Recipient]): Unit = {
+  /** The next message of `room`: posted by `actor` through the session `through`, to `to` when it is direct; its
+    * post reported the outlooks of `reported`, each a handle. */
+  private def message(unit: ChatTransaction, room: String, actor: String, through: Participant, to: Vector[Recipient], reported: Vector[String] = Vector.empty): Unit = {
     val seq = unit.lockRoom(room).getOrElse(fail(s"no room $room")).lastSeq + 1
     unit.appendMessage(Message(room, seq, MessageKind.Chat, actor, Some(Sender(through.id, through.handle.text, ParticipantKind.Agent)), through.agent, None, to,
-      s"message $seq", None, At), None, Vector.empty)
+      s"message $seq", None, At), None, reported.map(RecipientOutlook(_, Outlook.Unknown)))
   }
 
-  check("each of the five places retains the id: a sign-up under the name of a room's creator, of who archived a room, of a participant's owner, of a message's account and of a direct message's recipient is username-unavailable; a name that chat data does not hold signs up") { routes =>
+  check("each of the six places retains the id: a sign-up under the name of a room's creator, of who archived a room, of a participant's owner, of a message's account, of a direct message's recipient and of the owner of a handle among a post's outlooks is username-unavailable; a name that chat data does not hold signs up") { routes =>
     for {
       _ <- signingUp(routes)
       // Each name in exactly one place; every other column of these rows names Alice.
@@ -51,9 +52,10 @@ abstract class ChatIdentitiesContract(leg: StorageLeg) extends ChatSuite {
         val alice = session(unit, "r-chat", "alice", "pi:a1")
         message(unit, "r-chat", "sender1", alice, Vector.empty)
         message(unit, "r-chat", "alice", alice, Vector(Recipient(alice.id, "recipient1", "recipient1/told")))
+        message(unit, "r-chat", "alice", alice, Vector.empty, Vector("reported1/away"))
       }
-      answers <- signUps(routes, Vector("creator1", "archiver1", "owner1", "sender1", "recipient1", "nobody1"))
-      _ = assertEquals(answers, Vector(taken("creator1"), taken("archiver1"), taken("owner1"), taken("sender1"), taken("recipient1"), free("nobody1")))
+      answers <- signUps(routes, Vector("creator1", "archiver1", "owner1", "sender1", "recipient1", "reported1", "nobody1"))
+      _ = assertEquals(answers, Vector(taken("creator1"), taken("archiver1"), taken("owner1"), taken("sender1"), taken("recipient1"), taken("reported1"), free("nobody1")))
     } yield ()
   }
 

@@ -1492,10 +1492,11 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
 
 - **A name that chat data once held stays taken** (owner decision Q294). The row `blabber.identity` is written by
   the unit that first names an account as a room's creator, as who archived a room, as a participant's owner, or as a
-  message's account or a recipient's, and no unit deletes it. PostgreSQL retains such an id exactly while a row names
-  it, so retention can release it there; here it cannot. Two refusals follow, with one remedy: a sign-up under such
-  a name is answered `username-unavailable`, and a start or a reload that declares it as an id new to the record is
-  refused, until `auth.reinstatedIds` lists it (the operator's statement that the same principal returns).
+  message's account, a recipient's or the owner of a handle among the outlooks of its post, and no unit deletes it.
+  PostgreSQL retains such an id exactly while a row names it, so retention can release it there; here it cannot. Two
+  refusals follow, with one remedy: a sign-up under such a name is answered `username-unavailable`, and a start or a
+  reload that declares it as an id new to the record is refused, until `auth.reinstatedIds` lists it (the operator's
+  statement that the same principal returns).
 - **One `serve` for a database** (owner decision Q293). Units that may write run one at a time in a process. A second
   process that writes the same database waits for nothing: of two units that read the same state one commits and the
   other is refused `conflict-with-writer`, which a route answers `503` with `Retry-After: 1`. A `migrate` beside a
@@ -2136,8 +2137,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   and so is an account of an assigned identity that holds nothing; any other is disabled, loses the administrator
   role, its sessions and its tokens, and stays as a disabled row under its name. Whether an account that was signed
   in to holds nothing is also asked of the storage's retained names (`BlabberStorage.accounts`): one that a room, a
-  participant, a message or a recipient names is never deleted. The live sockets of an account so ended close with
-  4401 ("What the hub is told").
+  participant, a message or a recipient names is never deleted, and a message names also the owner of each handle
+  among the outlooks its post reported, which may outlast that owner's participant. The live sockets of an account
+  so ended close with 4401 ("What the hub is told").
 
   Each such account is one line of the log, written as every security event of the plane is and by the same writer
   (`AccountPlanes.audit`, which the service cannot be built without): a JSON object with `event`

@@ -24,11 +24,11 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetri
   * the declared directory reads and writes the rows `blabber.declared-id` through the view of the installing unit.
   *
   * '''The identities chat data retains.''' An account id is retained from the unit that first names it as a room's
-  * creator, as who archived a room, as a participant's owner, or as a message's account or a recipient's, and for
-  * the life of the store: the row is written once and no unit deletes it, so retention, which deletes messages and
-  * participants, releases no name here (owner decision Q294; the port says "at least while"). A name that chat data
-  * once held is refused to a new imperative account and, as a declared id new to the record, to an installation,
-  * until `auth.reinstatedIds` lists it.
+  * creator, as who archived a room, as a participant's owner, or as a message's account, a recipient's or the owner
+  * of a handle among the outlooks of its post, and for the life of the store: the row is written once and no unit
+  * deletes it, so retention, which deletes messages and participants, releases no name here (owner decision Q294;
+  * the port says "at least while"). A name that chat data once held is refused to a new imperative account and, as
+  * a declared id new to the record, to an installation, until `auth.reinstatedIds` lists it.
   *
   * '''Order.''' One engine for a process and a database: units that may write run one at a time, in the order they
   * arrive; units that only read wait for none of them. A second engine over the database (another process: a

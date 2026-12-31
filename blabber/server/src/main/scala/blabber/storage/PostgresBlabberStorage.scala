@@ -1,7 +1,7 @@
 package blabber.storage
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
-import blabber.domain.ConfigFault
+import blabber.domain.{ConfigFault, Handle}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
 import cats.effect.IO
 import java.nio.charset.StandardCharsets
@@ -125,12 +125,14 @@ object PostgresBlabberStorage {
   }
 
   /** Whether an account id appears in chat data (design 4.7): a room it created or archived, a participant, a message it
-    * posted or caused, a recipient. One statement, so one state of the database. */
-  private val Columns = Vector("rooms" -> "created_by", "rooms" -> "archived_by", "participants" -> "owner", "messages" -> "sender_owner",
-    "message_recipients" -> "owner")
-  private val Owns = Columns.map((table, column) => s"EXISTS(SELECT 1 FROM $table WHERE $column=?)").mkString("SELECT ", " OR ", "")
+    * posted or caused, a recipient, a handle of it among the outlooks a post reported (a participant of the room then,
+    * which retention may have deleted since). One statement, so one state of the database. */
+  private val Names = Vector("rooms" -> "created_by=?", "rooms" -> "archived_by=?", "participants" -> "owner=?", "messages" -> "sender_owner=?",
+    "message_recipients" -> "owner=?",
+    "messages" -> s"EXISTS(SELECT 1 FROM unnest(outlook_handles) handle WHERE split_part(handle,'${Handle.Separator}',1)=?)")
+  private val Owns = Names.map((table, names) => s"EXISTS(SELECT 1 FROM $table WHERE $names)").mkString("SELECT ", " OR ", "")
   private def owns(c: Connection, id: String): Boolean = Using.resource(c.prepareStatement(Owns)) { statement =>
-    Columns.indices.foreach(index => statement.setString(index + 1, id))
+    Names.indices.foreach(index => statement.setString(index + 1, id))
     Using.resource(statement.executeQuery())(result => result.next() && result.getBoolean(1))
   }
   /** The names the shared module keeps from a new imperative account (signup, enrollment): the fingerprint rows, live

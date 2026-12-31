@@ -27,8 +27,9 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * whose count it raises ([[ChatUnit.describe]]).
   *
   * '''Identities.''' The first unit that names an account as a room's creator, as who archived it, as a
-  * participant's owner, or as a message's account or a recipient's, puts the row `blabber.identity` of that account;
-  * no unit deletes it. An account that owns a participant of the room has its row, so a post asks nothing.
+  * participant's owner, or as a message's account, a recipient's or the owner of a handle among the outlooks of its
+  * post, puts the row `blabber.identity` of that account; no unit deletes it. An account that owns a participant of
+  * the room has its row, so a post asks nothing.
   *
   * '''The index.''' A message's source is put through the retrieval adapter over this unit's view ([[indexSource]]).
   * A batch of projections ([[indexSources]]) asks the index which of them it does not hold as projected and writes
@@ -169,7 +170,8 @@ private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: Write
     // Told now, whatever becomes of the unit: a key at or below what retention remembers of the room gives that up.
     memory.appended(room.id, due.key)
     unit.put(due)
-    (message.actor +: message.to.map(_.owner)).distinct.foreach(account => name(account, named = present.exists(_.owner == account)))
+    (message.actor +: (message.to.map(_.owner) ++ outlooks.map(outlook => Handle.ownerOf(outlook.handle)))).distinct
+      .foreach(account => name(account, named = present.exists(_.owner == account)))
   }
 
   def indexSource(source: SourceProjection): Unit = writing.put(source)

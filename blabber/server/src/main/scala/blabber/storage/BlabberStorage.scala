@@ -28,13 +28,14 @@ trait BlabberStorage {
   /** The shared account storage: sessions, issued tokens, the declared directory's fingerprints, imperative accounts
     * and the indexing preferences. The identities it retains (`ponygirls.auth.IdentityHistory`, asked when an
     * imperative account takes a name) are the fingerprint rows and every account id that chat data names: retained at
-    * least while a room (its creator, whoever archived it), a participant (its owner), a message (its account) or a
-    * recipient names the id, read in the unit of work that asks. A caller relies on that sentence alone. What becomes
-    * of an id once retention has deleted the last message and participant that named it, and no room names it, is
-    * the store's (owner decision Q294): the in-memory composition and PostgreSQL retain it no longer, so that a new
-    * imperative account may take the name; the ClickHouse storage records each id that chat data names once and keeps
-    * it for the life of the store. Where a store keeps such a name, a sign-up under it is refused, and so is an
-    * installation that declares it as an id new to the record ([[declared]]), until `auth.reinstatedIds` lists it. */
+    * least while a room (its creator, whoever archived it), a participant (its owner), a message (its account, the
+    * owner of a handle among the outlooks its post reported) or a recipient names the id, read in the unit of work
+    * that asks. A caller relies on that sentence alone. What becomes of an id once retention has deleted the last
+    * message and participant that named it, and no room names it, is the store's (owner decision Q294): the
+    * in-memory composition and PostgreSQL retain it no longer, so that a new imperative account may take the name;
+    * the ClickHouse storage records each id that chat data names once and keeps it for the life of the store. Where
+    * a store keeps such a name, a sign-up under it is refused, and so is an installation that declares it as an id
+    * new to the record ([[declared]]), until `auth.reinstatedIds` lists it. */
   def accounts: AccountStorage
   /** The installation of a declared directory with a rule of the service on the record of declared ids
     * ([[blabber.auth.DeclaredIds]]). In one unit of work: the shared check against imperative accounts, then `check`

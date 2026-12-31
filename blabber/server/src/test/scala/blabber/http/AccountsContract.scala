@@ -860,12 +860,14 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
 
   private def text(value: String): Json = Json.fromString(value)
   /** The provider `people`, of the kind `dummy` of a mock world, which asks nobody: a callback whose `code` is a
-    * person's id signs that person in. A rule admits Stan's team; Gail's and Gus's is for review. */
+    * person's id signs that person in. A rule admits Stan's team; Gail's and Gus's is for review. `stan-again` is
+    * another person of Stan's team, whose login the provider reports as Stan's. */
   private val People: SignInConfig = SignInConfig(None, SignInConfig.StandardSessionDays, SignInConfig.StandardOtherwise, SignInConfig.StandardPasswordForm,
-    Vector(ProviderConfig("people", "dummy", true, "People", Json.obj("people" -> Json.fromValues(Vector("stan" -> "staff", "gail" -> "guests", "gus" -> "guests").map { (id, team) =>
-      Json.obj("id" -> text(id), "scope" -> text("people.test"), "subject" -> text(s"subject-of-$id"), "login" -> text(id), "name" -> text(s"Person $id"),
-        "asserted" -> Json.obj("team" -> Json.arr(text(team))))
-    })))),
+    Vector(ProviderConfig("people", "dummy", true, "People", Json.obj("people" -> Json.fromValues(
+      Vector(("stan", "stan", "staff"), ("gail", "gail", "guests"), ("gus", "gus", "guests"), ("stan-again", "stan", "staff")).map { (id, login, team) =>
+        Json.obj("id" -> text(id), "scope" -> text("people.test"), "subject" -> text(s"subject-of-$id"), "login" -> text(login), "name" -> text(s"Person $id"),
+          "asserted" -> Json.obj("team" -> Json.arr(text(team))))
+      })))),
     Vector("staff" -> "admit", "guests" -> "review").map((team, outcome) => RuleConfig(team, "people", false, Vector("team" -> Vector(team)), None, outcome)))
   /** The fixture's accounts with imperative accounts on and provider sign-in. `assigned`: the people whose identity
     * the configuration assigns, each to a declared user. */
@@ -925,6 +927,47 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
           // The list reconciles too: it found nothing left to end.
           after <- second.lines.get.map(superseded)
           _ = assertEquals(after, written)
+        } yield ()
+      }
+    } yield ()
+  }
+
+  /** A request of the chat by the browser session `session`. */
+  private def asking[A](routes: Routes, session: Session, operation: String, codec: baboon.runtime.shared.BaboonJsonCodec[A], value: A): IO[Reply] =
+    routes.send(routes.asBrowser(routes.request(Method.POST, "/api/v1/" + operation, None, Some(Wire.encode(codec, value).noSpaces)), session))
+
+  check("an account of which the chat keeps nothing but its handle among the outlooks of another account's post is in use: it left the room while that post was made, retention deleted its participant and not yet the post; the start that finds its identity assigned disables it and does not delete it, and another person's first sign-in is not given its name") { f =>
+    val first = f.routes
+    val room = "r-standup"
+    for {
+      _ <- reloaded(first, signedOn())
+      _ <- first.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest(room, "", None)).map(ok("the join of the room's creator"))
+      stan <- admitted(first, "stan")
+      _ <- asking(first, stan, "join", api.JoinRequest.codecJson, api.JoinRequest(room, "", None)).map(ok("the join"))
+      // The leave has read the service's clock and waits for the store; a second later by that clock the room is
+      // spoken to, while it still has the one who leaves: the post reports his handle, and he left before it was made.
+      spoken <- IO.ref(Option.empty[Reply])
+      _ <- f.hooks.beforeTransaction(first.world.time.advance(1.second) *>
+        first.browser("say", "alice", api.SayRequest.codecJson, api.SayRequest(room, Nil, "to the room", None, Fixtures.requestId())).flatMap(reply => spoken.set(Some(reply))))
+      _ <- asking(first, stan, "leave", api.LeaveRequest.codecJson, api.LeaveRequest(room)).map(ok("the leave"))
+      reported <- spoken.get.map(_.fold(fail("the room was not spoken to before the leave was stored"))(ok("the post")).as(api.PostResult.codecJson).recipients.map(_.handle))
+      _ = assertEquals(reported, List("stan/human"))
+      _ <- first.signOut(stan).map(ok("the sign-out"))
+      // A retention pass at an instant between the two: the participant that left is past the room's retention, the post is not.
+      _ <- first.world.time.advance(Fixtures.RetentionDays.days - 500.millis)
+      swept <- first.world.service.sweep
+      _ = assertEquals((swept.messages, swept.participants), (0, 1))
+      _ <- first.restarted(signedOn("stan" -> "bob")).use { second =>
+        for {
+          written <- second.lines.get.map(superseded).map(_.map(event => (event.get("target"), event.get("outcome"))))
+          administrator <- second.signIn("root")
+          listed <- acting(second, administrator, Method.GET, "/admin/users", None).map(ok("the users list")).map { reply =>
+            reply.json.hcursor.get[Vector[Json]]("users").fold(_ => fail("a users list without users"), identity).map(_.hcursor)
+              .filter(_.get[String]("id").contains("stan")).map(_.get[String]("status").toOption)
+          }
+          next <- arrive(second, "stan-again").map(_._1)
+          _ = assertEquals((written, listed, next),
+            (Vector((Option("stan"), Option("disabled"))), Vector(Option("disabled")), Option("/#account-sso=ok&provider=people&user=stan-2")))
         } yield ()
       }
     } yield ()
