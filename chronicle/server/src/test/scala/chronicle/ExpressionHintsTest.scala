@@ -220,7 +220,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       val result=f.index.hints("a",q)
       assert(result.truncated); assert(result.hints.nonEmpty && result.hints.size<20)
       assert(result.hints.forall(h => values.contains(h.label) && Wire.parse(h.insertText).asString.contains(h.label)))
-      assert(Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(id(99),Result.ExpressionHints(result))).noSpaces.getBytes(UTF_8).length<=48*1024)
+      assert(ponygirls.wire.Ueba.encode(ServerEnvelope.codecUeba,ServerEnvelope(id(99),Result.ExpressionHints(result))).length<=48*1024)
       val oversized=f.index.hints("a",query(archive,"project:x",20))
       assertEquals(oversized.hints,Nil); assert(oversized.truncated)
       val short=f.index.hints("a",query(archive,"project:",1))

@@ -29,7 +29,7 @@ private[chronicle] object UploadFixtures {
   def part(ordinal: Int,content: Content): UploadPart = UploadPart(ordinal,UploadValidation.partDigest(content.raw.getBytes(UTF_8),content.messages),content.raw,content.messages)
   /** A part as the HTTP route hands it over: with the size of its encoded body. */
   def send(uploads: UploadStore,owner: String,id: UUID,part: UploadPart): UploadState =
-    uploads.appendPart(owner,id,part,Wire.encode(UploadPart.codecJson,part).noSpaces.getBytes(UTF_8).length.toLong)
+    uploads.appendPart(owner,id,part,ponygirls.wire.Ueba.encode(UploadPart.codecUeba,part).length.toLong)
   def request(identity: SourceIdentity,expected: Int,content: Content): IngestRequest =
     Fixtures.snapshot().copy(source=identity,expectedRevision=expected,digest=Wire.hash(content.raw),messages=content.messages,files=List(RawFile("session.jsonl",Wire.hash(content.raw),content.raw)))
   def code(f: => Any): String = try { f; "accepted" } catch { case error: DomainError => error.code }

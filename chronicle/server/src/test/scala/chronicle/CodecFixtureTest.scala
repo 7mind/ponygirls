@@ -95,8 +95,8 @@ class CodecFixtureTest extends munit.FunSuite {
     val requests=checkList("api19-clients",ClientEnvelope.codecJson)
     val responses=checkList("api19-results",ServerEnvelope.codecJson)
     val protocol=new VersionedWire
-    requests.foreach(value => assertEquals(protocol.decodeClient("1.9.0",Wire.encode(ClientEnvelope.codecJson,value)),value))
-    responses.foreach(value => assertEquals(protocol.encodeServer("1.9.0",value),Wire.encode(ServerEnvelope.codecJson,value)))
+    requests.foreach(value => assertEquals(protocol.decodeClient("1.9.0",ponygirls.wire.Ueba.encode(ClientEnvelope.codecUeba,value)),value))
+    responses.foreach(value => assertEquals(UebaClient.server(protocol.encodeServer("1.9.0",value)),value))
   }
 
   test("BA specified: archive source-search goldens preserve Archive counts, independent HEAD and generation evidence pins") {

@@ -19,20 +19,20 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
   private val path = "/api/maintenance/v1/profile-switch"
   private case class Answer(status: Status,body: Json,response: Response[IO]) {
     def string(key: String): String = body.hcursor.get[String](key).toOption.get
-    def code: String = body.hcursor.downField("error").get[String]("code").toOption.get
+    def code: String = body.hcursor.get[String]("code").toOption.get
   }
   private final class Browser(routes: HttpApp[IO],val config: Config,val a: String,val b: String) {
     val origin = config.allowedOrigin
     val host = java.net.URI.create(origin).getRawAuthority
-    def request(method: Method,cookie: String,headers: Seq[(String,String)],body: Option[String]=None,url: String=path,authority: String=host): Answer = {
-      val sent=Seq("Host"->authority) ++ Option.when(cookie.nonEmpty)("Cookie"->s"chronicle_session=$cookie") ++ headers
+    def request(method: Method,cookie: String,headers: Seq[(String,String)],body: Option[Array[Byte]]=None,url: String=path,authority: String=host): Answer = {
+      val sent=Seq("Host"->authority,"Accept"->UebaClient.media) ++ Option.when(cookie.nonEmpty)("Cookie"->s"chronicle_session=$cookie") ++ headers
       val r=Request[IO](method,Uri.unsafeFromString(url))
-      routes(body.fold(r)(r.withEntity(_)).putHeaders(sent.map((k,v) => Header.Raw(CIString(k),v))*))
-        .flatMap(res => res.as[String].map(s => Answer(res.status,Wire.parse(s),res))).unsafeRunSync()
+      val request=body.fold(r)(r.withEntity(_)).removeHeader(CIString("Content-Type")).putHeaders(sent.map((k,v) => Header.Raw(CIString(k),v))*)
+      routes(request).flatMap(res => UebaClient.read(request,res).map(s => Answer(res.status,if(s.isEmpty) Json.Null else Wire.parse(s),res))).unsafeRunSync()
     }
     def preview(cookie: String): Answer = request(Method.GET,cookie,List("Sec-Fetch-Site"->"same-origin"))
     def apply(cookie: String,actor: String,body: Json): Answer =
-      request(Method.POST,cookie,List("Origin"->origin,"Content-Type"->"application/json","X-Account-Actor"->actor),Some(body.noSpaces))
+      request(Method.POST,cookie,List("Origin"->origin,"Content-Type"->UebaClient.media,"X-Account-Actor"->actor),Some(UebaClient.bytes(path,body.noSpaces)))
   }
   private def fixture(incompatible: Boolean=false)(run: (Browser,OwnerProfileSwitchGraph,PostgresArchive) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
@@ -215,13 +215,27 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
     assertEquals((target(db,"a"),target(db,"b")),(OwnerTarget(moved.profile,before.epoch+2),OwnerTarget(old.db.profiles.preferred.profile,0L)))
   }}
 
-  test("the HTTP account boundary, locked actor, live browser, bounded JSON and explicit confirmation are mandatory") { fixture() { (browser,g,_) =>
+  test("the progress read returns only the signed-in owner's pipeline and publication counts") { fixture() { (browser,g,old) =>
+    old.ingest("a",Fixtures.snapshot()); old.ingest("b",Fixtures.snapshot()); old.ingest("b",Fixtures.snapshot())
+    def progress(cookie: String): IndexingProgress = {
+      val answer=browser.request(Method.GET,cookie,List("Sec-Fetch-Site"->"same-origin"),url="/api/indexing/v1/progress")
+      assertEquals(answer.status,Status.Ok)
+      Wire.decode(IndexingProgress.codecJson,answer.body)
+    }
+    val a=progress(browser.a); val b=progress(browser.b)
+    assertEquals((a.owner,a.sessions.total,a.sessions.queued,a.embedding.waitingSessions),("a",1L,1L,1L))
+    assertEquals((b.owner,b.sessions.total,b.sessions.queued,b.embedding.waitingSessions),("b",2L,2L,2L))
+  }}
+
+  test("the HTTP account boundary, locked actor, live browser, bounded UEBA and explicit confirmation are mandatory") { fixture() { (browser,g,_) =>
     val good=browser.preview(browser.a); val body=payload(good,UUID.randomUUID()); val actor=good.string("actor")
-    val host=browser.host; val origin="Origin"->browser.origin; val contentType="Content-Type"->"application/json"
+    val host=browser.host; val origin="Origin"->browser.origin; val contentType="Content-Type"->UebaClient.media
+    val encoded=UebaClient.bytes(path,body.noSpaces)
+    val typed=Wire.decode(ProfileSwitchRequest.codecJson,body)
     val actorHeader="X-Account-Actor"->actor
     def denied(answer: Answer,status: Status,code: String): Unit = {
       assertEquals(answer.status,status); assertEquals(answer.code,code)
-      assertEquals(answer.body,AccountJson.failure(code))
+      assertEquals(answer.body,AccountJson.failure(code).hcursor.downField("error").focus.get)
     }
     denied(browser.preview(""),Status.Unauthorized,"unauthorized")
     List(List.empty[(String,String)],List("Sec-Fetch-Site"->"same-site"),List("Origin"->"https://unrelated.invalid"),
@@ -235,25 +249,28 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
     denied(browser.apply("",actor,body),Status.Unauthorized,"unauthorized")
     List(List(contentType,actorHeader),List(origin,contentType,actorHeader,"Sec-Fetch-Site"->"cross-site"),
       List(origin,contentType,actorHeader,"Authorization"->"Bearer synthetic")).foreach { headers =>
-      denied(browser.request(Method.POST,browser.a,headers,Some(body.noSpaces)),Status.Forbidden,"forbidden")
+      denied(browser.request(Method.POST,browser.a,headers,Some(encoded)),Status.Forbidden,"forbidden")
     }
-    List(List(origin,contentType),List(origin,actorHeader),List(origin,contentType,actorHeader,"X-Account-Actor"->actor)).foreach { headers =>
-      denied(browser.request(Method.POST,browser.a,headers,Some(body.noSpaces)),Status.BadRequest,"invalid")
+    List(List(origin,contentType),List(origin,contentType,actorHeader,"X-Account-Actor"->actor)).foreach { headers =>
+      denied(browser.request(Method.POST,browser.a,headers,Some(encoded)),Status.BadRequest,"invalid")
     }
-    List(withField(body,"confirm",Json.False).noSpaces,withField(body,"ownerId",Json.fromString("b")).noSpaces,
-      withField(body,"requestId",Json.fromString("1-2-3-4-5")).noSpaces,
-      body.noSpaces.dropRight(1)+",\"confirm\":true}").foreach { raw =>
+    val notTyped=browser.request(Method.POST,browser.a,List(origin,actorHeader),Some(encoded))
+    assertEquals((notTyped.status,notTyped.body),(Status.UnsupportedMediaType,Json.Null))
+    // Extra fields, partial UUIDs and duplicate flags have no legal representation in the binary DTO.
+    List(UebaClient.bytes(path,withField(body,"confirm",Json.False).noSpaces),encoded :+ 'b'.toByte,encoded.take(9),encoded :+ 1.toByte,
+      UebaClient.bytes(path,withField(body,"targetProfile",Json.fromString("short")).noSpaces),
+      UebaClient.bytes(path,withField(body,"selectionHash",Json.fromString("G"*64)).noSpaces)).foreach { raw =>
       denied(browser.request(Method.POST,browser.a,List(origin,contentType,actorHeader),Some(raw)),Status.BadRequest,"invalid")
     }
-    denied(browser.request(Method.POST,browser.a,List(origin,contentType,actorHeader),Some(" "*1025)),Status.PayloadTooLarge,"too-large")
+    denied(browser.request(Method.POST,browser.a,List(origin,contentType,actorHeader),Some(new Array[Byte](1025))),Status.PayloadTooLarge,"too-large")
     val identity=g.auth.browser(browser.a)
     val noRead=identity.copy(user=identity.user.copy(scopes=Nil))
     assertEquals(intercept[DomainError](g.auth.previewOwnerProfileSwitch(noRead)).code,"forbidden")
-    assertEquals(intercept[DomainError](g.auth.applyOwnerProfileSwitch(noRead,OwnerProfileSwitch.decode(body),Vector(actor))).code,"forbidden")
+    assertEquals(intercept[DomainError](g.auth.applyOwnerProfileSwitch(noRead,OwnerProfileSwitch.decode(typed),Vector(actor))).code,"forbidden")
     g.auth.logout(identity)
     denied(browser.preview(browser.a),Status.Unauthorized,"unauthorized")
     denied(browser.apply(browser.a,actor,body),Status.Unauthorized,"unauthorized")
-    assertEquals(intercept[DomainError](g.auth.applyOwnerProfileSwitch(identity,OwnerProfileSwitch.decode(body),Vector(actor))).code,"unauthorized")
+    assertEquals(intercept[DomainError](g.auth.applyOwnerProfileSwitch(identity,OwnerProfileSwitch.decode(typed),Vector(actor))).code,"unauthorized")
     assertEquals(rows(g.db,"ch_mutations"),Nil)
   }}
 

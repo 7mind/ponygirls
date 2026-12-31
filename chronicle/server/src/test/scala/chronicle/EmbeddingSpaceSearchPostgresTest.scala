@@ -142,20 +142,16 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
       server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
     } yield server.address.getPort).use { port => IO.blocking {
       val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
-      val inbox=new LinkedBlockingQueue[String]()
-      val listener=new WebSocket.Listener {
-        private val text=new java.lang.StringBuilder()
-        override def onOpen(ws: WebSocket): Unit = ws.request(1)
-        override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-          text.append(part); if(last) { inbox.offer(text.toString); text.setLength(0) }; ws.request(1); CompletableFuture.completedFuture(null)
-        }
+      val inbox=new LinkedBlockingQueue[ServerEnvelope]()
+      val listener=new UebaClient.Listener {
+        def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(value); () }
       }
       val browser=HttpClient.newHttpClient()
       val socket=browser.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$secret").buildAsync(URI.create(s"ws://127.0.0.1:$port/api/ws"),listener).get(10,TimeUnit.SECONDS)
       def operation(asked: Operation): Result = {
         val id=UUID.randomUUID()
-        socket.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,asked)).noSpaces,true).get(10,TimeUnit.SECONDS)
-        val envelope=Wire.decode(ServerEnvelope.codecJson,Wire.parse(Option(inbox.poll(30,TimeUnit.SECONDS)).getOrElse(fail(s"the socket did not answer $asked"))))
+        UebaClient.send(socket,ClientEnvelope(id,asked)).get(10,TimeUnit.SECONDS)
+        val envelope=Option(inbox.poll(30,TimeUnit.SECONDS)).getOrElse(fail(s"the socket did not answer $asked"))
         assertEquals(envelope.requestId,id); envelope.result
       }
       try {

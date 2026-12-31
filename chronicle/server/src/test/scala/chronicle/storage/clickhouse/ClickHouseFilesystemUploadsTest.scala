@@ -509,8 +509,7 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
   }
   private def sendRaw(uploads: UploadStore, id: UUID, ordinal: Int, raw: String): chronicle.api.UploadState = {
     val p = UploadPart(ordinal, UploadValidation.partDigest(raw.getBytes(UTF_8), Nil), raw, Nil)
-    val framing = Wire.encode(UploadPart.codecJson, p.copy(raw = "")).noSpaces.length - 2
-    uploads.appendPart(owner, id, p, framing + Measure.json(raw))
+    uploads.appendPart(owner, id, p, ponygirls.wire.Ueba.encode(UploadPart.codecUeba,p).length.toLong)
   }
 
   test("reservation, two large objects, proof-bound promotion and bounded pinned I/O on the real wire and disk") { withDisk { (fixture, root) =>

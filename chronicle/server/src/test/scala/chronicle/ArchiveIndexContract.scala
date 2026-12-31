@@ -645,7 +645,7 @@ trait WorstCaseEscapedMetadata extends ArchiveIndexCommonContract {
         val page=browse(s,"a",first)
         assert(page.nextCursor.nonEmpty)
         val next=first.copy(cursor=page.nextCursor)
-        val envelope=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Archive(next))).noSpaces.getBytes(UTF_8)
+        val envelope=UebaClient.frame(ClientEnvelope(UUID.randomUUID(),Operation.Archive(next)))
         assert(envelope.length<=Http.socketFrameBytes,s"sort=$sort direction=$direction envelope=${envelope.length} frame=${Http.socketFrameBytes}")
         assertEquals(all(s,"",sort,direction,1).map(_.head.id),browse(s,"a",first.copy(limit=100)).rows.map(_.head.id))
       }

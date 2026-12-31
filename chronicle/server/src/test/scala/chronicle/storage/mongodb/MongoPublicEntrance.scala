@@ -52,22 +52,22 @@ object MongoPublicEntrance extends munit.Assertions {
     private def send(path: String, edit: HttpRequest.Builder => HttpRequest.Builder): HttpResponse[Array[Byte]] =
       http.send(edit(HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).header("Origin", c.allowedOrigin)).build(), HttpResponse.BodyHandlers.ofByteArray())
     private def post(path: String, body: Json, headers: (String, String)*) = send(path, b =>
-      headers.foldLeft(b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)))((r, h) => r.header(h._1, h._2)))
+      headers.foldLeft(chronicle.UebaClient.post(b,path,Some(body.noSpaces)))((r, h) => r.header(h._1, h._2)))
     def login(user: String): String =
       post("/api/login", Wire.encode(LoginRequest.codecJson, LoginRequest(user, "synthetic"))).headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_ != ';')
     def ingest(offered: IngestRequest): IngestReceipt = {
       val done = post("/api/ingest", Wire.encode(IngestRequest.codecJson, offered), "Authorization" -> s"Bearer $token")
       assertEquals(done.statusCode(), 200)
-      Wire.decode(IngestReceipt.codecJson, Wire.parse(new String(done.body(), UTF_8)))
+      chronicle.UebaClient.decode(IngestReceipt.codecUeba,done.body())
     }
     /** The bytes of the receipt's first file as `user` reads them, or the status of a refusal. */
     def raw(user: String, receipt: IngestReceipt): Either[Int, Vector[Byte]] = {
       val cookie = "Cookie" -> login(user)
       val base = s"/api/raw/${receipt.sessionId}/${receipt.revision}"
-      val listed = send(base, _.header(cookie._1, cookie._2))
+      val listed = send(base, _.header(cookie._1, cookie._2).header("Accept",chronicle.UebaClient.media))
       if (listed.statusCode() != 200) Left(listed.statusCode())
       else {
-        val manifest = Wire.decode(RawManifest.codecJson, Wire.parse(new String(listed.body(), UTF_8)))
+        val manifest = chronicle.UebaClient.decode(RawManifest.codecUeba,listed.body())
         Right(send(s"$base/${manifest.files.head.index}", _.header(cookie._1, cookie._2)).body().toVector)
       }
     }

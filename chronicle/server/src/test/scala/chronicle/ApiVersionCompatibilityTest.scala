@@ -10,21 +10,21 @@ class ApiVersionCompatibilityTest extends munit.FunSuite {
   private val response=ServerEnvelope(id,Result.MessageContext(MessageContextResult(id,ContentView(1,Some(id)),PassageSourceSpan("message",0,0,4),List(ContextExcerpt(PassageSourceSpan("message",0,0,4),"user","text")),None,None)))
 
   test("BG specified: sole API accepts the current request and response without projection") {
-    assertEquals(protocol.decodeClient("1.9.0",Wire.encode(ClientEnvelope.codecJson,request)),request)
-    assertEquals(protocol.encodeServer("1.9.0",response),Wire.encode(ServerEnvelope.codecJson,response))
-    assertEquals(Wire.decode(ServerEnvelope.codecJson,protocol.encodeServer("1.9.0",response)),response)
+    assertEquals(protocol.decodeClient("1.9.0",UebaClient.frame(request)),request)
+    assertEquals(protocol.encodeServer("1.9.0",response).toList,ponygirls.wire.Ueba.encode(ServerEnvelope.codecUeba,response).toList)
+    assertEquals(UebaClient.server(protocol.encodeServer("1.9.0",response)),response)
   }
 
   test("BG specified: every removed API and a future API reject requests and responses explicitly") {
     ((0 to 8).map(minor => s"1.$minor.0") ++ List("2.0.0","")).foreach { version =>
-      assertEquals(intercept[DomainError](protocol.decodeClient(version,Wire.encode(ClientEnvelope.codecJson,request))).code,"version-mismatch")
+      assertEquals(intercept[DomainError](protocol.decodeClient(version,UebaClient.frame(request))).code,"version-mismatch")
       assertEquals(intercept[DomainError](protocol.encodeServer(version,response)).code,"version-mismatch")
     }
   }
 
   test("BA specified: unsupported version rejection precedes payload decoding") {
-    assertEquals(intercept[DomainError](protocol.decodeClient("1.8.0",io.circe.Json.Null)).code,"version-mismatch")
-    assertEquals(intercept[DomainError](protocol.decodeClient("1.9.0",io.circe.Json.Null)).code,"invalid")
+    assertEquals(intercept[DomainError](protocol.decodeClient("1.8.0",Array.emptyByteArray)).code,"version-mismatch")
+    assertEquals(intercept[DomainError](protocol.decodeClient("1.9.0",Array.emptyByteArray)).code,"invalid")
   }
 
   test("BA specified: version info advertises exactly the generated current API") {
