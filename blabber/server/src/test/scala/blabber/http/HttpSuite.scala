@@ -330,7 +330,17 @@ abstract class HttpContract(store: ChatStore => ChatStore, leg: StorageLeg = Mem
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
       // The account plane answers its own paths in the account protocol's form, a path it does not know as not-found.
       account <- routes.account(Method.GET, "/nothing", None, None)
-      _ = assertEquals((account.status, account.body == """{"error":{"code":"not-found","message":"not found"}}"""), (404, true))
+      _ = assertEquals((account.status, account.json), (404, Json.obj("error" -> Json.obj("code" -> Json.fromString("not-found"), "message" -> Json.fromString("not found")))))
+    } yield ()
+  }
+
+  check("a server without model readings rejects an old probe and sends typed Models failures for both resources") { routes =>
+    val path = "/api/models/v1"
+    for {
+      old <- routes.send(routes.request(Method.GET, path, None, None).removeHeader(CIString("Accept")))
+      _ = assertEquals((old.status, old.bytes.length, old.all("Cache-Control")), (406, 0, List("no-store")))
+      answers <- List(path, path + "/history/1h").traverse(target => routes.get(target, Some(Accounts.Alice)))
+      _ = answers.foreach(reply => assertEquals((reply.status, reply.failure.code, reply.failure.reason), (404, "not-found", None)))
     } yield ()
   }
 

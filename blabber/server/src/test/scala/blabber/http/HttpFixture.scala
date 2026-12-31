@@ -16,6 +16,8 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
+import ponygirls.auth.http4s.AccountWire
+import ponygirls.retrieval.ModelsWire
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CheckedIO, JdbcDatabase, UebaHttp}
 import ponygirls.wire.Ueba
@@ -97,7 +99,7 @@ object TestSessions {
 }
 
 /** An answer. Its `toString` shows the status only: a failing assertion never prints a body, a cookie or a credential. */
-final case class Reply(status: Int, bytes: Array[Byte], headers: Headers, path: String) {
+final case class Reply(status: Int, bytes: Array[Byte], headers: Headers, method: Method, path: String) {
   override def toString: String = s"Reply($status)"
   /** The failure code of a refusal (Blabber's `Failure` or the account protocol's error), for diagnostics. */
   def code: Option[String] =
@@ -105,11 +107,17 @@ final case class Reply(status: Int, bytes: Array[Byte], headers: Headers, path: 
     else if (path.startsWith("/api/account/")) json.hcursor.downField("error").get[String]("code").toOption
     else Some(failure.code)
   def body: String = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
-  def json: Json = io.circe.parser.parse(body).fold(throw _, identity)
-  def as[A](codec: BaboonBinCodec[A]): A = {
+  private def frame: Array[Byte] = {
     require(all("Content-Type") == List(Ueba.MediaType), s"expected UEBA on $status")
-    Ueba.decode(codec, bytes).fold(throw _, identity)
+    bytes
   }
+  /** Local projections of the shared planes only. */
+  lazy val json: Json = {
+    val value = if (path.startsWith("/api/account/")) AccountWire.decodeResponse(method.name, path, status, frame)
+      else ModelsWire.decodeResponse(path, status, frame)
+    value.fold(throw _, identity)
+  }
+  def as[A](codec: BaboonBinCodec[A]): A = Ueba.decode(codec, frame).fold(throw _, identity)
   def failure: api.Failure =
     if (path.startsWith("/api/models/")) api.Failure.codecJson.decode(BaboonCodecContext.Default, json).fold(throw _, identity)
     else as(api.Failure.codecUeba)
@@ -146,12 +154,12 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   providers: SignInProviders[CheckedIO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
-    app.run(request).flatMap(response => response.body.compile.to(Array).map(Reply(response.status.code, _, response.headers, request.uri.path.renderString)))
+    app.run(request).flatMap(response => response.body.compile.to(Array).map(Reply(response.status.code, _, response.headers, request.method, request.uri.path.renderString)))
   /** An upgrade of the live route: `Right` when the route switched protocols (what the 101 carries is the listener's to
     * write: `LiveSuite` reads it over a socket), `Left` the refusal. */
   def upgrade(request: Request[IO]): IO[Either[Reply, Unit]] = app.run(request).flatMap { response =>
     if (Http.upgraded(response)) IO.pure(Right(()))
-    else response.body.compile.to(Array).map(bytes => Left(Reply(response.status.code, bytes, response.headers, request.uri.path.renderString)))
+    else response.body.compile.to(Array).map(bytes => Left(Reply(response.status.code, bytes, response.headers, request.method, request.uri.path.renderString)))
   }
   /** A valid upgrade request of the live route, from the service's own origin, without a credential. */
   def liveRequest: Request[IO] = request(Method.GET, "/api/v1/live", None, None).putHeaders(Header.Raw(CIString("Origin"), Accounts.Origin),
@@ -168,11 +176,16 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   def raw(operation: String, token: String, body: Array[Byte]): IO[Reply] = send(request(Method.POST, "/api/v1/" + operation, Some(token), Some(body)))
   def call[A](operation: String, token: String, codec: BaboonBinCodec[A], value: A): IO[Reply] = raw(operation, token, Ueba.encode(codec, value))
 
+  def accountRequest(method: Method, path: String, body: Option[Json]): Request[IO] = {
+    val target = Uri.unsafeFromString("/api/account/v1" + path)
+    val base = Request[IO](method, target).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
+      Header.Raw(CIString("Origin"), Accounts.Origin), Header.Raw(CIString("Accept"), Ueba.MediaType))
+    body.fold(base)(json => base.withEntity(AccountWire.encodeRequest(method.name, target.path.renderString, json))
+      .putHeaders(Header.Raw(CIString("Content-Type"), Ueba.MediaType)))
+  }
   /** A request of the account plane from the service's origin, with `cookie` when given. */
   def account(method: Method, path: String, cookie: Option[String], body: Option[Json], headers: (String, String)*): IO[Reply] = {
-    val base = Request[IO](method, Uri.unsafeFromString("/api/account/v1" + path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
-      Header.Raw(CIString("Origin"), Accounts.Origin))
-    val entity = body.fold(base)(json => base.withEntity(json.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json")))
+    val entity = accountRequest(method, path, body)
     send(cookie.fold(entity)(value => entity.putHeaders(Header.Raw(CIString("Cookie"), value))).putHeaders(headers.map((n, v) => Header.Raw(CIString(n), v))*))
   }
   /** A password login of `login`; the cookie it set, when it set one. `previous`: the cookie the browser held. */
@@ -190,9 +203,7 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
     val body = Json.obj("username" -> Json.fromString(username), "email" -> Json.fromString(s"$username@example.test"),
       "password" -> Json.fromString(s"a synthetic password for $username"), "totpSecret" -> Json.fromString(Accounts.TotpSecret),
       "totpCode" -> Json.fromString(Totp.code(Totp.decodeSecret(Accounts.TotpSecret).get, Totp.stepAt(clock.instant()))), "requireTotp" -> Json.False)
-    send(Request[IO](Method.POST, Uri.unsafeFromString("/api/account/v1/signup")).withEntity(body.noSpaces)
-      .putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString("Origin"), Accounts.Origin),
-        Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("X-Forwarded-For"), client))
+    send(accountRequest(Method.POST, "/signup", Some(body)).putHeaders(Header.Raw(CIString("X-Forwarded-For"), client))
       .withAttribute(Request.Keys.ConnectionInfo, proxy))
   }
   /** A fresh browser session of `account`, signed in with its password, with the actor and credential id `whoami` gives. */

@@ -5,6 +5,7 @@ import blabber.api
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.time.Duration
+import ponygirls.retrieval.ModelsWire
 import ponygirls.wire.Ueba
 
 /** Chat requests to the child JVMs, with each suite's own client and deadline. */
@@ -24,4 +25,8 @@ object ChatHttp {
     checked(client.send(request(port, token, operation, body, timeout), HttpResponse.BodyHandlers.ofByteArray()))
   def decode[A](codec: BaboonBinCodec[A], bytes: Array[Byte]): A = Ueba.decode(codec, bytes).fold(throw _, identity)
   def failure(answer: (Int, Array[Byte])): (Int, api.Failure) = answer._1 -> decode(api.Failure.codecUeba, answer._2)
+  def modelsFailure(path: String, answer: Response): api.Failure = {
+    val json = ModelsWire.decodeResponse(path, answer.statusCode, checked(answer).body).fold(throw _, identity)
+    api.Failure.codecJson.decode(baboon.runtime.shared.BaboonCodecContext.Default, json).fold(throw _, identity)
+  }
 }

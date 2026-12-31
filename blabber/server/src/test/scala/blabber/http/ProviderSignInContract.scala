@@ -50,7 +50,7 @@ abstract class ProviderSignInContract(leg: StorageLeg) extends ChatSuite {
     back = location.withQueryParam("code", id)
     done <- routes.send(Request[IO](Method.GET, Uri(path = back.path, query = back.query)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
       Header.Raw(CIString("Sec-Fetch-Site"), "cross-site"), Header.Raw(CIString("Cookie"), flow)))
-    _ = assertEquals(done.status, 303, s"callback: ${done.code}")
+    _ = assertEquals((done.status, done.bytes.length, done.header("Referrer-Policy")), (303, 0, Some("no-referrer")), s"callback: ${done.code}")
   } yield (done.header("Location"), cookie(done, Routes.Cookie))
   private def whoami(routes: Routes, cookie: String): IO[Reply] = routes.send(routes.request(Method.GET, "/api/v1/whoami", None, None)
     .putHeaders(Header.Raw(CIString("Cookie"), cookie), Header.Raw(CIString("Origin"), Accounts.Origin)))

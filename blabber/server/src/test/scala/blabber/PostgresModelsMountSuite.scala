@@ -24,6 +24,7 @@ import ponygirls.auth.{ImperativeRuntime, IndexingChoice, IndexingPolicy, Indexi
 import ponygirls.retrieval.*
 import ponygirls.retrieval.postgres.PostgresManifestLedger
 import ponygirls.runtime.{JdbcDatabase, JdbcPoolSizing, RuntimeFailure, UebaHttp}
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -117,7 +118,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
     /** The dashboard's request of the view: a `GET` with the session's cookie and `Accept`, and nothing else (no actor,
       * no origin, no version); `headers` are what a case adds or sends in the cookie's place. */
     def asked(method: Method, target: String, headers: (String, String)*): IO[Reply] =
-      routes.send(((("Host" -> Accounts.Host) +: ("Accept" -> "application/json") +: headers)).foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) =>
+      routes.send(((("Host" -> Accounts.Host) +: ("Accept" -> Ueba.MediaType) +: headers)).foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) =>
         request.putHeaders(Header.Raw(CIString(header._1), header._2))))
     def signedIn(session: Session, target: String): IO[Reply] = asked(Method.GET, target, "Cookie" -> session.cookie)
     def token(secret: String, target: String): IO[Reply] = asked(Method.GET, target, "Authorization" -> ("Bearer " + secret))
@@ -306,6 +307,8 @@ final class PostgresModelsMountSuite extends ChatSuite {
       _ <- server.routes.forget("alice")
       // A cookie of the session's name whose value no sign-in gave: alice's own, its last character another.
       forged = alice.cookie.init + (if (alice.cookie.last == 'A') 'B' else 'A')
+      old <- server.asked(Method.GET, Summary, "Cookie" -> alice.cookie, "Accept" -> "application/json")
+      _ = assertEquals((old.status, old.bytes.length, old.all("Set-Cookie"), old.all("Cache-Control")), (406, 0, Nil, NoStore))
       nobody <- List(Summary, Hour, ModelsPlane.Root + "/history/7d", "/api/models/other").traverse(server.signedOut(_).map(refusal))
       _ = assertEquals(nobody.distinct, List(Unauthorized))
       // Every kind of credential Blabber knows that is no live browser session, at the summary and at a history: what

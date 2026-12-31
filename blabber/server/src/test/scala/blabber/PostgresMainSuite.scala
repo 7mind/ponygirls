@@ -166,10 +166,9 @@ final class PostgresMainSuite extends munit.FunSuite {
 
   /** A request for `path` as nobody's browser sends it, or with `bearer` as its token: the status and the failure's code. */
   private def refused(port: Int, path: String, bearer: Option[String]): (Int, String) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", "application/json")
-    val answer = client.send(bearer.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
-    val json = io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
-    answer.statusCode -> api.Failure.codecJson.decode(baboon.runtime.shared.BaboonCodecContext.Default, json).fold(throw _, _.code)
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", Ueba.MediaType)
+    val answer = client.send(bearer.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+    answer.statusCode -> ChatHttp.modelsFailure(path, answer).code
   }
   /** What the lane's database holds of the models' readings, read while no server runs on it: the writers that
     * wrote, and for each series the sum of what the minutes hold of it. */

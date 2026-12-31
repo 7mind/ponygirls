@@ -8,6 +8,7 @@ import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import fs2.io.net.Network
 import java.net.Socket
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
 import org.http4s.{Header, Method}
 import org.http4s.ember.server.EmberServerBuilder
@@ -197,6 +198,10 @@ final class LiveSuite extends ChatSuite {
     val legacy = """{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":null,"head":null}"""
     val valid = ping("n")
     val bytes = Ueba.encode(api.LiveFrame.codecUeba, valid)
+    // The encoder itself refuses non-finite clocks. Change only clientTs in the encoded ping: a little-endian
+    // double followed by the three absent fields (serverTs, room, head).
+    def invalidClock(value: Double): Array[Byte] = ByteBuffer.wrap(bytes.clone()).order(ByteOrder.LITTLE_ENDIAN)
+      .putDouble(bytes.length - 3 - java.lang.Double.BYTES, value).array()
     for {
       _ <- closing(_.text(legacy), LiveHub.Unsupported)
       // A fragment is refused when it arrives, small as it is, without a final fragment; so is a lone continuation.
@@ -207,8 +212,9 @@ final class LiveSuite extends ChatSuite {
         bytes.updated(bytes.length - 1, 2.toByte)).traverse_(data => closing(_.send(RawFrame.Binary, data, fin = true), LiveHub.Invalid))
       _ <- List(valid.copy(kind = "pong"), valid.copy(nonce = None), ping(""), ping("\u0000"), ping("n\n"),
         ping("n" * (LiveSocket.MaxNonceChars + 1)), valid.copy(clientTs = None), valid.copy(room = Some("Not A Room")),
-        valid.copy(serverTs = Some(1.0)), valid.copy(head = Some(1)), ping("n", Double.NaN), ping("n", Double.PositiveInfinity),
-        ping("n", Double.NegativeInfinity)).traverse_(frame => closing(_.binary(frame), LiveHub.Invalid))
+        valid.copy(serverTs = Some(1.0)), valid.copy(head = Some(1))).traverse_(frame => closing(_.binary(frame), LiveHub.Invalid))
+      _ <- List(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).traverse_(value =>
+        closing(_.send(RawFrame.Binary, invalidClock(value), fin = true), LiveHub.Invalid))
       socket <- server.socket("alice")
       _ <- eventually("the sockets before are forgotten")(server.routes.hub.open.map(_ == 1))
       _ <- socket.send(RawFrame.Close, Array[Byte](3, -24), fin = true)
