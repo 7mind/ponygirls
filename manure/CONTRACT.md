@@ -9,6 +9,11 @@
 > decoded command, including an unsupported version; use the nil UUID when none was decoded. Normal forms,
 > navigation, range reads and downloads keep their own request formats. JSON text in editable values, CLI output,
 > MCP, stored hashes, receipts, pending uploads and their replay semantics are unchanged.
+>
+> Account and Models requests on the management host use the same `Accept` and UEBA replies, with the method,
+> path and HTTP status selecting the shared Baboon type. Account POST bodies are UEBA, including an `EmptyRequest`
+> value when an operation has no fields. The provider callback remains a browser navigation, not a structured
+> request. Neither plane is available on an artifact's content host.
 
 > **2026-11-03 unified-port amendment (implementation/acceptance in progress):**
 > The sole coordinated application API is Baboon `manure.api` 1.0.0 in

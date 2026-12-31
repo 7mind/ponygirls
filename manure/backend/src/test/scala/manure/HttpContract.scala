@@ -9,6 +9,7 @@ import ponygirls.wire.Ueba
 import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.retrieval.UnavailableReason
+import ponygirls.auth.http4s.{AccountFrames,AccountWire}
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,IndexingPolicy,PasswordHasher,Secrets,Totp}
 import com.comcast.ip4s.{Host,Port}
 import org.http4s.ember.server.EmberServerBuilder
@@ -26,6 +27,7 @@ import munit.FunSuite
 abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
+    if path.startsWith("/api/account/") || path.startsWith("/api/models/") then r = r.putHeaders(TestWire.accept)
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
     origin.foreach(v => r = r.putHeaders(Header.Raw(CIString("Origin"),v)))
     r
@@ -64,9 +66,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
     TestWire.post(request(Method.POST,"/api/current",token,origin),envelope(c))
   private def browserLogin(h: Http): IO[org.http4s.Response[IO]] = h.app.run(
-    request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
-      .withEntity("""{"login":"owner","password":"fixture-password"}""")
-      .putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+    TestWire.account(request(Method.POST,"/api/account/v1/login",None,Some(Api)),"""{"login":"owner","password":"fixture-password"}"""))
   private def browserCookie(h: Http): IO[String] = browserLogin(h).map { response =>
     assertEquals(response.status.code,200)
     response.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
@@ -92,7 +92,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     (stale,_,staleTransactions) <- c.run(account.putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     _ <- IO {
       assertEquals(read.status.code,200)
-      assertEquals(CurrentWire.parse(Exact.string(body)).hcursor.downField("user").get[String]("login").toOption,Some("owner"))
+      assertEquals(headerOf(read,"Content-Type"),Some(Ueba.MediaType))
+      assertEquals(AccountWire.decodeResponse("GET","/api/account/v1",read.status.code,body).toOption.get.hcursor.downField("user").get[String]("login").toOption,Some("owner"))
       assertEquals(read.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';')),List(cookie))
       // A bearer is looked up and then refused; nothing is looked up for two credentials or none.
       assertEquals((bearer.status.code,bearerTransactions),(401,1))
@@ -113,9 +114,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       held = original.withBodyStream(fs2.Stream.eval(bodyStarted.complete(()).void *> releaseBody.get).drain ++ original.body)
       response <- Resource.make(h.app.run(held).start)(running => releaseBody.complete(()).void *> running.cancel).use { running => for
         _ <- bodyStarted.get
-        logout <- h.app.run(request(Method.POST,"/api/account/v1/logout",None,Some("http://127.0.0.1:47329"))
-          .withEntity("{}").putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),
-            Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor(f.identity.userId))))
+        logout <- h.app.run(TestWire.account(request(Method.POST,"/api/account/v1/logout",None,Some(Api)),"{}")
+          .putHeaders(Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor(f.identity.userId))))
         _ <- IO(assertEquals(logout.status.code,200))
         _ <- releaseBody.complete(())
         response <- running.joinWithNever
@@ -153,6 +153,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     def check(path: String,status: Int): IO[Unit] = for
       cookie <- browserCookie(h)
       asked = request(Method.GET,path).putHeaders(Header.Raw(CIString("Cookie"),cookie))
+      boundary <- counted(f)
+      (legacy,empty,work) <- boundary.run(asked.putHeaders(Header.Raw(CIString("Accept"),"application/json")))
+      _ <- IO {
+        assertEquals((legacy.status.code,empty.length,work),(406,0,0))
+        assertEquals((headerOf(legacy,"Cache-Control"),cookiesSet(legacy)),(Some("no-store"),Vector.empty[String]))
+      }
       live <- h.app.run(asked)
       revoking <- counted(f,n => if n == 1 then accounts.logout(cookie.split("=",2)(1)) else IO.unit)
       (revoked,_,units) <- revoking.run(asked)
@@ -177,7 +183,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       denied <- h.app.run(chunk.putHeaders(Header.Raw(CIString("Origin"),"https://other.invalid")))
       missingPath <- h.app.run(chunk)
       logout = request(Method.POST,"/api/account/v1/logout",None,Some(origin)).withBodyStream(body).putHeaders(
-        Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("Content-Type"),"application/json"))
+        Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("Content-Type"),Ueba.MediaType))
       limited <- h.app.run(logout)
       read <- h.app.run(request(Method.GET,"/api/account/v1").putHeaders(Header.Raw(CIString("Cookie"),cookie)))
       consumed <- pulled.tryGet
@@ -192,17 +198,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     _ <- AccountFixture.accounts(f.metadata,f.auth).logout(cookie.split("=",2)(1))
     shell <- h.app.run(request(Method.GET,"/").putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     _ <- IO(assertEquals(shell.status.code,200))
-    relogin <- h.app.run(request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
-      .withEntity("""{"login":"owner","password":"fixture-password"}""").putHeaders(
-        Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie)))
+    relogin <- h.app.run(TestWire.account(request(Method.POST,"/api/account/v1/login",None,Some(Api)),
+      """{"login":"owner","password":"fixture-password"}""").putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     _ <- IO(assertEquals(relogin.status.code,200))
   yield () }}
   test("account mutations reject a stale settings actor before any token effect") { run { (f,h) => for
     cookie <- browserCookie(h)
-    response <- h.app.run(request(Method.POST,"/api/account/v1/tokens",None,Some("http://127.0.0.1:47329"))
-      .withEntity("""{"name":"stale-owner","scopes":["api"]}""").putHeaders(
-        Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie),
-        Header.Raw(CIString("X-Account-Actor"),"0"*64)))
+    response <- h.app.run(TestWire.account(request(Method.POST,"/api/account/v1/tokens",None,Some(Api)),
+      """{"name":"stale-owner","scopes":["api"]}""").putHeaders(Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("X-Account-Actor"),"0"*64)))
     _ <- IO(assertEquals(response.status.code,409))
     tokens <- AccountFixture.accounts(f.metadata,f.auth).read(cookie.split("=",2)(1))
     _ <- IO(assert(!tokens._2.exists(_.name == "stale-owner")))
@@ -211,30 +214,28 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val owner = f.config.users.find(_.id == f.identity.userId).get
     val h = app(f,c => c.copy(users=c.users :+ owner.copy(id="owner-B",tokens=Vector.empty,login=Some("owner-B"))))
     def account(method: Method,path: String,cookie: String,actors: Vector[String],body: String): Request[IO] =
-      val req = request(method,path,None,Some("http://127.0.0.1:47329")).withEntity(body)
-        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie))
+      val req = TestWire.account(request(method,path,None,Some(Api)),body).putHeaders(Header.Raw(CIString("Cookie"),cookie))
       req.withHeaders(org.http4s.Headers(req.headers.headers ++ actors.map(value => Header.Raw(CIString("X-Account-Actor"),value))))
     for
       cookieA <- browserCookie(h)
       settingsA <- h.app.run(account(Method.GET,"/api/account/v1",cookieA,Vector.empty,""))
-      actorA <- settingsA.as[String].map(text => CurrentWire.parse(text).hcursor.downField("user").get[String]("actor").toOption.get)
-      loginB <- h.app.run(request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
-        .withEntity("""{"login":"owner-B","password":"fixture-password"}""").putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+      actorA <- TestWire.readAccount(settingsA).map(_.hcursor.downField("user").get[String]("actor").toOption.get)
+      loginB <- h.app.run(TestWire.account(request(Method.POST,"/api/account/v1/login",None,Some(Api)),"""{"login":"owner-B","password":"fixture-password"}"""))
       cookieB = loginB.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
       actorB = ponygirls.auth.AccountJson.actor("owner-B")
       _ <- Vector((Vector(actorA),409),(Vector.empty,400),(Vector(actorB,actorB),400),(Vector("invalid"),400)).traverse_ { (actors,status) =>
         h.app.run(account(Method.POST,"/api/account/v1/tokens",cookieB,actors,"""{"name":"stale-settings","scopes":["api"]}""")).flatMap(r => IO(assertEquals(r.status.code,status)))
       }
       listed <- h.app.run(account(Method.GET,"/api/account/v1",cookieB,Vector.empty,""))
-      listing <- listed.as[String].map(CurrentWire.parse)
+      listing <- TestWire.readAccount(listed)
       _ <- IO(assertEquals(listing.hcursor.get[Vector[io.circe.Json]]("tokens").toOption.get,Vector.empty))
       issued <- h.app.run(account(Method.POST,"/api/account/v1/tokens",cookieB,Vector(actorB),"""{"name":"owner-B","scopes":["api"]}"""))
-      token <- issued.as[String].map(CurrentWire.parse)
+      token <- TestWire.readAccount(issued,Method.POST,"/tokens")
       id = token.hcursor.downField("token").get[String]("id").toOption.get
       revoked <- h.app.run(account(Method.POST,s"/api/account/v1/tokens/$id/revoke",cookieB,Vector(actorA),"{}"))
       logout <- h.app.run(account(Method.POST,"/api/account/v1/logout",cookieB,Vector(actorA),"{}"))
       intact <- h.app.run(account(Method.GET,"/api/account/v1",cookieB,Vector.empty,""))
-      intactBody <- intact.as[String].map(CurrentWire.parse)
+      intactBody <- TestWire.readAccount(intact)
       _ <- IO {
         assertEquals(revoked.status.code,409); assertEquals(logout.status.code,409); assertEquals(intact.status.code,200)
         assertEquals(intactBody.hcursor.downField("tokens").downArray.get[Boolean]("revoked").toOption,Some(false))
@@ -243,12 +244,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }}
   test("account HTTP login/settings/one-time token/revoke/logout share only browser session authority") { run { (f,h) =>
     def account(method: Method,path: String,cookie: String,body: String): Request[IO] =
-      request(method,path,None,Some("http://127.0.0.1:47329")).withEntity(body)
-        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie),
+      TestWire.account(request(method,path,None,Some(Api)),body)
+        .putHeaders(Header.Raw(CIString("Cookie"),cookie),
           Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor(f.identity.userId)))
     for
       login <- browserLogin(h)
-      loginBody <- login.as[String]
+      loginBody <- TestWire.readAccount(login,Method.POST,"/login").map(_.noSpaces)
       cookie <- IO {
         assertEquals(login.status.code,200)
         assert(!loginBody.contains(f.token)); assert(!loginBody.contains("fixture-password"))
@@ -257,14 +258,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         value.takeWhile(_ != ';')
       }
       settings <- h.app.run(account(Method.GET,"/api/account/v1",cookie,""))
-      settingsBody <- settings.as[String].map(CurrentWire.parse)
+      settingsBody <- TestWire.readAccount(settings)
       _ <- IO {
         assertEquals(settings.status.code,200)
         assertEquals(settingsBody.hcursor.downField("user").get[String]("id").toOption,Some(f.identity.userId))
         assertEquals(settingsBody.hcursor.downField("tokens").downArray.get[String]("source").toOption,Some("configured"))
       }
       issue <- h.app.run(account(Method.POST,"/api/account/v1/tokens",cookie,"""{"name":"terminal","scopes":["api"]}"""))
-      issued <- issue.as[String].map(CurrentWire.parse)
+      issued <- TestWire.readAccount(issue,Method.POST,"/tokens")
       secret = issued.hcursor.get[String]("secret").toOption.get
       id = issued.hcursor.downField("token").get[String]("id").toOption.get
       _ <- IO(assertEquals(issue.status.code,200))
@@ -281,7 +282,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       invalidScope <- h.app.run(account(Method.POST,"/api/account/v1/tokens",cookie,"""{"name":"terminal","scopes":["admin"]}"""))
       _ <- IO { assertEquals(immutable.status.code,403); assertEquals(unknown.status.code,404); assertEquals(invalidScope.status.code,403) }
       listed <- h.app.run(account(Method.GET,"/api/account/v1",cookie,""))
-      listedBody <- listed.as[String]
+      listedBody <- TestWire.readAccount(listed).map(_.noSpaces)
       _ <- IO { assert(!listedBody.contains(secret)); assert(listedBody.contains(id)) }
       revoke <- h.app.run(account(Method.POST,s"/api/account/v1/tokens/$id/revoke",cookie,"{}"))
       replay <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
@@ -306,25 +307,25 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
     def account(method: Method,path: String,body: Option[String],cookie: Option[String],owner: Option[String]): Request[IO] =
       val base = request(method,"/api/account/v1" + path,None,Some(origin))
-      val withBody = body.fold(base)(b => base.withEntity(b).putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+      val withBody = body.fold(base)(b => TestWire.account(base,b))
       withBody.putHeaders((cookie.map(v => Header.Raw(CIString("Cookie"),v)) ++ owner.map(id => Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))).toSeq.map(Header.ToRaw.rawToRaw)*)
     def setCookie(response: org.http4s.Response[IO]): Option[String] =
       response.headers.headers.find(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';'))
     val login = account(Method.POST,"/login",Some("""{"login":"alice","password":"synthetic alice password"}"""),None,None)
     for
       signup <- h.app.run(account(Method.POST,"/signup",Some(s"""{"username":"alice","email":"alice@example.test","password":"synthetic alice password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}"""),None,None))
-      signupBody <- signup.as[String]
+      signupBody <- TestWire.readAccount(signup,Method.POST,"/signup").map(_.noSpaces)
       pending <- h.app.run(login)
-      pendingBody <- pending.as[String]
+      pendingBody <- TestWire.readAccount(pending,Method.POST,"/login")
       _ <- IO {
         assertEquals((signup.status.code,signupBody,setCookie(signup)),(202,"""{"status":"pending"}""",None))
-        assertEquals((pending.status.code,CurrentWire.parse(pendingBody).hcursor.downField("error").get[String]("code").toOption),(403,Some("pending-approval")))
+        assertEquals((pending.status.code,pendingBody.hcursor.downField("error").get[String]("code").toOption),(403,Some("pending-approval")))
       }
       adminLogin <- h.app.run(account(Method.POST,"/login",Some("""{"login":"loginonly","password":"fixture-password"}"""),None,None))
       approved <- h.app.run(account(Method.POST,"/admin/users/alice/approve",Some("{}"),setCookie(adminLogin),Some("loginonly")))
       signedIn <- h.app.run(login)
       cookie = setCookie(signedIn).get
-      profile <- h.app.run(account(Method.GET,"/profile",None,Some(cookie),None)).flatMap(_.as[String]).map(CurrentWire.parse(_).hcursor)
+      profile <- h.app.run(account(Method.GET,"/profile",None,Some(cookie),None)).flatMap(TestWire.readAccount(_,Method.GET,"/profile")).map(_.hcursor)
       // PostgreSQL's own rows: its sessions are kept under the bounded owner key, never the public id.
       owners <- f.database.traverse(_.transaction(c => Jdbc.rows(c,"SELECT owner FROM ponygirls_account_sessions")(_.getString(1))))
       initialized <- f.artifacts.init(f.identity,InitUpload("imperative needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
@@ -343,16 +344,19 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       }
     yield ()
   }}
-  test("account boundary rejects wrong origins, duplicate credentials, oversized/ambiguous JSON and content contexts") { run { (f,h) =>
-    def login(body: String): Request[IO] = request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
-      .withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+  test("account boundary rejects wrong origins, duplicate credentials, oversized, malformed or legacy bodies and content contexts") { run { (f,h) =>
+    val path = "/api/account/v1/login"
+    def login(body: String): Request[IO] = TestWire.account(request(Method.POST,path,None,Some(Api)),body)
+    val valid = AccountWire.encodeRequest("POST",path,CurrentWire.parse("""{"login":"owner","password":"fixture-password"}"""))
     for
       cookie <- browserCookie(h)
       _ <- Vector(
         (request(Method.GET,"/api/account/v1?x=secret"),400),
         (request(Method.GET,"/api/account/v1?"),400),
         (request(Method.GET,"/api/account/v1",None,Some("http://attacker.test")),403),
-        (request(Method.POST,"/api/account/v1/login").withEntity("{}"),403),
+        (TestWire.post(request(Method.POST,path),valid),403),
+        (TestWire.post(request(Method.POST,path,None,Some(Api)),valid.dropRight(1)),400),
+        (TestWire.post(request(Method.POST,path,None,Some(Api)),valid :+ 0.toByte),400),
         (request(Method.GET,"/api/account/v1",Some(f.token)).putHeaders(Header.Raw(CIString("Cookie"),cookie)),400),
         (request(Method.GET,"/api/account/v1").putHeaders(Header.Raw(CIString("Cookie"),cookie+"; "+cookie)),400),
         (login("""{"login":"owner","password":"fixture-password","password":"secret"}"""),400),
@@ -361,17 +365,17 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         (login("x"*16385),413),
         (login("["*9+"0"+"]"*9),400),
         (login("""{"login":"owner","password":"secret"}"""),401)
-      ).traverse_ { (req,status) => h.app.run(req).flatMap { response => response.as[String].map { text =>
-        assertEquals(response.status.code,status); assert(!text.contains("secret")); assert(!text.contains("fixture-password"))
-        assert(CurrentWire.parse(text).hcursor.downField("error").get[String]("code").isRight)
+      ).traverse_ { (req,status) => h.app.run(req).flatMap { response => AccountFrames.result(req,response).map { value =>
+        assertEquals(response.status.code,status); assert(!value.noSpaces.contains("secret")); assert(!value.noSpaces.contains("fixture-password"))
+        assert(value.hcursor.downField("error").get[String]("code").isRight)
       }}}
       repeated = request(Method.GET,"/api/account/v1")
       duplicateHeader <- h.app.run(repeated.withHeaders(repeated.headers ++ org.http4s.Headers(
         Header.Raw(CIString("Authorization"),"Bearer "+f.token),Header.Raw(CIString("Authorization"),"Bearer "+f.token))))
       _ <- IO(assertEquals(duplicateHeader.status.code,400))
-      mounted <- h.app.run(request(Method.POST,"/view/"+("a"*32)+"/api/account/v1/login").withEntity("{}"))
+      mounted <- h.app.run(TestWire.post(request(Method.POST,"/view/"+("a"*32)+path),valid))
       subdomain <- app(f,_.copy(contentMode="subdomain",contentSuffix="localhost")).app.run(
-        login("{}").putHeaders(Header.Raw(CIString("Host"),("a"*32)+".localhost:47329")))
+        TestWire.post(request(Method.POST,path,None,Some(Api)),valid).putHeaders(Header.Raw(CIString("Host"),("a"*32)+".localhost:47329")))
       _ <- IO { assertEquals(mounted.status.code,404); assertEquals(subdomain.status.code,404) }
     yield ()
   }}
@@ -383,26 +387,26 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       indexingPolicy=IndexingPolicy(true,false,true))
     val h = app(f,adjust,PasswordHasher.Pbkdf2)
     def post(path: String,cookie: String,actor: String,data: String): Request[IO] =
-      request(Method.POST,root+path,None,Some(origin)).withEntity(data).putHeaders(
-        Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(actor)))
+      val body = AccountWire.encodeRequest("POST",root+path,CurrentWire.parse(data))
+      TestWire.post(request(Method.POST,root+path,None,Some(origin)),body).putHeaders(
+        Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(actor)))
     def get(path: String,cookie: String): Request[IO] = request(Method.GET,root+path).putHeaders(Header.Raw(CIString("Cookie"),cookie))
     def adminBody(target: String,choice: String,password: String): String = io.circe.Json.obj(
       "userId" -> io.circe.Json.fromString(target),"override" -> io.circe.Json.fromString(choice),"currentPassword" -> io.circe.Json.fromString(password)).noSpaces
-    def send(req: Request[IO],expected: Int): IO[io.circe.Json] = h.app.run(req).flatMap { res => res.as[String].map { text =>
-      assertEquals(res.status.code,expected,clue(text))
+    def send(req: Request[IO],expected: Int): IO[io.circe.Json] = h.app.run(req).flatMap { res => AccountFrames.result(req,res).map { value =>
+      assertEquals(res.status.code,expected)
       assertEquals(res.headers.get(CIString("Cache-Control")).map(_.head.value),Some("no-store"))
       assert(res.headers.get(CIString("Set-Cookie")).isEmpty)
-      CurrentWire.parse(text)
+      value
     }}
     for
       cookie <- browserCookie(h)
-      admin <- h.app.run(request(Method.POST,root+"/login",None,Some(origin)).withEntity("""{"login":"loginonly","password":"fixture-password"}""")
-        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
+      admin <- h.app.run(TestWire.account(request(Method.POST,root+"/login",None,Some(origin)),"""{"login":"loginonly","password":"fixture-password"}"""))
       adminCookie = admin.headers.get(CIString("Set-Cookie")).get.head.value.takeWhile(_ != ';')
       _ <- send(get("/admin/indexing",cookie),403)
       _ <- send(get("/admin/users",adminCookie),404)
       _ <- send(request(Method.GET,root+"/indexing",Some(f.token)),400)
-      _ <- send(get("/indexing",cookie).withEntity("{}").putHeaders(Header.Raw(CIString("Content-Type"),"application/json")),400)
+      _ <- send(TestWire.post(get("/indexing",cookie),AccountWire.encodeRequest("POST",root+"/logout",io.circe.Json.obj())),400)
       _ <- send(post("/indexing",cookie,"loginonly","""{"choice":"disabled"}"""),409)
       off <- send(post("/indexing",cookie,owner,"""{"choice":"disabled"}"""),200)
       _ <- IO(assertEquals((off.hcursor.get[String]("userId"),off.hcursor.get[Boolean]("enabled")),(Right(owner),Right(false))))
@@ -770,9 +774,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     probe = command(wire.Command.Version(),None)
     held <- listener.run(probe)
     account <- listener.run(request(Method.GET,"/api/account/v1").putHeaders(TestWire.accept))
-    accountError <- account.as[String].map(CurrentWire.parse)
+    accountError <- TestWire.readAccount(account)
     models <- listener.run(request(Method.GET,"/api/models/v1").putHeaders(TestWire.accept))
-    modelError <- models.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+    modelError <- TestWire.readModels(models,"/api/models/v1").map(CurrentWire.decode(wire.ServerEnvelope.codecJson,_))
     commandBusy <- listener.run(probe)
     error <- TestWire.answer(commandBusy)
     _ <- held.body.compile.drain
@@ -2951,7 +2955,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         named(name,((response.status.code,failureCode(body),headerOf(response,"Location"),cookiesSet(response).map(unvalued)),units))))
       _ <- IO(assertEquals(refusals,asked.map((name,_) => named(name,(NoWorker,0))),mode))
       (plane,body,units) <- c.run(forWorker(withCookie(request(Method.GET,"/api/account/v1"),session)))
-      _ <- IO(assertEquals((plane.status.code,CurrentWire.parse(Exact.string(body)).hcursor.downField("error").get[String]("code").toOption,cookiesSet(plane).map(unvalued),units),
+      denied <- IO.fromEither(AccountWire.decodeResponse("GET","/api/account/v1",plane.status.code,body))
+      _ <- IO(assertEquals((plane.status.code,denied.hcursor.downField("error").get[String]("code").toOption,cookiesSet(plane).map(unvalued),units),
         (403,Option("forbidden"),Vector.empty[String],0),mode))
       // Without the field the session is read and renewed.
       (renewed,_,read) <- c.run(withCookie(whoami(None),session))

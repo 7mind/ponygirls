@@ -28,9 +28,8 @@ abstract class RequestPolicyContract(repo: Repo.AxisChoiceDef) extends BackendSp
   "cancelling an admitted sign-in during its body spends the slot but does not replace the previous session" in {
     (server: Resource[IO,Http],fixture: CatsFixture) => fixture.run(server.use { http =>
       val host = Header.Raw(CIString("Host"),RequestPolicyFixture.authority)
-      val login = Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login"))
-        .withEntity("""{"login":"owner","password":"fixture-password"}""")
-        .putHeaders(host,Header.Raw(CIString("Origin"),RequestPolicyFixture.origin),Header.Raw(CIString("Content-Type"),"application/json"))
+      val login = TestWire.account(Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")),
+        """{"login":"owner","password":"fixture-password"}""").putHeaders(host,Header.Raw(CIString("Origin"),RequestPolicyFixture.origin))
       for
         first <- http.app.run(login)
         cookie = first.headers.headers.find(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';')).getOrElse(fail("no session"))
@@ -39,7 +38,7 @@ abstract class RequestPolicyContract(repo: Repo.AxisChoiceDef) extends BackendSp
         hold = fs2.Stream.eval(entered.complete(()) *> IO.never[Unit]).drain
         _ <- http.app.run(login.putHeaders(session).withBodyStream(hold)).background.use(_ => entered.get)
         denied <- http.app.run(login.putHeaders(session))
-        account <- http.app.run(Request[IO](Method.GET,Uri.unsafeFromString("/api/account/v1")).putHeaders(host,session))
+        account <- http.app.run(Request[IO](Method.GET,Uri.unsafeFromString("/api/account/v1")).putHeaders(host,session,TestWire.accept))
         _ <- IO {
           assertEquals((first.status.code,denied.status.code,account.status.code),(200,429,200))
           assert(!denied.headers.headers.exists(_.name == CIString("Set-Cookie")))
