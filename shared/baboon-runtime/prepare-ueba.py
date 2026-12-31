@@ -48,6 +48,9 @@ def prepare(root: Path) -> None:
         const slice = this.buf.slice(this.pos, this.pos + length);''')
     text = replace_once(text, 'length |= (byteRead & 0x7F) << shift;', '''if ((shift === 28 && byteRead > 7) || (shift > 0 && byteRead === 0)) throw new BaboonDecoderFailure("invalid UEBA length");
             length |= (byteRead & 0x7F) << shift;''')
+    text = replace_once(text, 'return reader.readF64();', '''const value = reader.readF64();
+        if (!Number.isFinite(value)) throw new BaboonDecoderFailure("invalid UEBA F64");
+        return value;''')
     text = replace_once(text, 'return reader.readByte() !== 0;', '''const flag = reader.readByte();
         if (flag > 1) throw new BaboonDecoderFailure("invalid UEBA flag");
         return flag === 1;

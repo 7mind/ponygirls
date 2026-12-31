@@ -7,6 +7,8 @@
 // no third-party code is vendored. Mask selection reproduces libqrencode 4.1.1 so that the output is
 // bit-identical to `qrencode -8 -l M`, the independent reference used by the tests.
 
+import { ACCOUNT_RESPONSE_LIMIT, UEBA_MEDIA_TYPE, decodeAccountResponse, encodeAccountRequest } from './account-ueba.js';
+
 export const ACCOUNT_API_PATH = '/api/account/v1';
 export const ACCOUNT_REQUEST_TIMEOUT_MS = 15_000;
 export const ENROLLMENT_FRAGMENT_PREFIX = '#account-enroll=';
@@ -20,7 +22,7 @@ export const TOTP_PARAMETERS = Object.freeze({ algorithm: 'SHA1', digits: 6, per
 // Sec-Fetch-Site (plain-HTTP origins), because a cross-origin page cannot add it without a CORS preflight.
 // `X-Account-Scopes: all` asks for every account scope by name (Chronicle's OperateJobs); a service without such
 // scopes ignores it.
-export const ACCOUNT_REQUEST_HEADERS = Object.freeze({ Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' });
+export const ACCOUNT_REQUEST_HEADERS = Object.freeze({ Accept: UEBA_MEDIA_TYPE, 'X-Account-Request': '1', 'X-Account-Scopes': 'all' });
 
 const ACTOR_HEADER = 'X-Account-Actor';
 const RETRY_AFTER_HEADER = 'Retry-After';
@@ -125,13 +127,50 @@ function parseRetryAfter(response) {
   const raw = response.headers.get(RETRY_AFTER_HEADER);
   return raw !== null && /^[0-9]{1,9}$/.test(raw) ? Number(raw) : null;
 }
-async function apiError(response) {
-  let code = null;
-  try {
-    const body = await response.json();
-    if (isObject(body) && isObject(body.error) && isNonEmptyText(body.error.code)) code = body.error.code;
-  } catch { /* an unreadable body leaves the code unknown */ }
-  return new AccountApiError(response.status, code, parseRetryAfter(response));
+// Bound the decoded bytes as they arrive, even with no Content-Length or a compressed response.
+async function readFrame(response) {
+  const reader = response.body.getReader();
+  const chunks = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > ACCOUNT_RESPONSE_LIMIT) {
+      await reader.cancel();
+      throw new AccountResponseError();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
+// The token coordinator and the account client use exactly the same transport. A proxy error
+// (including a JSON 401 or 404) is not evidence that the account has been lost or disabled.
+export async function accountRequest(fetch, method, path, body, actor, signal) {
+  const url = ACCOUNT_API_PATH + path;
+  const options = { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { ...ACCOUNT_REQUEST_HEADERS } };
+  if (body !== null) {
+    options.headers['Content-Type'] = UEBA_MEDIA_TYPE;
+    options.body = encodeAccountRequest(method, url, body);
+  }
+  if (actor !== null) options.headers[ACTOR_HEADER] = actor;
+  const response = await fetch(url, options);
+  if (response.headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE) {
+    await response.body?.cancel();
+    throw new AccountResponseError();
+  }
+  let data;
+  try { data = decodeAccountResponse(method, url, response.status, await readFrame(response)); }
+  catch { throw new AccountResponseError(); }
+  if (!response.ok) {
+    if (!isNonEmptyText(data.error.code)) throw new AccountResponseError();
+    throw new AccountApiError(response.status, data.error.code, parseRetryAfter(response));
+  }
+  return { data, status: response.status };
 }
 
 // `signal` is an AbortSignal (or null) that cancels every request of this client; each request also times out.
@@ -139,14 +178,8 @@ export function createAccountClient({ fetch, requestTimeoutMs, signal }) {
   async function request(method, path, body, actor, validate) {
     const signals = [AbortSignal.timeout(requestTimeoutMs)];
     if (signal !== null) signals.push(signal);
-    const options = { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.any(signals), headers: { ...ACCOUNT_REQUEST_HEADERS } };
-    if (body !== null) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
-    if (actor !== null) options.headers[ACTOR_HEADER] = actor;
-    const response = await fetch(ACCOUNT_API_PATH + path, options);
-    if (!response.ok) throw await apiError(response);
-    let data;
-    try { data = await response.json(); } catch { throw new AccountResponseError(); }
-    if (!validate(data, response.status)) throw new AccountResponseError();
+    const { data, status } = await accountRequest(fetch, method, path, body, actor, AbortSignal.any(signals));
+    if (!validate(data, status)) throw new AccountResponseError();
     return data;
   }
   const get = (path, validate) => request('GET', path, null, null, validate);

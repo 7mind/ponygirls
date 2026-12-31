@@ -5,11 +5,11 @@
 let
   accountWeb = lib.fileset.toSource {
     root = ../../../shared/account-web;
-    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
+    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account-ueba.js ../../../shared/account-web/account.css ];
   };
   modelsWeb = lib.fileset.toSource {
     root = ../../../shared/models-web;
-    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models-ueba.js ../../../shared/models-web/models.css ];
   };
   uiWeb = callPackage ../ui-web.nix { };
 in buildNpmPackage {

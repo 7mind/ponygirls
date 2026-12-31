@@ -148,7 +148,7 @@ let
   otherStores = lib.genAttrs [ "chronicle" "manure" ] (name:
     let service = config.smind.services.${name} or null;
     in if service == null || !(service.enable or false) then null else service.database.readinessUnit or null);
-  backendLocation = {
+  backendLocation = unavailable: {
     proxyPass = "http://${cfg.listenAddress}:${toString cfg.port}";
     proxyWebsockets = true;
     extraConfig = ''
@@ -160,7 +160,7 @@ let
       proxy_buffering off;
       client_max_body_size 2m;
       proxy_intercept_errors on;
-      error_page 502 504 =503 @haystack_unavailable;
+      error_page 502 504 =503 ${unavailable};
     '';
   };
 in
@@ -439,9 +439,17 @@ in
               add_header X-Content-Type-Options "nosniff" always;
             '';
           };
-          locations."/api/" = backendLocation;
-          locations."/mcp" = backendLocation;
+          locations."/api/" = backendLocation "@haystack_unavailable";
+          locations."/mcp" = backendLocation "@haystack_mcp_unavailable";
           locations."@haystack_unavailable".extraConfig = ''
+            types { }
+            default_type application/octet-stream;
+            add_header Cache-Control "no-store" always;
+            add_header Referrer-Policy "no-referrer" always;
+            # The error_page fixes 503; only its body comes from return.
+            return 200 "";
+          '';
+          locations."@haystack_mcp_unavailable".extraConfig = ''
             default_type application/json;
             add_header Cache-Control "no-store" always;
             add_header Referrer-Policy "no-referrer" always;

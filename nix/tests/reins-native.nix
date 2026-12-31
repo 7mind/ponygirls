@@ -42,6 +42,8 @@ in pkgs.runCommand "reins-native" {
   cp ${uiWeb}/overlay-menu.d.ts ui/overlay-menu.d.ts
   ln -s ${pkgs.playwright-driver} web/node_modules/playwright-core
   tsc -p web/tsconfig.test.json
+  mkdir -p web/.cache/test/account
+  cp ${../../shared/account-web/account-ueba.js} web/.cache/test/account/account-ueba.js
   status=0
   node --test --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter=junit --test-reporter-destination="$out/reports/native.xml" \

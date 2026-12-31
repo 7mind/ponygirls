@@ -15,8 +15,8 @@ lib.fileset.toSource {
     ../../../shared/ui-web/overlay-menu.js ../../../shared/ui-web/overlay-menu.d.ts
     ../../../shared/ui-web/react
     ../../../shared/ui-web/fonts ../../../shared/ui-web/tests/census.mjs
-    ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css
-    ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css
+    ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account-ueba.js ../../../shared/account-web/account.css
+    ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models-ueba.js ../../../shared/models-web/models.css
     ../../../shared/models-web/tests/e2e/view.mjs ../../../shared/model-http/src/test/resources/models-answer-examples.json
     ../../../scripts/junit-gate.py
     # The Pi client's settings contract, which view 0k's example is checked against.
