@@ -2135,8 +2135,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   units of work after the installing one: at a start before the listener is bound, and before a reload is published
   when its `accounts.enabled` or the identities it assigns are not those last reconciled. An application is deleted,
   and so is an account of an assigned identity that holds nothing; any other is disabled, loses the administrator
-  role, its sessions and its tokens, and stays as a disabled row under its name. Whether an account that was signed
-  in to holds nothing is also asked of the storage's retained names (`BlabberStorage.accounts`): one that a room, a
+  role, its sessions and its tokens, and stays as a disabled row under its name. Whether an account holds nothing
+  is also asked of the storage's retained names (`BlabberStorage.accounts`), whether or not anybody signed in to it,
+  and of its indexing preference: one that has a preference of its own or an administrator's, or that a room, a
   participant, a message or a recipient names is never deleted, and a message names also the owner of each handle
   among the outlooks its post reported, which may outlast that owner's participant. The live sockets of an account
   so ended close with 4401 ("What the hub is told").
