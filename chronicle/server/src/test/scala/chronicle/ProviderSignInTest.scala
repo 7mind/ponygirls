@@ -105,6 +105,8 @@ abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSu
   private val persons=List("alice","bob","carol")
   private def code(person: String): String = s"code-of-$person"
   private def subject(person: String): String = s"subject-of-$person"
+  /** Another person of `corp`, who reports bob's name and whose identity no configuration assigns. */
+  private val namesake=person("code-of-another-bob","subject-of-another-bob","bob")
   /** A process on a store, and the events that the writer of its start was given, in their order. */
   private final class Started(val auth: Auth,val ended: Vector[AccountEvent])
   /** A start of a process that declares `declared`, as `Main` makes one before it listens: the archive's start, then
@@ -132,7 +134,7 @@ abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSu
         val own=switchedOn(s.config)
         def declaring(identities: String => Vector[UserIdentityConfig]): Config = SignInFixtures.withSignIn(
           own.copy(users=own.users++persons.map(person => UserConfig(person,person,own.users.head.passwordHashFile,true,false,identities(person)))),
-          Vector(provider("corp",persons.map(person => SignInFixtures.person(code(person),subject(person),person))*)),Vector(everyone("corp","review")))
+          Vector(provider("corp",(persons.map(person => SignInFixtures.person(code(person),subject(person),person)):+namesake)*)),Vector(everyone("corp","review")))
         val before=started(s,declaring(_ => Vector.empty),registry,clock)
         assertEquals(before.ended,Vector.empty,"a start without an assigned identity")
         val applied=persons.map(person => SignInFixtures.signIn(before.auth,"corp",code(person)))
@@ -178,7 +180,7 @@ abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSu
   }
   // Chronicle retains every name that was active (ChronicleSessions.retained): of an account that was active, only
   // one that its identity's row shows nobody signed in to is deleted, whatever it holds.
-  on(StorePart.Accounts)("the projection row of an account that a start deleted and of one that it superseded is disabled and stays, its name retained, and the next start enables neither and ends nothing more; an approved account that nobody signed in to is deleted, and one that was signed in to is kept, disabled, also when it holds nothing any more, and no administrator deletes it") {
+  on(StorePart.Accounts)("the projection row of an account that a start deleted and of one that it superseded is disabled and stays, its name retained, and the next start enables neither and ends nothing more; an approved account that nobody signed in to is deleted, and one that was signed in to is kept, disabled, also when it holds nothing any more, and no administrator deletes it; the name of the deleted account is given to no other person") {
     assigned((_,auth,session) => auth.logout(auth.browser(session))) { (s,start,_,_) =>
       def rows: List[Option[Boolean]] = List("alice-2","bob-2","carol-2").map(account => s.queue.owners.get(account).map(_.enabled))
       assertEquals(rows,List(None,Some(true),Some(true)),"before the start: an application has no projection row")
@@ -192,6 +194,9 @@ abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSu
       val listed=dispatcher.request("GET","/admin/users",None,Some(administrator),None).body.hcursor.downField("users").values.toVector.flatten.map(_.hcursor)
       assertEquals(listed.filter(_.get[String]("id").contains("carol-2")).map(_.get[Boolean]("deletable").toOption),Vector(Some(false)))
       assertEquals(dispatcher.request("POST","/admin/users/carol-2/delete",Some(Json.obj()),Some(administrator),Some("a")).status,403)
+      // The name of the deleted account is given to nobody else: another person of that reported name gets the next.
+      val another=SignInFixtures.signIn(process.auth,"corp","code-of-another-bob")
+      assertEquals((SignInFixtures.outcome(another),SignInFixtures.user(another)),("pending",Some("bob-3")))
       assertEquals(start().ended,Vector.empty,"the next start")
       assertEquals(rows,List(None,Some(false),Some(false)),"after the next start")
     }
