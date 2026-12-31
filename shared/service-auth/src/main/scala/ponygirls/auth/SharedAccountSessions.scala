@@ -49,6 +49,10 @@ final class SharedAccountSessions(c: Connection, ownerKey: String => String, dir
   def revokeTokens(userId: String): Unit = sql.revokeTokens(c, ownerKey(userId))
   def activated(user: AccountUser): Unit = ()
   def updated(user: AccountUser): Unit = ()
+  /** One statement: a row of the sessions' or of the tokens' table under the owner's key. */
+  override def holds(userId: String): Boolean = query(c,
+    "SELECT EXISTS(SELECT 1 FROM ponygirls_account_sessions WHERE owner=?) OR EXISTS(SELECT 1 FROM ponygirls_account_tokens WHERE owner=?)",
+    text(ownerKey(userId)), text(ownerKey(userId)))(_.getBoolean(1)).head
   /** A fingerprint row, live or tombstoned, under the name's owner key or, ASCII case-insensitively, under the name itself. */
   def retained(username: String): Boolean = query(c,
     "SELECT EXISTS(SELECT 1 FROM ponygirls_account_users WHERE id=? OR translate(id,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=?)",
@@ -87,4 +91,5 @@ private[auth] final class RecordingSessions(shared: AccountSessions, establishin
   def activated(user: AccountUser): Unit = { shared.activated(user); record.changed(user.id) }
   def updated(user: AccountUser): Unit = { shared.updated(user); record.changed(user.id) }
   override def adminChanged(userId: String): Unit = { shared.adminChanged(userId); record.changed(userId) }
+  override def holds(userId: String): Boolean = shared.holds(userId)
 }

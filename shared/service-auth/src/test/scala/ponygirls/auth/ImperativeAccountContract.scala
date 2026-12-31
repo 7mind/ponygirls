@@ -38,12 +38,15 @@ private[auth] trait ImperativeBackend {
   * a service passes calls on to, and the imperative core over the sessions it is given. */
 private[auth] trait LibraryParts {
   def sessions(directory: () => Vector[AccountUser]): AccountSessions
+  /** `sessions`, for a service whose rows are kept under owner keys of its own. */
+  def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions
   def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts
 }
 
 private[auth] object LibraryParts {
   def over(store: => AccountStore): LibraryParts = new LibraryParts {
     def sessions(directory: () => Vector[AccountUser]): AccountSessions = store.sessions(directory)
+    def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions = store.sessions(directory, ownerKey)
     def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
       store.imperativeOver(settings, declared, sessions, history, derived, clock)
   }
@@ -161,6 +164,7 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       inner.updated(user)
     }
     override def adminChanged(userId: String): Unit = inner.adminChanged(userId)
+    override def holds(userId: String): Boolean = inner.holds(userId)
   }
 
   private final class Scope(val core: ImperativeAccounts, shared: Accounts, val users: ImperativeUserRepository, val rows: AccountRepository) {
@@ -1008,6 +1012,33 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       assertEquals(held, Vector("bob" -> AccountStatus.Disabled, "carol" -> AccountStatus.Pending))
       write(_.removeUser("bob"))
       assertEquals(held, Vector("carol" -> AccountStatus.Pending))
+    }}
+  }
+
+  // Of the library's own sessions, which only a store's public parts give.
+  if (sessions == SessionSource.Library) "26 the library's sessions hold an owner's session, one past its end too, and its token, issued or managed by configuration, revoked or not; an owner without either holds nothing; under a service's owner keys the key is what is asked" in { (fixture: ImperativeFixture) =>
+    withinCase { fixture.withBackend { backend =>
+      val parts = fixture.library.getOrElse(fail("the fixture gives no public parts of its store"))
+      val keyed: String => String = id => s"key-of-$id"
+      def holds(owner: String): Boolean = backend.transaction((_, _) => parts.sessions(() => Vector.empty).holds(owner))
+      def holdsKeyed(owner: String): Boolean = backend.transaction((_, _) => parts.sessions(() => Vector.empty, keyed).holds(owner))
+      def session(owner: String, end: Option[Instant]): StoredSession =
+        StoredSession(s"session-of-$owner", owner, Secrets.digest(s"synthetic session of $owner"), Secrets.digest("synthetic password hash"), end)
+      def token(owner: String, revoked: Boolean, managed: Boolean): StoredToken =
+        StoredToken(s"token-of-$owner", owner, Secrets.digest(s"synthetic token of $owner"), "Contract client", start, revoked, Vector("api"), managed)
+      backend.transaction { (_, rows) =>
+        rows.insertSession(session("anna", None))
+        rows.insertSession(session("bea", Some(Instant.EPOCH)))
+        rows.insertToken(token("cleo", revoked = false, managed = false))
+        rows.insertToken(token("dina", revoked = true, managed = false))
+        rows.insertToken(token("edda", revoked = false, managed = true))
+        rows.insertSession(session(keyed("fenja"), None))
+        rows.insertToken(token(keyed("gail"), revoked = true, managed = false))
+      }
+      assertEquals(Vector("anna", "bea", "cleo", "dina", "edda").map(holds), Vector.fill(5)(true))
+      assertEquals(Vector("fenja", "gail", "hana").map(holds), Vector.fill(3)(false))
+      assertEquals(Vector("fenja", "gail").map(holdsKeyed), Vector(true, true))
+      assertEquals(Vector("anna", "cleo", keyed("fenja")).map(holdsKeyed), Vector.fill(3)(false))
     }}
   }
 }

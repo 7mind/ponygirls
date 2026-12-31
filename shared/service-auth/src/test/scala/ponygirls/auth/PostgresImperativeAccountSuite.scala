@@ -27,6 +27,7 @@ abstract class PostgresImperativeContract(sessions: SessionSource.AxisChoiceDef)
 private[auth] final class PostgresLibraryFixture(database: PostgresImperativeConnection) extends PostgresImperativeFixture(database) {
   override def library: Option[LibraryParts] = Some(new LibraryParts {
     def sessions(directory: () => Vector[AccountUser]): AccountSessions = new SharedAccountSessions(database.connection(), identity, directory)
+    def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions = new SharedAccountSessions(database.connection(), ownerKey, directory)
     def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: java.time.Clock): ImperativeAccounts =
       ImperativeAccountSql.accounts(database.connection(), settings, declared, sessions, history, derived, clock)
   })

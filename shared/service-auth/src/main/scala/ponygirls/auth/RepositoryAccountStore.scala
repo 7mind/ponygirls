@@ -81,6 +81,10 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     def revokeTokens(userId: String): Unit = accounts.revokeTokens(ownerKey(userId))
     def activated(user: AccountUser): Unit = ()
     def updated(user: AccountUser): Unit = ()
+    override def holds(userId: String): Boolean = {
+      val key = ownerKey(userId)
+      rows.ownerSessions(key).nonEmpty || rows.tokens(key).nonEmpty
+    }
     /** A fingerprint row, live or tombstoned, under the name's owner key or whose id, lower-cased in ASCII only,
       * equals the name: the comparison `SharedAccountSessions.retained` makes in SQL. */
     def retained(username: String): Boolean = {

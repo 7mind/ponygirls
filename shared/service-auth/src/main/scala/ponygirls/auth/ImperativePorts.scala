@@ -95,6 +95,10 @@ trait AccountSessions {
   def updated(user: AccountUser): Unit
   /** The administrator flag of an imperative user changed. A notification hook; nothing by default. */
   def adminChanged(userId: String): Unit = ()
+  /** Whether the store holds a session or a token of the owner: a session, live or past its end; a token, issued or
+    * managed by configuration, revoked or not. Sessions that state nothing of it answer that it does: no account of
+    * theirs is found unused, so none is deleted, only disabled. */
+  def holds(userId: String): Boolean = true
 }
 
 /** Whether the service retains a historical identity under this (ASCII-lower-cased) name: design §4.1.3 rule 3. */
