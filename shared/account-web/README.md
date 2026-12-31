@@ -5,8 +5,16 @@
 layer over the DOM-free client `account-client.js` (behaviour: accounts design
 §4.9, §5.1, §12). `account.css` styles them with the host's `tokens.css` and
 `components.css` only; it has no palette, font, unit system or literal colour of
-its own. Both files and `account-client.js` are served next to each other
-(`account.js` imports `./account-client.js`).
+its own. Serve these files next to `account-ueba.js`: `account.js` imports
+`./account-client.js`, which imports `./account-ueba.js`.
+
+The account client requires compact Baboon UEBA for both successes and errors
+(`application/x-baboon-ueba`). It does not interpret JSON or a gateway status as
+an account decision. Reads have no body, and even an empty-object mutation sends
+a typed request. Actor, same-origin and scope headers are unchanged. The callback
+of provider sign-in is a browser navigation, not a call of the account client.
+See the [protocol and field projections](../service-auth/README.md#account-http-protocol-v1)
+and [regeneration instructions](../account-wire/README.md).
 
 ## Host contract
 

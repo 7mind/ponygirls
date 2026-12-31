@@ -1,7 +1,7 @@
 # Shared service accounts
 
 `serviceAuth` owns password verification, opaque browser sessions, issued API
-credentials, the separately versioned account JSON protocol, the mechanisms of the
+credentials, the separately versioned account Baboon protocol, the mechanisms of the
 request boundary (`ponygirls.auth.boundary`), the declared users' account service and
 the http4s account plane (below). Each service owns its policy
 values: allowed hosts and origins, cookie names, which rule variants it selects, and
@@ -702,11 +702,11 @@ chose `retryAfterOn503`) and Chronicle.
 `AccountPlane[S]` (package `ponygirls.auth.http4s`) serves every request under
 `/api/account/`: the five endpoints, the imperative paths (404 with the master switch
 off) and the indexing paths, behind one boundary (exactly one `Host`, at most one
-`Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded JSON bodies) and
+`Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded UEBA bodies) and
 with one reply writer (status, body, `Retry-After`, `Set-Cookie`, then the reply's
 security events). `AccountPlaneSettings` carries the service's choices: its
 transport configuration supplier and origin policy, cookie names and attribute order,
-JSON responses, failure codes and statuses, the audit sink, what ends with a session,
+response headers, failure codes and statuses, the audit sink, what ends with a session,
 the client address, its admission and labelling of authenticated requests, the body
 timeout and `Retry-After` on every `503` of the plane. Every password sign-in
 (`POST /login`, imperative accounts on or off) passes the boundary, then the per-client
@@ -1336,12 +1336,27 @@ offers to try again.
 ## Account HTTP protocol v1
 
 The account plane is an intentional addition to each service's domain API.
-Prefix: `/api/account/v1`. Requests reject query parameters, duplicate JSON keys,
-unknown fields, invalid UTF-8 and oversized/deep bodies. `AccountJson.parseUtf8`
-provides the shared 16-KiB, depth-eight boundary. Use exact validated service Host
-and Origin, cookie-only account authority, HttpOnly host-only SameSite=Strict
-cookies (Secure for HTTPS), no-store responses and sanitized failure codes.
-Revalidate authority after asynchronous input and before effects/delivery.
+Prefix: `/api/account/v1`. Structured calls require `Accept: application/x-baboon-ueba`
+(including GET); POSTs also require a single `Content-Type: application/x-baboon-ueba`
+without parameters. A missing or incompatible Accept or POST media type is refused
+with an empty 406 or 415 respectively. There is no JSON fallback. Each request body,
+success and account failure is one compact value from
+[`ponygirls.accounts.api`](../account-wire/models/accounts.baboon), selected by method,
+path and, for replies, HTTP status. In the tables below braces denote the local
+field projection, not JSON on the wire: `{}` is a typed `EmptyRequest`; `none`
+means no body. Signup 202 and 200 have different reply types. The SSO callback
+is a browser navigation: no UEBA Accept required, query parameters as described
+below, bodyless 303 on completion and typed account failures on refusal.
+
+`ponygirls.auth.http4s.AccountWire` uses the generated UEBA codecs and projects
+their values locally for the existing account validators. The request boundary
+rejects query parameters, bodies above 16 KiB, malformed UTF-8, trailing data
+and NUL (except Manure's opaque indexing `userId`). Optional proofs absent from
+the wire stay absent, distinct from nullable response fields. Use exact validated
+service Host and Origin, cookie-only account authority, HttpOnly host-only
+SameSite=Strict cookies (Secure for HTTPS), no-store responses and sanitized
+failure codes. Revalidate authority after asynchronous input and before
+effects/delivery.
 
 | Method/path | Input | Output |
 |---|---|---|
@@ -1389,7 +1404,7 @@ the named provider switched on ("Provider sign-in"):
 | Method/path | Exists | Input | Output | Failures |
 |---|---|---|---|---|
 | POST `/sso/{provider}/start` | X | `{returnTo}`, from the sign-in origin | `{location}` plus the flow cookie | 404; 403 `forbidden` (another origin); 429; 400 `invalid` (the body, the return path); 503 |
-| GET `/sso/{provider}/callback` | X | query `code` and `state`, or `error` and `state`; optional `iss`; the flow cookie; its own boundary, which takes a navigation from another site | `303` to `<path>#account-sso=<outcome>[&provider=<name>][&user=<username>]`, the flow cookie cleared, the session cookie for `ok` | 400, 401, 403, 404 as JSON only where the boundary refuses or the route does not exist |
+| GET `/sso/{provider}/callback` | X | query `code` and `state`, or `error` and `state`; optional `iss`; the flow cookie; its own boundary, which takes a navigation from another site | `303` to `<path>#account-sso=<outcome>[&provider=<name>][&user=<username>]`, the flow cookie cleared, the session cookie for `ok` | 400, 401, 403, 404 as account failures only where the boundary refuses or the route does not exist |
 | GET `/policy` | M | none | `{signup,approval,enrollment,reset,issuer,username:{pattern},password:{minLength,maxLength},totp:{algorithm,digits,period,secretBytes}}`; while provider sign-in is configured also `providers:[{name,label}]` (those switched on, in configuration order) and `passwordForm:"shown"\|"folded"` | — |
 | POST `/signup` | S | `{username,email,password,totpSecret,totpCode,requireTotp}` | approval: `202 {status:"pending"}`, cookie untouched; otherwise `{status:"active",user}` plus session cookie | 400 `invalid`/`weak-password`/`totp-mismatch`; 409 `username-unavailable`; 403 `forbidden` (user cap); 429; 503 |
 | POST `/enrollments/inspect` | M | `{code}` | `{username,kind:"invite"\|"reset",expiresAt}` | 404 (unknown, expired, revoked, or an invitation while E is off); 429 |

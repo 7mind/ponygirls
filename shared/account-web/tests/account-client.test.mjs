@@ -5,12 +5,14 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  AccountApiError, AccountOwnerChangedError, AccountResponseError, actionStart, base32Decode, base32Encode, beginSignIn,
+  AccountApiError, AccountOwnerChangedError, AccountResponseError, accountRequest, actionStart, base32Decode, base32Encode, beginSignIn,
   captureEnrollmentFragment, captureSignInFragment, createAccountClient, declarationText, enrollmentLink, generateTotpSecret, indexingControls,
   loadEnrollment, loadSignup, loginInitial, otpauthUri, parseSignInFragment, qrMatrix, recoveryInitial, runAction, signInReturnPath,
   submitEnrollment, submitLogin, submitRecovery, submitSignup
 } from '../account-client.js';
+import { UEBA_MEDIA_TYPE, decodeAccountRequest, decodeAccountResponse, encodeAccountRequest, encodeAccountResponse } from '../account-ueba.js';
 
+const ROOT = '/api/account/v1';
 const OWNER = { id: 'alice', login: 'alice', displayName: 'alice', actor: 'actor-alice' };
 const POLICY = { signup: true, approval: true, enrollment: true, reset: true, issuer: 'Haystack (memory.example.net)', username: { pattern: '^[a-z][a-z0-9_-]{2,31}$' }, password: { minLength: 12, maxLength: 1024 }, totp: { algorithm: 'SHA1', digits: 6, period: 30, secretBytes: 20 } };
 const PROFILE = { user: OWNER, source: 'imperative', admin: true, email: 'alice@example.net', totp: { required: false, state: 'ok' }, manage: { email: true, password: true, totp: true, users: true, enrollment: true, reset: true } };
@@ -18,17 +20,22 @@ const SECRET_BYTES = Uint8Array.from({ length: 20 }, (_, i) => i + 1);
 const FIXED_CRYPTO = { getRandomValues: array => { array.set(SECRET_BYTES.subarray(0, array.length)); return array; } };
 const SECRET = 'AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU';
 
-const reply = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+const reply = (status, body, headers = {}) => ({ status, body, headers });
+const frame = (status, bytes, headers = {}) => new Response(bytes, { status, headers: { 'Content-Type': UEBA_MEDIA_TYPE, ...headers } });
 const failure = (status, code, headers = {}) => reply(status, { error: { code, message: 'sanitized' } }, headers);
 // A fake fetch answering from a queue; every request is recorded with its parsed body.
 function fakeFetch(...responses) {
   const calls = [];
   const fetch = async (url, options) => {
-    calls.push({ url, method: options.method, actor: options.headers['X-Account-Actor'] ?? null, body: options.body === undefined ? null : JSON.parse(options.body) });
+    assert.equal(options.headers.Accept, UEBA_MEDIA_TYPE);
+    assert.equal(options.headers['Content-Type'], options.method === 'POST' ? UEBA_MEDIA_TYPE : undefined);
+    const body = options.body === undefined ? null : decodeAccountRequest(options.method, url, options.body);
+    calls.push({ url, method: options.method, actor: options.headers['X-Account-Actor'] ?? null, body });
     const next = responses.shift();
     if (next === undefined) throw new Error(`unexpected request ${options.method} ${url}`);
     if (next instanceof Error) throw next;
-    return next;
+    if (next instanceof Response) return next;
+    return frame(next.status, encodeAccountResponse(options.method, url, next.status, next.body), next.headers);
   };
   return { calls, client: createAccountClient({ fetch, requestTimeoutMs: 1000, signal: null }) };
 }
@@ -54,9 +61,13 @@ test('indexing permits only the available direction, and reset clears a choice e
   assert.deepEqual(indexingControls({ ...disabled, allowOptIn: true, override: 'enabled', enabled: true }), { toggle: null, reset: false });
 });
 
-test('indexing reads validate their independent API shapes, check the owner, and keep legacy 404 distinguishable', async () => {
+test('indexing reads validate their independent API shapes, check the owner, and keep typed 404 distinguishable', async () => {
+  const indexing = value => encodeAccountResponse('GET', ROOT + '/indexing', 200, value);
+  assert.throws(() => indexing({ ...OWN_INDEXING, allowOptOut: 'true' }));
+  const malformed = indexing(OWN_INDEXING), other = indexing({ ...OWN_INDEXING, allowOptOut: false });
+  malformed[malformed.findIndex((byte, i) => byte !== other[i])] = 2; // an invalid boolean on the wire
   const { client, calls } = fakeFetch(reply(200, OWN_INDEXING), reply(200, { users: [MANAGED_INDEXING] }), reply(200, { ...OWN_INDEXING, userId: 'erin' }),
-    reply(200, { ...OWN_INDEXING, allowOptOut: 'true' }), reply(200, { users: [{ ...MANAGED_INDEXING, override: 'force-on' }] }), failure(404, 'not-found'));
+    frame(200, malformed), reply(200, { users: [{ ...MANAGED_INDEXING, override: 'force-on' }] }), failure(404, 'not-found'));
   assert.deepEqual(await client.indexing('alice'), OWN_INDEXING);
   assert.deepEqual(await client.adminIndexing(), [MANAGED_INDEXING]);
   await assert.rejects(client.indexing('alice'), AccountOwnerChangedError);
@@ -139,6 +150,51 @@ test('QR matrices equal the libqrencode 4.1.1 output (byte mode, level M; versio
   assert.throws(() => qrMatrix('x'.repeat(2332)));
 });
 
+test('login refuses legacy JSON and mislabeled, incomplete or concatenated frames, also for errors', async () => {
+  const path = ROOT + '/login';
+  for (const [status, value] of [[200, { user: OWNER }], [401, { error: { code: 'totp-required', message: 'challenge' } }]]) {
+    const bytes = encodeAccountResponse('POST', path, status, value);
+    for (const response of [frame(status, JSON.stringify(value), { 'Content-Type': 'application/json' }),
+      frame(status, JSON.stringify(value)), frame(status, bytes, { 'Content-Type': `${UEBA_MEDIA_TYPE}; charset=utf-8` }),
+      frame(status, bytes.slice(0, -1)), frame(status, Uint8Array.of(...bytes, ...bytes))]) {
+      await assert.rejects(fakeFetch(response).client.login({ ...CREDENTIALS, totp: null }), AccountResponseError);
+    }
+  }
+  for (const change of [{ login: 1 }, { password: 'a\0b' }, { password: '\ud800' }, { totp: null }, { extra: 'unexpected' }]) {
+    assert.throws(() => encodeAccountRequest('POST', path, { ...CREDENTIALS, ...change }), error => !String(error).includes(CREDENTIALS.password));
+  }
+  assert.throws(() => decodeAccountRequest('POST', path, new TextEncoder().encode(JSON.stringify(CREDENTIALS))));
+});
+
+test('account and token transport keeps the actor and ordered scopes; a proxy 401 cannot sign the user out', async () => {
+  const token = { id: 'my-token', name: '試験', source: 'issued', createdAt: null, revoked: false, scopes: ['Read', 'OperateJobs'] };
+  const listing = { user: OWNER, tokens: [token], scopes: token.scopes };
+  const minted = { token, secret: 'synthetic-once' };
+  const issue = { name: token.name, scopes: token.scopes };
+  const fetch = async (url, options) => {
+    assert.equal(options.headers.Accept, UEBA_MEDIA_TYPE);
+    assert.equal(options.headers['X-Account-Scopes'], 'all');
+    if (options.method === 'GET') {
+      assert.equal(options.body, undefined);
+      assert.equal(options.headers['Content-Type'], undefined);
+      return frame(200, encodeAccountResponse('GET', url, 200, listing));
+    }
+    assert.equal(options.headers['X-Account-Actor'], OWNER.actor);
+    assert.deepEqual(decodeAccountRequest('POST', url, options.body), issue);
+    return frame(200, encodeAccountResponse('POST', url, 200, minted));
+  };
+  const listed = await accountRequest(fetch, 'GET', '', null, null, null);
+  assert.deepEqual(listed.data, listing);
+  const issued = await accountRequest(fetch, 'POST', '/tokens', issue, listed.data.user.actor, null);
+  assert.deepEqual(issued.data, minted);
+  const proxy = async () => frame(401, '{}', { 'Content-Type': 'application/json' });
+  await assert.rejects(accountRequest(proxy, 'GET', '', null, null, null), AccountResponseError);
+  const notFound = { error: { code: 'not-found', message: 'missing' } };
+  const bytes = encodeAccountResponse('GET', ROOT + '/unknown', 404, notFound);
+  assert.deepEqual(decodeAccountResponse('GET', ROOT + '/unknown', 404, bytes), notFound);
+  assert.throws(() => decodeAccountResponse('GET', ROOT, 200, bytes));
+});
+
 test('login: password step, then second factor, holds credentials only in memory states', async () => {
   const { calls, client } = fakeFetch(failure(401, 'totp-required'), failure(401, 'unauthorized'), failure(429, 'rate-limited', { 'Retry-After': '90' }), reply(200, { user: OWNER }));
   const { states, emit } = recorder();
@@ -206,7 +262,7 @@ test('signup: approval mode ends in pending-approval without a user (202) and ke
 test('signup: field errors keep the form and secret; 403 closes; a contradictory body is unavailable', async () => {
   const values = { username: 'bob', email: 'bob@example.net', password: 'correct horse battery', totpCode: '123456', requireTotp: true };
   const { client } = fakeFetch(reply(200, POLICY), failure(409, 'username-unavailable'), failure(400, 'weak-password'), failure(400, 'totp-mismatch'), failure(429, 'rate-limited', { 'Retry-After': '30' }),
-    reply(200, { status: 'pending' }), failure(403, 'forbidden'));
+    frame(200, encodeAccountResponse('POST', ROOT + '/signup', 202, { status: 'pending' })), failure(403, 'forbidden'));
   let state = await loadSignup(client, FIXED_CRYPTO, () => {});
   const codes = [];
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -318,25 +374,34 @@ const SIGN_IN_OFF = { origin: null, sessionDays: null, otherwise: null, password
 test('provider sign-in: the replies of today and the new members are taken, and each new member malformed makes its reply invalid', async () => {
   const users = (...identities) => ({ users: [{ ...MANAGED, identities, standing: 'waiting', credentials: 'none' }] });
   const methods = (provider, rule) => ({ ...SIGN_IN_METHODS, providers: [{ ...SIGN_IN_PROVIDER, ...provider }], rules: [{ ...SIGN_IN_RULE, ...rule }] });
+  // A wrong primitive, missing required member or null in an omitted member cannot be expressed
+  // by the typed sender. A typed but contradictory value must still fail at the receiving client.
   const READS = [
-    { read: client => client.policy(), taken: [POLICY, { ...POLICY, providers: [], passwordForm: 'shown' }, { ...POLICY, providers: [{ name: 'acme-id', label: 'Acme ID' }], passwordForm: 'folded' }],
-      refused: [{ ...POLICY, providers: null }, { ...POLICY, providers: [{ name: 'acme-id' }] }, { ...POLICY, providers: [{ name: '', label: 'Acme ID' }] }, { ...POLICY, providers: 'acme-id' }, { ...POLICY, passwordForm: 'hidden' }, { ...POLICY, passwordForm: null }] },
-    { read: client => client.profile(), taken: [PROFILE, { ...PROFILE, identities: [] }, { ...PROFILE, identities: [OWN_IDENTITY, { ...OWN_IDENTITY, login: null, name: null, checkedAt: null }] }],
-      refused: [{ ...PROFILE, identities: null }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, label: '' }] }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, provider: 7 }] }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, checkedAt: 0 }] }, { ...PROFILE, identities: ['acme-id'] }] },
-    { read: client => client.adminUsers(), taken: [{ users: [MANAGED] }, users(), users(MANAGED_IDENTITY), { users: [{ ...MANAGED, identities: [], standing: null, credentials: null }] },
+    { path: '/policy', read: client => client.policy(), taken: [POLICY, { ...POLICY, providers: [], passwordForm: 'shown' }, { ...POLICY, providers: [{ name: 'acme-id', label: 'Acme ID' }], passwordForm: 'folded' }],
+      invalid: [{ ...POLICY, providers: null }, { ...POLICY, providers: [{ name: 'acme-id' }] }, { ...POLICY, providers: 'acme-id' }, { ...POLICY, passwordForm: null }],
+      refused: [{ ...POLICY, providers: [{ name: '', label: 'Acme ID' }] }, { ...POLICY, passwordForm: 'hidden' }] },
+    { path: '/profile', read: client => client.profile(), taken: [PROFILE, { ...PROFILE, identities: [] }, { ...PROFILE, identities: [OWN_IDENTITY, { ...OWN_IDENTITY, login: null, name: null, checkedAt: null }] }],
+      invalid: [{ ...PROFILE, identities: null }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, provider: 7 }] }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, checkedAt: 0 }] }, { ...PROFILE, identities: ['acme-id'] }],
+      refused: [{ ...PROFILE, identities: [{ ...OWN_IDENTITY, label: '' }] }] },
+    { path: '/admin/users', read: client => client.adminUsers(), taken: [{ users: [MANAGED] }, users(), users(MANAGED_IDENTITY), { users: [{ ...MANAGED, identities: [], standing: null, credentials: null }] },
       users({ ...MANAGED_IDENTITY, scope: null, login: null, name: null, checkedAt: null, outcome: null, declaration: { provider: 'acme-id', scope: 'https://login.example.org', subject: 'subject-1' } }), users({ ...MANAGED_IDENTITY, declaration: undefined })],
-      refused: [{ users: [{ ...MANAGED, standing: 'pending' }] }, { users: [{ ...MANAGED, credentials: 'password' }] }, { users: [{ ...MANAGED, identities: {} }] }, { users: [{ ...MANAGED, createdVia: 'sso' }] },
-        users({ ...MANAGED_IDENTITY, subject: '' }), users({ ...MANAGED_IDENTITY, outcome: 'allow' }), users({ ...MANAGED_IDENTITY, rule: 3 }), users({ ...MANAGED_IDENTITY, declaration: null }),
-        users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id' } }), users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id', subject: 'subject-1', scope: null } })] },
-    { read: client => client.signInMethods(), taken: [SIGN_IN_METHODS, SIGN_IN_OFF, methods({ enabled: false, keysFetchedAt: '2026-12-26T08:12:00Z', settings: [] }, { everyone: true, asserted: [] }),
+      invalid: [{ users: [{ ...MANAGED, identities: {} }] }, users({ ...MANAGED_IDENTITY, rule: 3 }), users({ ...MANAGED_IDENTITY, declaration: null }),
+        users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id' } }), users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id', subject: 'subject-1', scope: null } })],
+      refused: [{ users: [{ ...MANAGED, standing: 'pending' }] }, { users: [{ ...MANAGED, credentials: 'password' }] }, { users: [{ ...MANAGED, createdVia: 'sso' }] },
+        users({ ...MANAGED_IDENTITY, subject: '' }), users({ ...MANAGED_IDENTITY, outcome: 'allow' })] },
+    { path: '/admin/sign-in', read: client => client.signInMethods(), taken: [SIGN_IN_METHODS, SIGN_IN_OFF, methods({ enabled: false, keysFetchedAt: '2026-12-26T08:12:00Z', settings: [] }, { everyone: true, asserted: [] }),
       methods({}, { asserted: [], identity: { subject: 'subject-1' } }), methods({}, { asserted: [], identity: { subject: 'subject-1', scope: 'https://login.example.org' } })],
-      refused: [{ ...SIGN_IN_METHODS, providers: null }, { ...SIGN_IN_METHODS, sessionDays: '7' }, { ...SIGN_IN_METHODS, otherwise: 'allow' }, { ...SIGN_IN_METHODS, passwordForm: 'hidden' }, { ...SIGN_IN_METHODS, switches: { signup: true } },
+      invalid: [{ ...SIGN_IN_METHODS, providers: null }, { ...SIGN_IN_METHODS, sessionDays: '7' }, { ...SIGN_IN_METHODS, switches: { signup: true } },
         methods({ enabled: 'yes' }, {}), methods({ redirect: null }, {}), methods({ settings: [{ name: 'issuer' }] }, {}), methods({ settings: { issuer: 'https://login.example.org' } }, {}),
-        methods({}, { outcome: 'allow' }), methods({}, { everyone: null }), methods({}, { asserted: [{ attribute: 'group', values: 'staff' }] }), methods({}, { identity: { scope: 'https://login.example.org' } })] }
+        methods({}, { everyone: null }), methods({}, { asserted: [{ attribute: 'group', values: 'staff' }] }), methods({}, { identity: { scope: 'https://login.example.org' } })],
+      refused: [{ ...SIGN_IN_METHODS, otherwise: 'allow' }, { ...SIGN_IN_METHODS, passwordForm: 'hidden' }, methods({}, { outcome: 'allow' })] }
   ];
-  for (const [index, { read, taken, refused }] of READS.entries()) {
+  for (const [index, { path, read, taken, invalid, refused }] of READS.entries()) {
     for (const [at, body] of taken.entries()) await assert.doesNotReject(read(fakeFetch(reply(200, body)).client), `read ${index}, reply ${at} is taken`);
+    for (const [at, body] of invalid.entries()) assert.throws(() => encodeAccountResponse('GET', ROOT + path, 200, body), `read ${index}, invalid shape ${at} is refused`);
     for (const [at, body] of refused.entries()) await assert.rejects(read(fakeFetch(reply(200, body)).client), AccountResponseError, `read ${index}, malformed reply ${at} is refused`);
+    const bytes = encodeAccountResponse('GET', ROOT + path, 200, taken[0]);
+    await assert.rejects(read(fakeFetch(frame(200, bytes.slice(0, -1))).client), AccountResponseError);
   }
 });
 
