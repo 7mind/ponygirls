@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Fixtures as Product, IdentityCases, Main, NativeAcceptanceProcess, Wire}
+import chronicle.{Fixtures as Product, IdentityCases, Main, NativeAcceptanceProcess, UebaClient, Wire}
 import chronicle.NativeAcceptanceProcess.Entrance
 import chronicle.api.{ClientEnvelope, IngestReceipt, IngestRequest, LoginRequest, Operation, RawManifest, Result, Scope, ServerEnvelope}
 import chronicle.storage.transfer.{RootReceipt, SourceStanding, TargetStanding, TransferCommandTestInputs}
@@ -123,8 +123,8 @@ final class PostgresToClickHouseMainRunTest extends NativeAcceptanceProcess.Owni
     Answer(answer.statusCode, answer.body, answer.headers.firstValue("Set-Cookie").orElse("").takeWhile(_ != ';'))
   }
   private def post(server: Served, path: String, body: Option[Json], headers: (String, String)*): Answer = send(server, path)(builder =>
-    headers.foldLeft(builder.header("Content-Type", "application/json").POST(body.fold(HttpRequest.BodyPublishers.noBody())(j => HttpRequest.BodyPublishers.ofString(j.noSpaces))))((b, h) => b.header(h._1, h._2)))
-  private def get(server: Served, path: String, cookie: String): Answer = send(server, path)(_.header("Cookie", cookie).GET())
+    headers.foldLeft(UebaClient.post(builder,path,body.map(_.noSpaces)))((b, h) => b.header(h._1, h._2)))
+  private def get(server: Served, path: String, cookie: String): Answer = send(server, path)(_.header("Cookie", cookie).header("Accept",UebaClient.media).GET())
   private def ok(server: Served, answer: Answer): Answer = {
     assertEquals(answer.status, 200, s"${answer.text.take(500)} | the server's last lines: ${server.output}")
     answer
@@ -134,7 +134,7 @@ final class PostgresToClickHouseMainRunTest extends NativeAcceptanceProcess.Owni
   /** The files of a revision, as the served interface answers them: the manifest, then each file's bytes. */
   private def raw(server: Served, cookie: String, session: UUID, revision: Int): Vector[Vector[Byte]] = {
     val base = s"/api/raw/$session/$revision"
-    val manifest = Wire.decode(RawManifest.codecJson, Wire.parse(ok(server, get(server, base, cookie)).text))
+    val manifest = UebaClient.decode(RawManifest.codecUeba,ok(server, get(server, base, cookie)).body)
     manifest.files.toVector.map(file => ok(server, get(server, s"$base/${file.index}", cookie)).body.toVector)
   }
   private def answered(result: Result): String = result match {
@@ -144,30 +144,25 @@ final class PostgresToClickHouseMainRunTest extends NativeAcceptanceProcess.Owni
   /** `operation` over a browser WebSocket of the signed-in user: Hello, then the operation; its answer. No message is quoted: an answer can carry a credential. */
   private def operate(server: Served, cookie: String, operation: Operation): Result = {
     val origin = s"http://127.0.0.1:${server.port}"
-    val inbox = new LinkedBlockingQueue[String]()
-    val listener = new WebSocket.Listener {
-      private val text = new java.lang.StringBuilder()
-      override def onText(ws: WebSocket, part: CharSequence, last: Boolean): CompletionStage[?] = {
-        text.append(part)
-        if (last) { inbox.offer(text.toString); text.setLength(0) }
-        ws.request(1); CompletableFuture.completedFuture(null)
-      }
-      override def onClose(ws: WebSocket, code: Int, reason: String): CompletionStage[?] = { inbox.offer(s"closed $code"); CompletableFuture.completedFuture(null) }
+    val inbox = new LinkedBlockingQueue[Either[Int,ServerEnvelope]]()
+    val listener = new UebaClient.Listener {
+      def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(Right(value)); () }
+      override def onClose(ws: WebSocket, code: Int, reason: String): CompletionStage[?] = { inbox.offer(Left(code)); CompletableFuture.completedFuture(null) }
     }
     val ws = client.newWebSocketBuilder().header("Origin", origin).header("Cookie", cookie).connectTimeout(requestLimit)
       .buildAsync(URI.create(s"ws://127.0.0.1:${server.port}/api/ws"), listener).get(limit.toNanos, TimeUnit.NANOSECONDS)
     try {
       def one(sent: Operation): Result = {
         val id = UUID.randomUUID()
-        ws.sendText(Wire.encode(ClientEnvelope.codecJson, ClientEnvelope(id, sent)).noSpaces, true).get(limit.toNanos, TimeUnit.NANOSECONDS)
+        UebaClient.send(ws, ClientEnvelope(id, sent)).get(limit.toNanos, TimeUnit.NANOSECONDS)
         val deadline = System.nanoTime() + limit.toNanos
         var found = Option.empty[Result]
         while (found.isEmpty) {
           val left = deadline - System.nanoTime()
           assert(left > 0, s"the WebSocket did not answer | the server's last lines: ${server.output}")
           val message = inbox.poll(left, TimeUnit.NANOSECONDS)
-          assert(message != null && !message.startsWith("closed "), s"the WebSocket ${if (message == null) "did not answer" else message} | the server's last lines: ${server.output}")
-          found = Try(Wire.decode(ServerEnvelope.codecJson, Wire.parse(message))).toOption.filter(_.requestId == id).map(_.result)
+          assert(message != null && message.isRight, s"the WebSocket ${if (message == null) "did not answer" else "closed"} | the server's last lines: ${server.output}")
+          found = message.toOption.filter(_.requestId == id).map(_.result)
         }
         found.get
       }
@@ -185,7 +180,7 @@ final class PostgresToClickHouseMainRunTest extends NativeAcceptanceProcess.Owni
   }
   private def ingested(server: Served, secret: String, offered: IngestRequest): IngestReceipt = {
     val answer = ok(server, post(server, "/api/ingest", Some(Wire.encode(IngestRequest.codecJson, offered)), "Authorization" -> s"Bearer $secret"))
-    Wire.decode(IngestReceipt.codecJson, Wire.parse(answer.text))
+    UebaClient.decode(IngestReceipt.codecUeba,answer.body)
   }
   private def readBack(server: Served, cookie: String, receipt: IngestReceipt, offered: IngestRequest, what: String): Unit =
     assertEquals(raw(server, cookie, receipt.sessionId, receipt.revision), bytes(offered.files.map(_.content)),

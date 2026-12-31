@@ -24,14 +24,14 @@ class BrowserWebSocketTest extends munit.FunSuite {
   // What the client received, kept only to explain a failure of the Logout case: arrival time, size, request id and
   // result kind of each frame. Never a payload.
   private final case class Frame(arrivedNanos: Long,bytes: Int,requestId: String,kind: String)
-  private final class Socket(val ws: WebSocket,val inbox: LinkedBlockingQueue[String],val closed: CompletableFuture[Int],val maximumFrameBytes: java.util.concurrent.atomic.AtomicLong,val frames: java.util.concurrent.ConcurrentLinkedQueue[Frame]) {
+  private final class Socket(val ws: WebSocket,val inbox: LinkedBlockingQueue[ServerEnvelope],val closed: CompletableFuture[Int],val maximumFrameBytes: java.util.concurrent.atomic.AtomicLong,val frames: java.util.concurrent.ConcurrentLinkedQueue[Frame]) {
     def send(operation: Operation,id: UUID): IO[Unit] = IO.blocking {
-      ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces,true).get(5,TimeUnit.SECONDS); ()
+      UebaClient.send(ws,ClientEnvelope(id,operation)).get(5,TimeUnit.SECONDS); ()
     }
     def receive: IO[ServerEnvelope] = IO.blocking {
-      val text=inbox.poll(5,TimeUnit.SECONDS)
-      assert(text!=null,"missing WebSocket response")
-      Wire.decode(ServerEnvelope.codecJson,Wire.parse(text))
+      val value=inbox.poll(5,TimeUnit.SECONDS)
+      assert(value!=null,"missing WebSocket response")
+      value
     }
     def request(operation: Operation): IO[Result] = IO(UUID.randomUUID()).flatMap(id => send(operation,id) *> receive.map { result => assertEquals(result.requestId,id); result.result })
 
@@ -39,28 +39,18 @@ class BrowserWebSocketTest extends munit.FunSuite {
   private def socket(url: String,config: Config,secret: String): Resource[IO,Socket] = for {
     client <- Resource.make(IO(JClient.newHttpClient()))(c => IO.blocking(c.close()))
     connection <- Resource.make(IO.blocking {
-      val inbox=new LinkedBlockingQueue[String]()
+      val inbox=new LinkedBlockingQueue[ServerEnvelope]()
       val closed=new CompletableFuture[Int]()
       val maximumFrameBytes=new java.util.concurrent.atomic.AtomicLong(0L)
       val frames=new java.util.concurrent.ConcurrentLinkedQueue[Frame]()
-      val listener=new WebSocket.Listener {
-        private val text=new java.lang.StringBuilder()
-        override def onOpen(ws: WebSocket): Unit=ws.request(1)
-        override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-          text.append(part)
-          if(last) {
-            val raw=text.toString; text.setLength(0)
-            val size=raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-            maximumFrameBytes.accumulateAndGet(size.toLong,(a,b) => a.max(b))
-            val json=Wire.parse(raw)
-            scala.util.Try(frames.add(Frame(System.nanoTime(),size,json.hcursor.get[String]("requestId").getOrElse("?"),json.hcursor.downField("result").keys.flatMap(_.headOption).getOrElse("?"))))
-            if(json.hcursor.downField("result").downField("Ping").succeeded) {
-              val envelope=Wire.decode(ServerEnvelope.codecJson,json)
-              val nonce=envelope.result.asInstanceOf[Result.Ping].nonce
-              ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(envelope.requestId,Operation.Pong(nonce))).noSpaces,true)
-            } else inbox.offer(raw)
+      val listener=new UebaClient.Listener {
+        def message(ws: WebSocket,envelope: ServerEnvelope,bytes: Array[Byte]): Unit = {
+          maximumFrameBytes.accumulateAndGet(bytes.length.toLong,(a,b) => a.max(b))
+          frames.add(Frame(System.nanoTime(),bytes.length,envelope.requestId.toString,envelope.result.getClass.getSimpleName))
+          envelope.result match {
+            case Result.Ping(nonce) => UebaClient.send(ws,ClientEnvelope(envelope.requestId,Operation.Pong(nonce)))
+            case _ => inbox.offer(envelope)
           }
-          ws.request(1); CompletableFuture.completedFuture(null)
         }
         override def onClose(ws: WebSocket,code: Int,reason: String): CompletionStage[?] = { closed.complete(code); CompletableFuture.completedFuture(null) }
       }
@@ -180,7 +170,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
             live <- rpc.materialize(reply,IO.blocking(f.auth.browser(secret)),Wire.versions.current,f.protocol)
             unavailable <- rpc.materialize(reply,IO.raiseError(new java.sql.SQLException("synthetic private delivery marker")),Wire.versions.current,f.protocol).attempt
             _ <- IO {
-              assert(Wire.decode(ServerEnvelope.codecJson,live).result.isInstanceOf[Result.Whoami])
+              assert(UebaClient.server(live).result.isInstanceOf[Result.Whoami])
               assert(unavailable.left.toOption.exists(_.isInstanceOf[java.sql.SQLException]),"delivery must propagate auth-store failure, not emit captured bytes")
             }
             _ <- IO.blocking {
@@ -212,16 +202,16 @@ class BrowserWebSocketTest extends munit.FunSuite {
           owner <- IO.blocking(f.auth.browser(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2))
           catalogHandle <- rpc.execute(owner,ClientEnvelope(UUID.randomUUID(),Operation.McpTestTools()),version,connection)
           catalogFrame <- rpc.materialize(catalogHandle,IO.pure(owner),version,f.protocol)
-          catalog=Wire.decode(ServerEnvelope.codecJson,catalogFrame).result.asInstanceOf[Result.McpTestTools].result
+          catalog=UebaClient.server(catalogFrame).result.asInstanceOf[Result.McpTestTools].result
           run=UUID.randomUUID()
           _ <- rpc.execute(owner,ClientEnvelope(UUID.randomUUID(),Operation.StartMcpTest(catalog.instanceId,run,"synthetic request")),version,connection)
           _ <- McpTestFixtures.settled(f.runs,owner,catalog.instanceId,run)
           readHandle <- rpc.execute(owner,ClientEnvelope(UUID.randomUUID(),Operation.ReadMcpTest(catalog.instanceId,run,0L,1)),version,connection)
           readFrame <- rpc.materialize(readHandle,IO.pure(owner),version,f.protocol)
           _ <- IO {
-            assertEquals(Wire.decode(ServerEnvelope.codecJson,readFrame).result.asInstanceOf[Result.McpTestRun].result.runId,run)
-            assert(JsonUtf8Size(catalogFrame)<=McpRunLimits.pageBytes)
-            assert(JsonUtf8Size(readFrame)<=McpRunLimits.pageBytes)
+            assertEquals(UebaClient.server(readFrame).result.asInstanceOf[Result.McpTestRun].result.runId,run)
+            assert(catalogFrame.length<=McpRunLimits.pageBytes)
+            assert(readFrame.length<=McpRunLimits.pageBytes)
           }
         } yield () }
       }
@@ -308,7 +298,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               _ <- IO(assertEquals(after,before,"heartbeat authentication must remain read-only"))
               _ <- IO(assertEquals(before,null,"new sessions have no server deadline to extend"))
               request=Request[IO](Method.POST,Uri.unsafeFromString(url.replace("ws://","http://").stripSuffix("/api/ws")+"/api/session/refresh"))
-                .putHeaders(Header.Raw(org.typelevel.ci.CIString("Origin"),f.config.allowedOrigin),Header.Raw(org.typelevel.ci.CIString("Cookie"),s"chronicle_session=$secret"))
+                .putHeaders(UebaClient.accept,Header.Raw(org.typelevel.ci.CIString("Origin"),f.config.allowedOrigin),Header.Raw(org.typelevel.ci.CIString("Cookie"),s"chronicle_session=$secret"))
               _ <- httpClient.run(request).use { response => IO(assertEquals(response.status,Status.Ok)) *> response.body.compile.drain }
               _ <- IO.sleep(TestLiveness.tick*8)
               current <- client.request(Operation.Whoami())

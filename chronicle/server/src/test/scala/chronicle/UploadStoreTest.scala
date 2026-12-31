@@ -238,7 +238,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     val other=uploads.open("a",declaration(source(),0,header(3)++pair,None)).uploadId
     send(uploads,"a",other,part(0,header(3)))
     val large=part(1,pair)
-    assert(Wire.encode(UploadPart.codecJson,large).noSpaces.length>UploadPolicy.maxPartBytes)
+    assert(ponygirls.wire.Ueba.encode(UploadPart.codecUeba,large).length>UploadPolicy.maxPartBytes)
     assertEquals(code(send(uploads,"a",other,large)),"too-large")
   }}
 

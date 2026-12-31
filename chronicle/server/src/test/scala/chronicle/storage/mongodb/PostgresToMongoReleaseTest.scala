@@ -98,21 +98,21 @@ final class PostgresToMongoReleaseTest extends NativeAcceptanceProcess.Owning {
     private def send(path: String, edit: HttpRequest.Builder => HttpRequest.Builder): HttpResponse[Array[Byte]] =
       http.send(edit(HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).timeout(requestLimit).header("Origin", c.allowedOrigin)).build(), HttpResponse.BodyHandlers.ofByteArray())
     private def post(path: String, body: Json, headers: (String, String)*) = send(path, b =>
-      headers.foldLeft(b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)))((r, h) => r.header(h._1, h._2)))
+      headers.foldLeft(chronicle.UebaClient.post(b,path,Some(body.noSpaces)))((r, h) => r.header(h._1, h._2)))
     private def login(user: String): String =
       post("/api/login", Wire.encode(LoginRequest.codecJson, LoginRequest(user, "synthetic"))).headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_ != ';')
     def ingest(offered: IngestRequest): IngestReceipt = {
       val done = post("/api/ingest", Wire.encode(IngestRequest.codecJson, offered), "Authorization" -> s"Bearer $token")
       assertEquals(done.statusCode(), 200)
-      Wire.decode(IngestReceipt.codecJson, Wire.parse(new String(done.body(), UTF_8)))
+      chronicle.UebaClient.decode(IngestReceipt.codecUeba,done.body())
     }
     def raw(user: String, session: UUID, revision: Int): Either[Int, String] = {
       val cookie = login(user)
       val base = s"/api/raw/$session/$revision"
-      val listed = send(base, _.header("Cookie", cookie))
+      val listed = send(base, _.header("Cookie", cookie).header("Accept",chronicle.UebaClient.media))
       if (listed.statusCode() != 200) Left(listed.statusCode())
       else {
-        val manifest = Wire.decode(RawManifest.codecJson, Wire.parse(new String(listed.body(), UTF_8)))
+        val manifest = chronicle.UebaClient.decode(RawManifest.codecUeba,listed.body())
         Right(new String(send(s"$base/${manifest.files.head.index}", _.header("Cookie", cookie)).body(), UTF_8))
       }
     }

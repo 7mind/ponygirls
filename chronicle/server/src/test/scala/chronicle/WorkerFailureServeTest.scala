@@ -50,7 +50,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
         })
         _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           val versions: IO[List[FiniteDuration]] = EmberClientBuilder.default[IO].build.use { client =>
-            client.expect[String](Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).timed.timeout(answerBound).map(_._1).replicateA(5)
+            client.expect[Array[Byte]](Request[IO](Method.GET,Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).putHeaders(UebaClient.accept)).map(UebaClient.decode(chronicle.api.VersionInfo.codecUeba,_)).timed.timeout(answerBound).map(_._1).replicateA(5)
           }
           for {
             _ <- Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production)

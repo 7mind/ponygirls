@@ -50,15 +50,17 @@ final class MongoStoreProcessTest extends munit.FunSuite {
     def request(path: String, body: Option[Json], headers: (String, String)*): HttpResponse[Array[Byte]] = {
       val next = HttpRequest.newBuilder(URI.create(config.allowedOrigin + path)).timeout(requestBound).header("Origin", config.allowedOrigin)
       headers.foreach((name, value) => next.header(name, value))
-      body.foreach(json => next.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.noSpaces)))
+      if(!UebaClient.domain(path)) body.foreach(json => next.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.noSpaces)))
+      else if(body.nonEmpty) UebaClient.post(next,path,body.map(_.noSpaces))
+      else if(!UebaClient.download(path)) next.header("Accept",UebaClient.media)
       http.send(next.build(), HttpResponse.BodyHandlers.ofByteArray())
     }
     def postEmpty(path: String, bearer: (String, String)): HttpResponse[Array[Byte]] = {
       val next = HttpRequest.newBuilder(URI.create(config.allowedOrigin + path)).timeout(requestBound)
-        .header(bearer._1, bearer._2).POST(HttpRequest.BodyPublishers.noBody()).build()
+        .header(bearer._1, bearer._2).header("Accept",UebaClient.media).POST(HttpRequest.BodyPublishers.noBody()).build()
       http.send(next, HttpResponse.BodyHandlers.ofByteArray())
     }
-    def text(response: HttpResponse[Array[Byte]]): String = new String(response.body(), UTF_8)
+    def text(response: HttpResponse[Array[Byte]]): String = UebaClient.text(response)
     def ok(response: HttpResponse[Array[Byte]]): Json = {
       assertEquals(response.statusCode(), 200, text(response))
       Wire.parse(text(response))
@@ -69,27 +71,21 @@ final class MongoStoreProcessTest extends munit.FunSuite {
       response.headers().firstValue("Set-Cookie").orElseThrow().takeWhile(_ != ';')
     }
     def browser[A](cookie: String)(use: (Operation => Result) => A): A = {
-      val inbox = new LinkedBlockingQueue[String]()
-      val listener = new WebSocket.Listener {
-        private val buffer = new java.lang.StringBuilder()
-        override def onOpen(socket: WebSocket): Unit = socket.request(1)
-        override def onText(socket: WebSocket, text: CharSequence, last: Boolean): CompletionStage[?] = {
-          buffer.append(text)
-          if (last) { inbox.add(buffer.toString); buffer.setLength(0) }
-          socket.request(1)
-          CompletableFuture.completedFuture(null)
-        }
+      val inbox = new LinkedBlockingQueue[ServerEnvelope]()
+      val listener = new UebaClient.Listener {
+        def message(socket: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.add(value); () }
       }
       val socket = http.newWebSocketBuilder().header("Origin", config.allowedOrigin).header("Cookie", cookie)
         .buildAsync(URI.create(config.allowedOrigin.replace("http:", "ws:") + "/api/ws"), listener)
         .get(requestBound.toSeconds, TimeUnit.SECONDS)
       def exchange(operation: Operation): Result = {
         val id = UUID.randomUUID()
-        socket.sendText(Wire.encode(ClientEnvelope.codecJson, ClientEnvelope(id, operation)).noSpaces, true)
+        UebaClient.send(socket, ClientEnvelope(id, operation))
           .get(requestBound.toSeconds, TimeUnit.SECONDS)
         val answer = inbox.poll(requestBound.toSeconds, TimeUnit.SECONDS)
         assert(answer != null, s"no browser reply for ${operation.getClass.getSimpleName}")
-        Wire.decode(ServerEnvelope.codecJson, Wire.parse(answer)).result
+        assertEquals(answer.requestId,id)
+        answer.result
       }
       try {
         assert(exchange(Operation.Hello(List(Wire.versions.current))).isInstanceOf[Result.Hello])

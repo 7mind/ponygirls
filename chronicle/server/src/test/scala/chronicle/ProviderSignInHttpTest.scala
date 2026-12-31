@@ -47,7 +47,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     def send(method: Method,path: String,headers: List[(String,String)],body: String = ""): IO[Reply] = {
       val bare=Request[IO](method,Uri.unsafeFromString(base+path))
       val request=(if(body.isEmpty) bare else bare.withEntity(body)).putHeaders(headers.map((name,value) => Header.Raw(CIString(name),value))*)
-      client.run(request).use(r => r.as[String].map(text => Reply(r.status,text,r.headers))).timeout(20.seconds)
+      client.run(request).use(r => UebaClient.read(request,r).map(text => Reply(r.status,text,r.headers))).timeout(20.seconds)
     }
     def get(path: String,cookie: Option[String]): IO[Reply] = send(Method.GET,path,List("Host"->host,"Origin"->origin)++cookie.map("Cookie"->_))
     def start(name: String,returnTo: String = "/"): IO[Reply] = send(Method.POST,s"$root/sso/$name/start",List("Host"->host,"Origin"->origin,"Content-Type"->"application/json"),s"""{"returnTo":"$returnTo"}""")
@@ -66,7 +66,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     /** A whole provider sign-in of `code`: the callback's reply. */
     def signIn(name: String,code: String,returnTo: String = "/"): IO[Reply] = began(name,code,returnTo).flatMap((cookie,path) => callback(path,List(cookie)))
     def login(name: String): IO[Reply]=send(Method.POST,root+"/login",List("Host"->host,"Origin"->origin,"Content-Type"->"application/json"),s"""{"login":"$name","password":"synthetic"}""")
-    def refresh(cookie: String): IO[Reply]=send(Method.POST,"/api/session/refresh",List("Host"->host,"Origin"->origin,"Cookie"->cookie))
+    def refresh(cookie: String): IO[Reply]=send(Method.POST,"/api/session/refresh",List("Host"->host,"Origin"->origin,"Cookie"->cookie,"Accept"->UebaClient.media))
     def end(cookie: String): IO[Option[java.sql.Timestamp]] = IO.blocking(services.database.transaction(c =>
       Sql.one(c,"SELECT expires_at FROM ponygirls_account_sessions WHERE digest=?",Wire.hash(cookie.stripPrefix(session+"=")))(row => Option(row.getTimestamp(1)))).flatten)
     def logged: List[String] = { import scala.jdk.CollectionConverters.*; lines.asScala.toList }

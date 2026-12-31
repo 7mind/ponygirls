@@ -3,7 +3,6 @@ package chronicle
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import chronicle.api.*
-import io.circe.Json
 import java.util.UUID
 import ponygirls.runtime.CheckedIO
 
@@ -38,7 +37,7 @@ final class BrowserRpc(dispatch: BrowserDispatch[CheckedIO],runs: McpTestRuns,wi
     dispatch.execute(identity,envelope,version,connection).rethrow
 
   /** Called only when the socket's outgoing stream pulls a queued handle. */
-  def materialize(reply: BrowserReply,currentIdentity: IO[Identity],version: String,protocol: VersionedWire): IO[Json] =
+  def materialize(reply: BrowserReply,currentIdentity: IO[Identity],version: String,protocol: VersionedWire): IO[Array[Byte]] =
     dispatch.materialize(reply,ArchiveIO.checked(currentIdentity),version).rethrow.map {
       case BrowserFrame.Envelope(envelope) => protocol.encodeServer(version,envelope)
       case BrowserFrame.Catalog(id,value) => wire.encode(ServerEnvelope(id,wire.catalog(value)),version)

@@ -57,27 +57,20 @@ abstract class VersionedSearchCases(form: SpaceForm) extends munit.FunSuite {
       EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
         val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
         val client=HttpClient.newHttpClient()
-        def connection(): (WebSocket,LinkedBlockingQueue[String]) = {
-          val inbox=new LinkedBlockingQueue[String]()
-          val listener=new WebSocket.Listener {
-            private val text=new java.lang.StringBuilder()
-            override def onOpen(ws: WebSocket): Unit=ws.request(1)
-            override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-              text.append(part); if(last) { inbox.offer(text.toString); text.setLength(0) }; ws.request(1); CompletableFuture.completedFuture(null)
-            }
+        def connection(): (WebSocket,LinkedBlockingQueue[Array[Byte]]) = {
+          val inbox=new LinkedBlockingQueue[Array[Byte]]()
+          val listener=new UebaClient.Listener {
+            def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(bytes); () }
           }
           val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$secret").buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(timeoutSeconds,TimeUnit.SECONDS)
           (socket,inbox)
         }
-        def raw(socket: WebSocket,inbox: LinkedBlockingQueue[String],json: io.circe.Json): io.circe.Json = {
-          socket.sendText(json.noSpaces,true).get(timeoutSeconds,TimeUnit.SECONDS)
-          val response=inbox.poll(timeoutSeconds,TimeUnit.SECONDS); assert(response!=null,"missing socket response"); Wire.parse(response)
-        }
         val (socket,inbox)=connection()
         def call(operation: Operation,requestId: UUID): Result = {
-          val response=raw(socket,inbox,Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(requestId,operation)))
-          val envelope=Wire.decode(ServerEnvelope.codecJson,response)
-          assertEquals(Wire.encode(ServerEnvelope.codecJson,envelope),response)
+          UebaClient.send(socket,ClientEnvelope(requestId,operation)).get(timeoutSeconds,TimeUnit.SECONDS)
+          val response=inbox.poll(timeoutSeconds,TimeUnit.SECONDS); assert(response!=null,"missing socket response")
+          val envelope=UebaClient.server(response)
+          assertEquals(ponygirls.wire.Ueba.encode(ServerEnvelope.codecUeba,envelope).toList,response.toList)
           assertEquals(envelope.requestId,requestId)
           envelope.result
         }

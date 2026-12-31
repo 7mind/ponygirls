@@ -90,8 +90,8 @@ final class LiveMcpGraphTest extends munit.FunSuite {
               usage <- graph.usage.read(owner)
               count <- requests.get
               _ <- IO {
-                assert(JsonUtf8Size(frame)<=McpRunLimits.pageBytes)
-                assert(!frame.noSpaces.contains("synthetic hidden reasoning"))
+                assert(frame.length<=McpRunLimits.pageBytes)
+                assert(!Wire.encode(ServerEnvelope.codecJson,UebaClient.server(frame)).noSpaces.contains("synthetic hidden reasoning"))
                 assertEquals(count,3)
                 val sample=usage.samples.find(_.purpose==ModelPurpose.McpTest).get
                 assertEquals(sample.finishedCalls,3L); assertEquals(sample.inFlight,0)

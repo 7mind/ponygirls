@@ -283,12 +283,13 @@ final class PoolWiringTest extends munit.FunSuite {
           val base=s"http://127.0.0.1:$port"
           val sequence=new AtomicInteger(0)
           def post(path: String,secret: String,body: String,headers: (String,String)*): (HttpResponse[String],FiniteDuration) = {
-            val request=headers.foldLeft(HttpRequest.newBuilder(URI.create(base+path)).header("Authorization",s"Bearer $secret").header("Content-Type","application/json"))((b,h) => b.header(h._1,h._2))
-              .POST(HttpRequest.BodyPublishers.ofString(body)).build()
+            val builder=headers.foldLeft(HttpRequest.newBuilder(URI.create(base+path)).header("Authorization",s"Bearer $secret"))((b,h) => b.header(h._1,h._2))
+            val request=(if(path=="/mcp") builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body))
+              else UebaClient.post(builder,path,Some(body))).build()
             // A connection of its own: the server closes one whose body it refused unread.
             Using.resource(JClient.newHttpClient()) { own =>
               val started=System.nanoTime()
-              val response=own.send(request,HttpResponse.BodyHandlers.ofString())
+              val response=own.send(request,UebaClient.handler(path,"POST"))
               (response,(System.nanoTime()-started).nanos)
             }
           }
@@ -410,20 +411,14 @@ final class PoolWiringTest extends munit.FunSuite {
 
   /** A browser WebSocket of the Chronicle protocol (JDK client), its replies in order. */
   private final class BrowserSocket(client: JClient,url: String,config: Config,cookie: String) extends AutoCloseable {
-    private val inbox=new LinkedBlockingQueue[String]()
-    private val ws=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$cookie").buildAsync(URI.create(url),new WebSocket.Listener {
-      private val text=new java.lang.StringBuilder()
-      override def onOpen(ws: WebSocket): Unit = ws.request(1)
-      override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-        text.append(part)
-        if(last) { inbox.offer(text.toString); text.setLength(0) }
-        ws.request(1); CompletableFuture.completedFuture(null)
-      }
+    private val inbox=new LinkedBlockingQueue[ServerEnvelope]()
+    private val ws=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$cookie").buildAsync(URI.create(url),new UebaClient.Listener {
+      def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(value); () }
     }).get(5,TimeUnit.SECONDS)
     def request(operation: Operation): Result = {
       val id=UUID.randomUUID()
-      ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces,true).get(5,TimeUnit.SECONDS)
-      val reply=Wire.decode(ServerEnvelope.codecJson,Wire.parse(Option(inbox.poll(10,TimeUnit.SECONDS)).getOrElse(fail("missing WebSocket reply"))))
+      UebaClient.send(ws,ClientEnvelope(id,operation)).get(5,TimeUnit.SECONDS)
+      val reply=Option(inbox.poll(10,TimeUnit.SECONDS)).getOrElse(fail("missing WebSocket reply"))
       assertEquals(reply.requestId,id)
       reply.result
     }

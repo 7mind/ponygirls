@@ -27,8 +27,10 @@ class AccountHttpTest extends munit.FunSuite {
   private final case class Fixture(config: Config,services: PostgresTestServices,client: Client[IO],base: String,configured: StaticTokenConfig,configuredSecret: String) {
     def request(method: Method,path: String,cookie: Option[String],body: String,extra: List[(String,String)]): IO[Reply] = {
       val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map("Cookie"->_).toList++extra
-      val request=Request[IO](method,Uri.unsafeFromString(base+path)).withEntity(body).putHeaders(headers.map { case (k,v) => Header.Raw(CIString(k),v) }*)
-      client.run(request).use(r => r.as[String].map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
+      val bare=Request[IO](method,Uri.unsafeFromString(base+path))
+      val sent: List[Header.ToRaw]=headers.map { case (k,v) => Header.Raw(CIString(k),v) }
+      val request=if(path=="/api/login") UebaClient.request(bare.putHeaders(sent*),body) else bare.withEntity(body).putHeaders(sent*)
+      client.run(request).use(r => UebaClient.read(request,r).map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
     }
     def login(name: String): IO[Reply]=request(Method.POST,root+"/login",None,s"""{"login":"$name","password":"synthetic"}""",Nil)
     def get(cookie: String): IO[Reply]=request(Method.GET,root,Some(cookie),"",Nil)

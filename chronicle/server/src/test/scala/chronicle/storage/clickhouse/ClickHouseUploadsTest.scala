@@ -261,8 +261,7 @@ final class ClickHouseUploadsTest extends munit.FunSuite with ClickHouseContentF
   }
   private def rawPart(ordinal: Int, raw: String): UploadPart = UploadPart(ordinal, UploadValidation.partDigest(raw.getBytes(UTF_8), Nil), raw, Nil)
   private def sendRaw(uploads: UploadStore, id: UUID, part: UploadPart): UploadState = {
-    val framing = chronicle.Wire.encode(UploadPart.codecJson, part.copy(raw = "")).noSpaces.length - 2
-    uploads.appendPart(owner, id, part, framing + Measure.json(part.raw))
+    uploads.appendPart(owner, id, part, ponygirls.wire.Ueba.encode(UploadPart.codecUeba,part).length.toLong)
   }
   private def declaredRaw(raw: String, copies: Int): UploadOpen = {
     val bytes = raw.getBytes(UTF_8)

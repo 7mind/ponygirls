@@ -78,7 +78,7 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
         _ <- inside.get.timeout(5.seconds)
         body=fs2.Stream.eval(IO { read=true }).drain ++ fs2.Stream.emits(Array.fill[Byte](16)(32)).covary[IO]
         request=Request[IO](Method.POST,Uri.unsafeFromString("/api/ingest")).withBodyStream(body)
-          .putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Length"),(SnapshotAdmission.largeBodyBytes+1).toString))
+          .putHeaders(UebaClient.accept,UebaClient.content,Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Length"),(SnapshotAdmission.largeBodyBytes+1).toString))
         response <- graph.services.http.accountPlane.use(plane => graph.services.http.routes(ws,plane).orNotFound(request))
         _ <- release.complete(()) *> holder.joinWithNever.timeout(5.seconds)
       } yield { assertEquals(response.status,Status.ServiceUnavailable); assert(!read,"the body of a waiting ingest is not read") } }

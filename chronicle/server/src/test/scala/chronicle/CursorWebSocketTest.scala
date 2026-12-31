@@ -55,21 +55,10 @@ class CursorWebSocketTest extends munit.FunSuite {
               val (_,secret)=Fixtures.signIn(new Auth(services.database,config),LoginRequest("a","synthetic"))
               val client=HttpClient.newHttpClient()
               val inbox=new LinkedBlockingQueue[ServerEnvelope]()
-              val listener=new WebSocket.Listener {
-                private val text=new java.lang.StringBuilder()
-                override def onOpen(socket: WebSocket): Unit=socket.request(1)
-                override def onText(socket: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-                  text.append(part)
-                  if(last) {
-                    val message=Wire.decode(ServerEnvelope.codecJson,Wire.parse(text.toString))
-                    text.setLength(0)
-                    message.result match {
-                      case Result.Ping(nonce) => socket.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(message.requestId,Operation.Pong(nonce))).noSpaces,true)
-                      case _ => inbox.offer(message)
-                    }
-                  }
-                  socket.request(1)
-                  CompletableFuture.completedFuture(null)
+              val listener=new UebaClient.Listener {
+                def message(socket: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = value.result match {
+                  case Result.Ping(nonce) => UebaClient.send(socket,ClientEnvelope(value.requestId,Operation.Pong(nonce)))
+                  case _ => inbox.offer(value)
                 }
                 override def onClose(socket: WebSocket,code: Int,reason: String): CompletionStage[?] = {
                   inbox.offer(ServerEnvelope(new UUID(0,0),Result.Error(Failure("transport-closed",code.toString))))
@@ -80,9 +69,9 @@ class CursorWebSocketTest extends munit.FunSuite {
                 .buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(10,TimeUnit.SECONDS)
               def request(operation: Operation): Result = {
                 val id=UUID.randomUUID()
-                val payload=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces
-                assert(payload.getBytes(UTF_8).length<=Http.socketFrameBytes)
-                socket.sendText(payload,true).get(10,TimeUnit.SECONDS)
+                val payload=UebaClient.frame(ClientEnvelope(id,operation))
+                assert(payload.length<=Http.socketFrameBytes)
+                socket.sendBinary(java.nio.ByteBuffer.wrap(payload),true).get(10,TimeUnit.SECONDS)
                 val reply=inbox.poll(10,TimeUnit.SECONDS)
                 assert(reply!=null,"correlated WebSocket response required")
                 assertEquals(reply.requestId,id)
@@ -118,7 +107,7 @@ class CursorWebSocketTest extends munit.FunSuite {
     ArchiveField(ArchiveSort.Branch,(metadata,value) => metadata.copy(gitBranch=Some(value))),
     ArchiveField(ArchiveSort.Producer,(metadata,value) => metadata.copy(producer=value)),
     ArchiveField(ArchiveSort.Model,(metadata,value) => metadata.copy(model=Some(value))))
-  private def continuationBytes(operation: Operation): Int = Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),operation)).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+  private def continuationBytes(operation: Operation): Int = UebaClient.frame(ClientEnvelope(UUID.randomUUID(),operation)).length
   largeArchiveFields.foreach { field =>
     test(s"Behavioral-Blackbox GoodCommunication regression: actual valid ${field.sort} ingestion yields an Archive continuation within the WebSocket frame bound") { database { c =>
       (1 to 2).foreach { n =>

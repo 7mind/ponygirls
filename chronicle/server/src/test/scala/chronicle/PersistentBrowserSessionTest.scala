@@ -22,8 +22,10 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
   }
   private final case class Fixture(config: Config,services: PostgresTestServices,client: Client[IO],base: String) {
     def post(path: String,headers: List[(String,String)],body: String): IO[Reply] = {
-      val request=Request[IO](Method.POST,Uri.unsafeFromString(base+path)).withEntity(body).putHeaders(headers.map { case (k,v) => Header.Raw(CIString(k),v) }*)
-      client.run(request).use(r => r.as[String].map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
+      val bare=Request[IO](Method.POST,Uri.unsafeFromString(base+path))
+      val sent: List[Header.ToRaw]=headers.map { case (k,v) => Header.Raw(CIString(k),v) }
+      val request=if(UebaClient.domain(path)) UebaClient.request(bare.putHeaders(sent*),body) else bare.withEntity(body).putHeaders(sent*)
+      client.run(request).use(r => UebaClient.read(request,r).map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
     }
     def browserPost(path: String,cookie: String): IO[Reply]=post(path,List("Origin"->config.allowedOrigin,"Cookie"->cookie),"")
     def login: IO[Reply]=post("/api/login",List("Origin"->config.allowedOrigin),Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces)
