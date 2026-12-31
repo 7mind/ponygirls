@@ -298,6 +298,19 @@ a session; an administrator reads empty lists).
   `subject` and, for a provider without one scope, `scope`; the users list of
   an administrator shows the object to paste for an identity that signed in.
   Identities without the `sso` block are a configuration fault.
+- An identity that signed in to an account of its own before it was assigned
+  (an application, or a second account such as `alice-2`) signs in the declared
+  user from then on, and that account is ended: by the next start, and by a
+  reload that changes an assignment, before anything is served under the new
+  configuration. An application, and an account that holds nothing, is
+  deleted; any other is disabled and loses its administrator flag, its
+  sessions and its tokens. Each is one line of the application log, the event
+  `account.sso.superseded` with `target`, `outcome` (`deleted`, `disabled` or
+  `admin-revoked`), `provider` and `declared`. While such a reload runs, the
+  account requests that decide about an account answer `503 unavailable`. The
+  users list marks an account that was kept and offers its deletion once it
+  holds nothing. The rules are in the shared README, "The accounts that nobody
+  can sign in to".
 - A member that `sso`, a provider, a rule or an identity does not have is a
   configuration fault, as is every refusal of the shared loader. The fault's
   line names the member and why, never a value:
@@ -351,8 +364,9 @@ a session; an administrator reads empty lists).
   - application: + principal/token **labels** (never secrets/digests),
     revision counters, fixed result/error category; account security events
     (`account.signup`, `account.approved`, …) carry exactly `event`, `actor`,
-    `target`, `outcome` and `clientAddress` — never e-mail addresses, codes,
-    passwords or bodies;
+    `target`, `outcome` and `clientAddress`, and those of provider sign-in
+    `provider` and `declared` — never e-mail addresses, codes, passwords or
+    bodies;
   - infra: + allowlisted DB/pool/latency/timeout counters.
   - never: bodies, URIs/query strings, Referer, Authorization, cookies,
     DSNs, raw exception messages, item keys/titles, query text.
