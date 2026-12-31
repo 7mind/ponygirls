@@ -41,6 +41,8 @@ export interface Upload {
   file: SourceStat;
   /** The packing budget of the attempt's parts (decimal), fixed before the first open. */
   partBudget: string | null; partsAcked: number; lastPartSha256: string | null;
+  /** Absent on pre-UEBA intents: regenerate their original record grouping, including after a lost part ACK. */
+  partPacking?: 'ueba';
   policyDigest: string; evidence: AdmissionEvidence | null; origin: CollectionOrigin;
   status: EntryStatus; attempts: number; nextAt: number; error: string | null;
   /** The size or count the server refused, with its limit (decimal), for `upload-too-large`. */

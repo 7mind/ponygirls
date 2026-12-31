@@ -2,20 +2,24 @@
 // that the collector's real client runs. It keeps heads as running digests, never whole sessions.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
+import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { MessageChain, messageDigest, partDigest } from '../src/chain.ts';
 import { sourceKey } from '../src/ingest.ts';
-import { UploadOpen, UploadOpen_JsonCodec } from '../../generated/typescript/chronicle/api/UploadOpen.js';
-import { UploadPart_JsonCodec } from '../../generated/typescript/chronicle/api/UploadPart.js';
-import { UploadState, UploadState_JsonCodec } from '../../generated/typescript/chronicle/api/UploadState.js';
-import { UploadLimits, UploadLimits_JsonCodec } from '../../generated/typescript/chronicle/api/UploadLimits.js';
+import { UploadOpen } from '../../generated/typescript/chronicle/api/UploadOpen.js';
+import { UploadPart } from '../../generated/typescript/chronicle/api/UploadPart.js';
+import { UploadState } from '../../generated/typescript/chronicle/api/UploadState.js';
+import { UploadLimits } from '../../generated/typescript/chronicle/api/UploadLimits.js';
 import { UploadPhase } from '../../generated/typescript/chronicle/api/UploadPhase.js';
-import { IngestReceipt, IngestReceipt_JsonCodec } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
-import { IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
+import { IngestRequest } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { Failure } from '../../generated/typescript/chronicle/api/Failure.js';
 import type { Message } from '../../generated/typescript/chronicle/api/Message.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 
-const CODEC = BaboonCodecContext.Default;
+type Reply = (body: Uint8Array) => void;
+type Reject = (status: number, code: string) => void;
 /** SnapshotValidation.scalar (chronicle/server Core.scala): a high surrogate must be followed by a low surrogate, and a
  * low surrogate never stands alone; the server answers 400 `invalid` "unpaired Unicode surrogate" otherwise. */
 export function scalar(value: string): boolean {
@@ -78,7 +82,7 @@ export class FakeChronicle {
   /** Accepted message texts and titles, in order. */
   readonly texts: string[] = [];
   readonly titles: string[] = [];
-  private readonly intents = new Map<string, { declaration: string; receipt?: IngestReceipt; live?: string }>();
+  private readonly intents = new Map<string, { declaration: UploadOpen; receipt?: IngestReceipt; live?: string }>();
   private server: Server | null = null;
   url = '';
   async start(): Promise<void> {
@@ -97,40 +101,44 @@ export class FakeChronicle {
   count(kind: string): number { return this.requests.filter(request => request === kind).length; }
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk as Buffer);
-    const body = Buffer.concat(chunks).toString('utf8');
+    const body = Buffer.concat(chunks);
     const path = (request.url ?? '').split('/').map(segment => /^[0-9a-f-]{36}$/.test(segment) ? '{id}' : segment).join('/');
     this.requests.push(`${request.method} ${path}`);
-    const json = (status: number, value: unknown): void => { response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(value)); };
-    const failure = (status: number, code: string): void => json(status, { code, message: `synthetic ${code}` });
+    assert.equal(request.headers.accept, UEBA_MEDIA_TYPE);
+    assert.match(request.headers.authorization ?? '', /^Bearer \S+$/);
+    const empty = request.method === 'GET' || path.endsWith('/abort') || path.endsWith('/commit');
+    if (empty) { assert.equal(body.length, 0); assert.equal(request.headers['content-type'], undefined); }
+    else { assert.equal(request.headers['content-type'], UEBA_MEDIA_TYPE); assert.equal(Number(request.headers['content-length']), body.byteLength); }
+    const reply = (bytes: Uint8Array, status = 200): void => { response.writeHead(status, { 'Content-Type': UEBA_MEDIA_TYPE }); response.end(bytes); };
+    const failure: Reject = (status, code) => reply(encodeUeba(Failure.binCodec(), new Failure(code, `synthetic ${code}`)), status);
     const segments = (request.url ?? '').split('/').slice(1);
-    if (request.method === 'POST' && request.url === '/api/ingest') return this.ingest(body, json, failure);
+    if (request.method === 'POST' && request.url === '/api/ingest') return this.ingest(decodeUeba(IngestRequest.binCodec(), body), reply, failure);
     if (segments[0] !== 'api' || segments[1] !== 'ingest' || segments[2] !== 'uploads') { response.writeHead(404); response.end('Not found'); return; }
     // A server before the part-upload API: no route matches, http4s answers 404 with a text body.
     if (!this.supportsUploads) { response.writeHead(404, { 'Content-Type': 'text/plain' }); response.end('Not found'); return; }
     const [id, action] = [segments[3], segments[4]];
     if (id === undefined) {
-      if (request.method === 'GET') return json(200, UploadLimits_JsonCodec.instance.encode(CODEC, this.limits));
-      return this.open(UploadOpen_JsonCodec.instance.decode(CODEC, JSON.parse(body) as unknown), json, failure);
+      if (request.method === 'GET') return reply(encodeUeba(UploadLimits.binCodec(), this.limits));
+      return this.open(decodeUeba(UploadOpen.binCodec(), body), reply, failure);
     }
     const attempt = this.attempts.get(id);
     if (attempt === undefined || (this.forgetAttempts && request.method === 'GET')) return failure(404, 'not-found');
-    if (request.method === 'GET') return json(200, this.state(attempt));
+    if (request.method === 'GET') return reply(this.state(attempt));
     if (action === 'abort') {
       if (this.failAbort) { this.failAbort = false; return failure(503, 'unavailable'); }
       if (attempt.delayedCommit === true) { attempt.delayedCommit = false; this.apply(attempt); }
       if (attempt.phase === UploadPhase.Open) attempt.phase = UploadPhase.Aborted;
-      return json(200, this.state(attempt));
+      return reply(this.state(attempt));
     }
-    if (action === 'parts') return this.part(attempt, body, request.headers['content-length'] !== undefined, response, json, failure);
-    if (action === 'commit') return this.commit(attempt, response, json, failure);
+    if (action === 'parts') return this.part(attempt, body, request.headers['content-length'] !== undefined, response, reply, failure);
+    if (action === 'commit') return this.commit(attempt, response, reply, failure);
     failure(404, 'not-found');
   }
-  private state(attempt: Attempt): unknown {
-    return UploadState_JsonCodec.instance.encode(CODEC, new UploadState(attempt.uploadId, attempt.open.requestId, attempt.phase, attempt.open.base !== undefined, attempt.parts.length, attempt.rawBytes,
+  private state(attempt: Attempt): Uint8Array {
+    return encodeUeba(UploadState.binCodec(), new UploadState(attempt.uploadId, attempt.open.requestId, attempt.phase, attempt.open.base !== undefined, attempt.parts.length, attempt.rawBytes,
       attempt.messages, attempt.parts.at(-1), attempt.phase === UploadPhase.Open ? 3600 : 0, this.limits, attempt.receipt, attempt.failure));
   }
-  private ingest(body: string, json: (status: number, value: unknown) => void, failure: (status: number, code: string) => void): void {
-    const request = IngestRequest_JsonCodec.instance.decode(CODEC, JSON.parse(body) as unknown);
+  private ingest(request: IngestRequest, reply: Reply, failure: Reject): void {
     this.ingested.push(request.requestId);
     if (!scalarSource(request.source) || !scalarMetadata(request.metadata) || !scalarMessages(request.messages) || !request.files.every(file => scalar(file.content) && scalar(file.path))) return failure(400, 'invalid');
     const key = sourceKey(request.source); const head = this.heads.get(key);
@@ -139,20 +147,19 @@ export class FakeChronicle {
     const content = request.files[0]!.content;
     const next: Head = { revision: request.expectedRevision + 1, sessionId: head?.sessionId ?? randomUUID(), digest: request.digest, rawBytes: BigInt(Buffer.byteLength(content)), messageCount: request.messages.length, chain: chain.hex, hash: createHash('sha256').update(content), rawPath: request.files[0]!.path };
     this.heads.set(key, next); this.texts.push(...request.messages.map(message => message.text)); this.titles.push(request.metadata.title);
-    json(200, IngestReceipt_JsonCodec.instance.encode(CODEC, new IngestReceipt(request.requestId, next.sessionId, next.revision, randomUUID())));
+    reply(encodeUeba(IngestReceipt.binCodec(), new IngestReceipt(request.requestId, next.sessionId, next.revision, randomUUID())));
   }
-  private open(open: UploadOpen, json: (status: number, value: unknown) => void, failure: (status: number, code: string) => void): void {
+  private open(open: UploadOpen, reply: Reply, failure: Reject): void {
     if (this.failOpen) { this.failOpen = false; return failure(503, 'unavailable'); }
     if (!scalarSource(open.source) || !scalarMetadata(open.metadata) || !scalar(open.rawPath)) return failure(400, 'invalid');
-    const declaration = JSON.stringify(UploadOpen_JsonCodec.instance.encode(CODEC, open));
     const intent = this.intents.get(open.requestId);
-    if (intent !== undefined && intent.declaration !== declaration) return failure(409, 'conflict');
+    if (intent !== undefined && !isDeepStrictEqual(intent.declaration, open)) return failure(409, 'conflict');
     if (intent?.receipt !== undefined) {
       const committed = [...this.attempts.values()].find(attempt => attempt.open.requestId === open.requestId && attempt.phase === UploadPhase.Committed)!;
-      return json(200, this.state(committed));
+      return reply(this.state(committed));
     }
     const live = intent?.live === undefined ? undefined : this.attempts.get(intent.live);
-    if (live?.phase === UploadPhase.Open) return json(200, this.state(live));
+    if (live?.phase === UploadPhase.Open) return reply(this.state(live));
     const key = sourceKey(open.source); const head = this.heads.get(key);
     if ([...this.attempts.values()].some(attempt => attempt.key === key && attempt.phase === UploadPhase.Open)) return failure(409, 'upload-busy');
     if ((head?.revision ?? 0) !== open.expectedRevision) return failure(409, 'conflict');
@@ -161,33 +168,33 @@ export class FakeChronicle {
     if (base !== undefined && (head === undefined || head.rawPath !== open.rawPath || head.digest !== base.digest || head.rawBytes !== base.rawBytes || head.messageCount !== base.messageCount || head.chain !== base.messageChain)) return failure(409, 'base-mismatch');
     const attempt: Attempt = { uploadId: randomUUID(), open, key, phase: UploadPhase.Open, parts: [], rawBytes: 0n, messages: 0,
       hash: base === undefined ? createHash('sha256') : head!.hash.copy(), chain: new MessageChain(base === undefined ? undefined : head!.chain) };
-    this.attempts.set(attempt.uploadId, attempt); this.intents.set(open.requestId, { declaration, live: attempt.uploadId });
-    json(200, this.state(attempt));
+    this.attempts.set(attempt.uploadId, attempt); this.intents.set(open.requestId, { declaration: open, live: attempt.uploadId });
+    reply(this.state(attempt));
   }
-  private part(attempt: Attempt, body: string, announced: boolean, response: ServerResponse, json: (status: number, value: unknown) => void, failure: (status: number, code: string) => void): void {
-    const part = UploadPart_JsonCodec.instance.decode(CODEC, JSON.parse(body) as unknown);
+  private part(attempt: Attempt, body: Uint8Array, announced: boolean, response: ServerResponse, reply: Reply, failure: Reject): void {
+    const part = decodeUeba(UploadPart.binCodec(), body);
     if (this.expirePart === part.ordinal) { this.expirePart = null; attempt.phase = UploadPhase.Expired; this.onExpire?.(); }
     if (attempt.phase === UploadPhase.Expired) return failure(409, 'upload-expired');
     if (this.rawTooLarge === part.ordinal) { this.rawTooLarge = null; response.writeHead(413, { 'Content-Type': 'text/html' }); response.end('<html>Request Entity Too Large</html>'); return; }
     if (attempt.phase !== UploadPhase.Open) return failure(409, 'conflict');
     if (this.failPart === part.ordinal) { this.failPart = null; return failure(503, 'unavailable'); }
-    if (part.ordinal < attempt.parts.length) return attempt.parts[part.ordinal] === part.sha256 ? json(200, this.state(attempt)) : failure(409, 'conflict');
+    if (part.ordinal < attempt.parts.length) return attempt.parts[part.ordinal] === part.sha256 ? reply(this.state(attempt)) : failure(409, 'conflict');
     if (part.ordinal > attempt.parts.length) return failure(409, 'conflict');
     const digests = part.messages.map(message => messageDigest(chainable(message)));
     if (partDigest([part.raw], digests) !== part.sha256 || !part.raw.endsWith('\n') || !scalar(part.raw) || !scalarMessages(part.messages)) return failure(400, 'invalid');
     const records = part.raw.slice(0, -1).split('\n');
     // The agreed record-cap refusal (U6): 413 with the Failure code record-too-large; other limits answer too-large.
     if (records.some(record => BigInt(Buffer.byteLength(record)) > (this.partRecordCap ?? this.limits.maxRecordBytes))) return failure(413, 'record-too-large');
-    const bytes = Buffer.byteLength(body); const large = BigInt(bytes) > this.limits.maxPartBytes;
+    const bytes = body.byteLength; const large = BigInt(bytes) > this.limits.maxPartBytes;
     if (large && (records.length !== 1 || !announced || BigInt(bytes) > this.limits.maxLargePartBytes)) return failure(413, 'too-large');
     attempt.hash.update(part.raw); for (const digest of digests) attempt.chain.extend(digest);
     this.texts.push(...part.messages.map(message => message.text));
     attempt.parts.push(part.sha256); attempt.rawBytes += BigInt(Buffer.byteLength(part.raw)); attempt.messages += part.messages.length;
     this.receivedParts.push({ uploadId: attempt.uploadId, ordinal: part.ordinal, bytes, records: records.length, large, announced });
-    json(200, this.state(attempt));
+    reply(this.state(attempt));
   }
-  private commit(attempt: Attempt, response: ServerResponse, json: (status: number, value: unknown) => void, failure: (status: number, code: string) => void): void {
-    if (attempt.phase === UploadPhase.Committed) return json(200, IngestReceipt_JsonCodec.instance.encode(CODEC, attempt.receipt!));
+  private commit(attempt: Attempt, response: ServerResponse, reply: Reply, failure: Reject): void {
+    if (attempt.phase === UploadPhase.Committed) return reply(encodeUeba(IngestReceipt.binCodec(), attempt.receipt!));
     if (this.expireCommit && attempt.phase === UploadPhase.Open) { this.expireCommit = false; attempt.phase = UploadPhase.Expired; this.onExpire?.(); }
     if (attempt.phase === UploadPhase.Expired) return failure(409, 'upload-expired');
     if (attempt.phase !== UploadPhase.Open) return failure(409, 'conflict');
@@ -200,7 +207,7 @@ export class FakeChronicle {
     if (this.delayCommit) { this.delayCommit = false; attempt.delayedCommit = true; response.destroy(); return; }
     this.apply(attempt);
     if (this.loseCommitAck) { this.loseCommitAck = false; response.destroy(); return; }
-    json(200, IngestReceipt_JsonCodec.instance.encode(CODEC, attempt.receipt!));
+    reply(encodeUeba(IngestReceipt.binCodec(), attempt.receipt!));
   }
   /** The commit itself: the attempt's content becomes the head (its checks passed). */
   private apply(attempt: Attempt): void {

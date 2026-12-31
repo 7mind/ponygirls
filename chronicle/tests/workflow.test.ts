@@ -14,7 +14,7 @@ import { chromium, type Browser } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import * as A from '../generated/typescript/chronicle/api/index.js';
-import { BaboonCodecContext } from '../generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
 
 const context = BaboonCodecContext.Default;
 const fixtureDatabasePassword = 'chronicle-test-password';
@@ -428,7 +428,7 @@ test('collector → durable archive → annotation/pgvector → generated WS and
   assert.ok(latestRaw.result.files.length > 0);
   assert.ok(latestRaw.result.files.every(file => !file.content.includes('你好 🦄')));
   assert.deepEqual(browserErrors, []);
-  assert.equal((await fetch(base + '/api/ingest', { method: 'POST', headers: { Cookie: alice.cookie, Origin: base, 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(base + '/api/ingest', { method: 'POST', headers: { Cookie: alice.cookie, Origin: base, Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE }, body: Uint8Array.of(0) })).status, 403);
   assert.equal((await fetch(base + '/api/login', { method: 'POST', headers: { Origin: 'https://untrusted.example', 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
   const urlCredential = await fetch(base + '/mcp?token=' + encodeURIComponent(token), { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) });
   assert.ok([400, 401, 403].includes(urlCredential.status), 'a valid token in a URL must never authenticate a protected endpoint');

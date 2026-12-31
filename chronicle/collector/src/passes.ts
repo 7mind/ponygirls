@@ -9,8 +9,9 @@ import { messageDigest, MessageChain, partDigest } from './chain.ts';
 import { Sha256 } from './sha256.ts';
 import type { PrivacyPolicy } from './privacy.ts';
 import type { Exclusions } from './config.ts';
-import { Message, Message_JsonCodec } from '../../generated/typescript/chronicle/api/Message.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { Message } from '../../generated/typescript/chronicle/api/Message.js';
+import { UploadPart } from '../../generated/typescript/chronicle/api/UploadPart.js';
+import { BaboonCodecContext, encodeUeba } from '../../generated/typescript/BaboonSharedRuntime.js';
 
 /** Admission evidence of one file: distinct `cwd` values with their aliases (spec §6, review B2). */
 export const EVIDENCE_LIMITS = { values: 1_024, bytes: 1_048_576, valueBytes: 4_096 } as const;
@@ -236,44 +237,58 @@ function pass(input: PreflightInput, source: OpenSource, seed: Seed, report: Pas
 }
 
 /** One encoded `UploadPart` body: whole records only. A `large` part holds one record whose part exceeds the budget. */
-export interface GeneratedPart { ordinal: number; body: string; sha256: string; rawBytes: bigint; messages: number; records: number; large: boolean; firstRecord: number }
+export interface GeneratedPart { ordinal: number; body: Uint8Array<ArrayBuffer>; sha256: string; rawBytes: bigint; messages: number; records: number; large: boolean; firstRecord: number }
 /** The delta pass 2 produced: appended to the base, it must equal the declaration. */
 export interface PartsSummary { rawBytes: bigint; messages: number; messageChain: string }
 export interface PartsInput {
   file: SourceFile; policy: PrivacyPolicy; stat: SourceStat; recordCap: number; maxMessages: number;
   /** The first record to send and its file offset: the base of an append, or 0. */
   startRecord: number; startOffset: bigint; baseChain: string;
-  partBudget: number; maxLargePartBytes: number;
+  partBudget: number; maxLargePartBytes: number; legacyPacking?: boolean;
 }
-const codec = BaboonCodecContext.Default;
-const encodeMessage = (m: ParsedMessage): string => JSON.stringify(Message_JsonCodec.instance.encode(codec, new Message(m.id, m.parentId ?? undefined, m.role, m.text, m.timestamp ?? undefined, m.recordIndex)));
-const escaped = (raw: string): string => JSON.stringify(raw).slice(1, -1);
-const partOverhead = (ordinal: number): number => Buffer.byteLength(`{"ordinal":${ordinal},"sha256":"${'0'.repeat(64)}","raw":"","messages":[]}`);
+// In compact UEBA the ordinal and list count are fixed-width. Replacing an empty string grows its one-byte
+// length prefix by one byte per additional 7 bits. Measure each record once; never serialize a growing part.
+const emptyPart = (ordinal: number): UploadPart => new UploadPart(ordinal, '0'.repeat(64), '', []);
+const EMPTY_PART_BYTES = encodeUeba(UploadPart.binCodec(), emptyPart(0)).byteLength;
+function stringGrowth(bytes: number): number {
+  let size = bytes;
+  for (let n = bytes; n >= 128; n = Math.floor(n / 128)) size++;
+  return size;
+}
+const messageBytes = (message: Message): number => encodeUeba(Message.binCodec(), message.with({ text: '' })).byteLength + stringGrowth(Buffer.byteLength(message.text));
+// Only for grouping records of a pre-cutover intent, not the body or Content-Length. Its stored ordinal and
+// lastPartSha256 bind exactly the records that fit in that collector's compact JSON, commas and escapes included.
+const legacyOverhead = (ordinal: number): number => Buffer.byteLength(JSON.stringify(UploadPart.jsonCodec().encode(BaboonCodecContext.Default, emptyPart(ordinal))));
+const legacyMessageBytes = (message: Message): number => Buffer.byteLength(JSON.stringify(Message.jsonCodec().encode(BaboonCodecContext.Default, message)));
+
 /** Greedy packing of whole records into parts of at most `budget` encoded bytes. */
 class PartPacker {
-  private raw: string[] = []; private rawEncoded: string[] = []; private messages: string[] = []; private digests: Buffer[] = [];
-  private bytes = 0; private rawBytes = 0n; private records = 0; private firstRecord = 0;
-  ordinal = 0;
-  constructor(private readonly budget: number, private readonly maxLarge: number) {}
-  private size(ordinal: number, bytes: number, messages: number): number { return partOverhead(ordinal) + bytes + Math.max(0, messages - 1); }
-  *add(index: number, raw: string, messages: ParsedMessage[], digests: Buffer[]): Generator<GeneratedPart> {
-    const line = raw + '\n'; const rawEncoded = escaped(line); const encoded = messages.map(encodeMessage);
-    const bytes = Buffer.byteLength(rawEncoded) + encoded.reduce((sum, message) => sum + Buffer.byteLength(message), 0);
-    if (this.records > 0 && this.size(this.ordinal, this.bytes + bytes, this.messages.length + encoded.length) > this.budget) yield this.emit(false);
-    if (this.records === 0) this.firstRecord = index;
-    this.raw.push(line); this.rawEncoded.push(rawEncoded); this.messages.push(...encoded); this.digests.push(...digests);
-    this.bytes += bytes; this.rawBytes += BigInt(Buffer.byteLength(line)); this.records++;
-    if (this.records === 1 && this.size(this.ordinal, this.bytes, this.messages.length) > this.budget) yield this.emit(true);
+  private raw: string[] = []; private messages: Message[] = []; private digests: Buffer[] = [];
+  private bytes = 0; private rawBytes = 0; private firstRecord = 0;
+  private ordinal = 0;
+  constructor(private readonly budget: number, private readonly maxLarge: number, private readonly legacy: boolean) {}
+  private size(bytes: number, rawBytes: number, messages: number): number {
+    return this.legacy ? legacyOverhead(this.ordinal) + bytes + Math.max(0, messages - 1) : EMPTY_PART_BYTES + bytes + stringGrowth(rawBytes);
   }
-  finish(): GeneratedPart | null { return this.records === 0 ? null : this.emit(false); }
-  private emit(large: boolean): GeneratedPart {
+  *add(index: number, raw: string, messages: ParsedMessage[], digests: Buffer[]): Generator<GeneratedPart> {
+    const line = raw + '\n'; const rawBytes = Buffer.byteLength(line);
+    const values = messages.map(m => new Message(m.id, m.parentId ?? undefined, m.role, m.text, m.timestamp ?? undefined, m.recordIndex));
+    const bytes = values.reduce((sum, m) => sum + (this.legacy ? legacyMessageBytes(m) : messageBytes(m)), this.legacy ? Buffer.byteLength(JSON.stringify(line)) - 2 : 0);
+    if (this.raw.length > 0 && this.size(this.bytes + bytes, this.rawBytes + rawBytes, this.messages.length + values.length) > this.budget) yield this.emit();
+    if (this.raw.length === 0) this.firstRecord = index;
+    this.raw.push(line); this.messages.push(...values); this.digests.push(...digests);
+    this.bytes += bytes; this.rawBytes += rawBytes;
+    if (this.raw.length === 1 && this.size(this.bytes, this.rawBytes, this.messages.length) > this.budget) yield this.emit();
+  }
+  finish(): GeneratedPart | null { return this.raw.length === 0 ? null : this.emit(); }
+  private emit(): GeneratedPart {
     const sha256 = partDigest(this.raw, this.digests);
-    const body = `{"ordinal":${this.ordinal},"sha256":"${sha256}","raw":"${this.rawEncoded.join('')}","messages":[${this.messages.join(',')}]}`;
-    const size = Buffer.byteLength(body);
-    if (size !== this.size(this.ordinal, this.bytes, this.messages.length)) throw new CollectorError('part-size-invariant');
-    if (size > (large ? this.maxLarge : this.budget)) throw new CollectorError('upload-part-too-large');
-    const part: GeneratedPart = { ordinal: this.ordinal++, body, sha256, rawBytes: this.rawBytes, messages: this.digests.length, records: this.records, large, firstRecord: this.firstRecord };
-    this.raw = []; this.rawEncoded = []; this.messages = []; this.digests = []; this.bytes = 0; this.rawBytes = 0n; this.records = 0;
+    const body = encodeUeba(UploadPart.binCodec(), new UploadPart(this.ordinal, sha256, this.raw.join(''), this.messages));
+    const large = body.byteLength > this.budget;
+    if (!this.legacy && body.byteLength !== this.size(this.bytes, this.rawBytes, this.messages.length)) throw new CollectorError('part-size-invariant');
+    if (large && (this.raw.length !== 1 || body.byteLength > this.maxLarge)) throw new CollectorError('upload-part-too-large');
+    const part: GeneratedPart = { ordinal: this.ordinal++, body, sha256, rawBytes: BigInt(this.rawBytes), messages: this.digests.length, records: this.raw.length, large, firstRecord: this.firstRecord };
+    this.raw = []; this.messages = []; this.digests = []; this.bytes = 0; this.rawBytes = 0;
     return part;
   }
 }
@@ -286,7 +301,7 @@ export function* generateParts(input: PartsInput): Generator<GeneratedPart, Part
     source = openSource(file);
     if (!sameStat(source.stat, input.stat)) throw new CollectorError('source-changed');
     const duplicates = format === 'codex' ? codexDuplicates(source, policy, input.recordCap, input.maxMessages) : null;
-    const packer = new PartPacker(input.partBudget, input.maxLargePartBytes);
+    const packer = new PartPacker(input.partBudget, input.maxLargePartBytes, input.legacyPacking === true);
     const chain = new MessageChain(input.baseChain); let rawBytes = 0n; let messages = 0;
     const [offset, first] = format === 'codex' ? [0n, 0] : [input.startOffset, input.startRecord];
     for (const line of readLines(source.descriptor, offset, source.size, first, input.recordCap)) {

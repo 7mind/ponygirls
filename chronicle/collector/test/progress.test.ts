@@ -10,21 +10,21 @@ import { randomUUID } from 'node:crypto';
 import { Collector } from '../src/collector.ts';
 import { loadConfig } from '../src/config.ts';
 import { MemorySpool, SqliteSpool } from '../src/spool.ts';
-import { HttpProgressReporter, type ProgressReporter } from '../src/progress.ts';
+import { HttpProgressReporter, ReportError, type ProgressReporter } from '../src/progress.ts';
 import { UploadError } from '../src/ingest.ts';
 import { FileSecretReader } from '../src/runtime-privacy.ts';
 import { formatCollectorStatus } from '../src/status.ts';
 import { noGit, lateClock } from './helpers.ts';
-import { CollectorProgressUpdate, CollectorProgressUpdate_JsonCodec } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
-import { CollectorProgressAck, CollectorProgressAck_JsonCodec } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
+import { CollectorProgressUpdate } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
+import { CollectorProgressAck } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
 import { CollectorPhase } from '../../generated/typescript/chronicle/api/CollectorPhase.js';
 import { CollectorCounters } from '../../generated/typescript/chronicle/api/CollectorCounters.js';
 import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 
 class ProgressSink {
   readonly reports: CollectorProgressUpdate[] = [];
-  mode: 'accept' | 'reject' | 'fail' | 'mismatch' | 'oversized' | 'malformed' | 'timeout' | 'reset' = 'accept';
+  mode: 'accept' | 'reject' | 'fail' | 'mismatch' | 'oversized' | 'malformed' | 'legacy' | 'timeout' | 'reset' = 'accept';
   accept(update: CollectorProgressUpdate): CollectorProgressAck {
     this.reports.push(update);
     if (this.mode === 'fail') throw new Error('private synthetic response must not escape');
@@ -38,17 +38,19 @@ async function harness(adapter: string) {
     assert.equal(req.method, 'POST'); assert.equal(req.url, '/api/collector/progress');
     assert.equal(req.headers.authorization, 'Bearer synthetic-token');
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-    assert.equal(typeof value['sequence'], 'string');
-    assert.equal(typeof value['uploadedBytes'], 'string');
-    assert.equal(typeof value['totalUploadBytes'], 'string');
-    const update = CollectorProgressUpdate_JsonCodec.instance.decode(BaboonCodecContext.Default, value);
+    assert.equal(req.headers.accept, UEBA_MEDIA_TYPE); assert.equal(req.headers['content-type'], UEBA_MEDIA_TYPE);
+    const update = decodeUeba(CollectorProgressUpdate.binCodec(), Buffer.concat(chunks));
+    assert.equal(typeof update.sequence, 'bigint');
+    assert.equal(typeof update.uploadedBytes, 'bigint');
+    assert.equal(typeof update.totalUploadBytes, 'bigint');
     // The connection closes under the request: no answer at all.
     if (sink.mode === 'reset') { req.socket.destroy(); return; }
     if (sink.mode === 'timeout') return;
+    if (sink.mode === 'legacy') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ sequence: String(update.sequence), accepted: true })); return; }
+    res.setHeader('Content-Type', UEBA_MEDIA_TYPE);
     if (sink.mode === 'oversized') { res.end('x'.repeat(65537)); return; }
     if (sink.mode === 'malformed') { res.end('{'); return; }
-    try { res.end(JSON.stringify(CollectorProgressAck_JsonCodec.instance.encode(BaboonCodecContext.Default, sink.accept(update)))); }
+    try { res.end(encodeUeba(CollectorProgressAck.binCodec(), sink.accept(update))); }
     catch { res.writeHead(503); res.end('private synthetic response must not escape'); }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -127,7 +129,7 @@ for (const adapter of ['dummy', 'http']) {
   }
 }
 // The cause of a failed report is kept as a bounded class, never the server's text.
-const CAUSES = { oversized: ['ack-too-large', 'acknowledgement over 64 KiB'], malformed: ['invalid-ack', 'invalid acknowledgement'],
+const CAUSES = { oversized: ['ack-too-large', 'acknowledgement over 64 KiB'], malformed: ['invalid-ack', 'invalid acknowledgement'], legacy: ['invalid-ack', 'invalid acknowledgement'],
   timeout: ['timeout:20', 'timed out after 20 ms'], fail: ['http:503', 'HTTP 503'], reject: ['not-accepted', 'not accepted by the server'],
   reset: ['connection-reset', 'connection closed by the server before an answer'] } as const;
 for (const mode of Object.keys(CAUSES) as (keyof typeof CAUSES)[]) {
@@ -149,23 +151,35 @@ for (const mode of Object.keys(CAUSES) as (keyof typeof CAUSES)[]) {
   });
 }
 
+test('GoodCommunication progress preserves i64 counts and enforces the encoded report limit before sending', async () => {
+  const h = await harness('http');
+  try {
+    const amount = 2n ** 54n + 3n;
+    const update = new CollectorProgressUpdate('synthetic', amount, randomUUID(), CollectorPhase.Uploading, new Date(0).toISOString(),
+      new CollectorCounters(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, amount), amount, amount - 1n, amount - 2n, undefined);
+    assert.equal((await h.reporter.report(update)).sequence, amount);
+    await assert.rejects(h.reporter.report(update.with({ error: 'λ'.repeat(32_768) })), error => error instanceof ReportError && error.reason === 'request-too-large');
+    assert.deepEqual(h.sink.reports, [update]);
+  } finally { await h.close(); }
+});
+
 test('GoodCommunication every report travels on a new connection: a server closing idle connections as the event loop unblocks never drops one', async () => {
   // A minimal HTTP/1.1 server that closes an idle keep-alive connection exactly IDLE_MS after its answer, without the
   // grace period Node's own server adds: the race of finding 1 of the S2 acceptance, at its boundary.
   const IDLE_MS = 50; let connections = 0;
   const server = createNetServer(socket => {
-    connections++; let buffer = ''; let idle: NodeJS.Timeout | undefined;
+    connections++; let buffer: Buffer = Buffer.alloc(0); let idle: NodeJS.Timeout | undefined;
     socket.on('error', () => {});
     socket.on('data', chunk => {
-      buffer += chunk.toString('utf8');
+      buffer = Buffer.concat([buffer, chunk]);
       for (let end = buffer.indexOf('\r\n\r\n'); end >= 0; end = buffer.indexOf('\r\n\r\n')) {
-        const head = buffer.slice(0, end); const length = Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0);
-        if (Buffer.byteLength(buffer.slice(end + 4)) < length) return;
-        const update = CollectorProgressUpdate_JsonCodec.instance.decode(BaboonCodecContext.Default, JSON.parse(buffer.slice(end + 4, end + 4 + length)) as unknown);
-        buffer = buffer.slice(end + 4 + length);
-        const ack = JSON.stringify(CollectorProgressAck_JsonCodec.instance.encode(BaboonCodecContext.Default, new CollectorProgressAck(update.sequence, true)));
+        const head = buffer.toString('ascii', 0, end); const length = Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0);
+        if (buffer.byteLength < end + 4 + length) return;
+        const update = decodeUeba(CollectorProgressUpdate.binCodec(), buffer.subarray(end + 4, end + 4 + length));
+        buffer = buffer.subarray(end + 4 + length);
+        const ack = encodeUeba(CollectorProgressAck.binCodec(), new CollectorProgressAck(update.sequence, true));
         const close = /^connection: *close$/im.test(head);
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(ack)}\r\n${close ? 'Connection: close\r\n' : ''}\r\n${ack}`);
+        socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Type: ${UEBA_MEDIA_TYPE}\r\nContent-Length: ${ack.byteLength}\r\n${close ? 'Connection: close\r\n' : ''}\r\n`), ack]));
         clearTimeout(idle);
         if (close) socket.end(); else idle = setTimeout(() => socket.destroy(), IDLE_MS);
       }
