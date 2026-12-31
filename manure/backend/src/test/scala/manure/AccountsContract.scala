@@ -317,7 +317,7 @@ abstract class AccountsContract(store: Store.AxisChoiceDef) extends FixtureContr
     yield ()
   }
 
-  check("imperative names exclude artifact creators and retired ids; a declaration colliding with an account fails startup") { f =>
+  check("imperative names exclude artifact creators, the authors of edits and retired ids; a declaration colliding with an account fails startup") { f =>
     val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val users = f.config.users.filterNot(_.id == "other").map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
@@ -333,9 +333,10 @@ abstract class AccountsContract(store: Store.AxisChoiceDef) extends FixtureContr
       for
         initialized <- f.artifacts.init(f.identity,InitUpload("creator",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
         _ <- f.metadata.transaction(_.put(initialized.artifact.copy(id=SecretCodec.artifactId(),createdByUser="carol")))
+        _ <- f.metadata.transaction(_.putEdit(Edit(initialized.artifact.id,1L,f.clock.now,Some("erin"),ValueChange(Vector(ValueEntry("k","1")),Vector.empty))))
         _ <- accounts.initialize()
-        statuses <- Vector("carol","other","dave").traverse(signup(plane,_))
-        _ <- IO(assertEquals(statuses,Vector(409,409,200)))
+        statuses <- Vector("carol","erin","other","dave").traverse(signup(plane,_))
+        _ <- IO(assertEquals(statuses,Vector(409,409,409,200)))
         dave = UserConfig("dave","human",Vector.empty,"",login=Some("dave-login"),passwordHashFile=users.head.passwordHashFile)
         _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave,Some(settings))).initialize(),"config")
         _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave)).initialize(),"config")
