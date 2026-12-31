@@ -43,7 +43,7 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     setBranch(proposal.branch, a)
     ok(mirror.fetch(remote, a))
     val b = ok(mirror.commit(repository, a, edits(put("file", "after")), meta))
-    localPushFallback(b, proposal.branch)
+    localPushFallback(b.id, proposal.branch)
     val marker = root.resolve("executed")
     val command = Files.writeString(root.resolve("command"), s"#!/bin/sh\n: > '$marker'\nexit 1\n")
     require(command.toFile.setExecutable(true))
@@ -85,14 +85,14 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     assertEquals(blobs, 0)
     val b = ok(mirror.commit(repository, a, edits(put("write", "after"), delete("remove"), put("new", "added")), meta))
     assertEquals(blobs, 2)
-    val raw = metadata(b)
+    val raw = metadata(b.id)
     val who = s"${meta.authorName} <${meta.authorEmail}> ${meta.at.getEpochSecond} +0000"
     assertEquals(raw.linesIterator.filter(_.startsWith("parent ")).toList, List("parent " + a.value))
     assert(raw.endsWith(s"author $who\ncommitter $who\n\n${meta.message}"))
     assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Updated)
     assertEquals(blobs, 2)
-    assertEquals(file(b, "keep"), Some(bytes("keep")))
-    assertEquals(ok(mirror.read(remote, b, path("keep"), 4)), FileAt.Content(bytes("keep"), FileMode.Regular))
+    assertEquals(file(b.id, "keep"), Some(bytes("keep")))
+    assertEquals(ok(mirror.read(remote, b.id, path("keep"), 4)), FileAt.Content(bytes("keep"), FileMode.Regular))
     assertEquals(blobs, 3)
   }
 
@@ -105,8 +105,8 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
       ok(mirror.fetch(remote, a))
       val b = ok(mirror.commit(repository, a, edits(delete("old")), meta))
       assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Updated)
-      assertEquals(tip(proposal.branch), Some(b))
-      assertEquals(file(b, "old"), None)
+      assertEquals(tip(proposal.branch), Some(b.id))
+      assertEquals(file(b.id, "old"), None)
     }
   }
 
@@ -162,7 +162,7 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
       |exec git "$$@"
       |""".stripMargin)
     refused(lost.push(remote, b, proposal), RemoteFailed(Operation.Push))
-    assertEquals(ok(lost.head(remote, proposal.branch)), Some(b))
+    assertEquals(ok(lost.head(remote, proposal.branch)), Some(b.id))
     assertEquals(Files.readAllLines(attempts).size, 1)
   }
 
@@ -187,7 +187,7 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     val (fetched, built) = IO.both(mirror.fetch(remote, c), mirror.commit(repository, b, edits(put("d", "d")), meta)).unsafeRunSync()
     assertEquals(fetched, Right(()))
     val d = built.fold(e => fail(e.toString), identity)
-    assertEquals(ok(mirror.changed(repository, c, d, 3)), Changed.Paths(Vector("b", "c", "d")))
+    assertEquals(ok(mirror.changed(repository, c, d.id, 3)), Changed.Paths(Vector("b", "c", "d")))
     assertEquals(ok(mirror.read(remote, a, path("a"), 1)), FileAt.Content(bytes("a"), FileMode.Regular))
   }
 }

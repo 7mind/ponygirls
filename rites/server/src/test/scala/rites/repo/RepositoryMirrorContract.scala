@@ -70,8 +70,6 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
     refused(mirror.changed(repository, b, a, 2), UnknownCommit(a))
     refused(mirror.read(remote, a, path("a"), 4), UnknownCommit(a))
     refused(mirror.commit(repository, a, edits(delete("a")), meta), UnknownCommit(a))
-    refused(mirror.push(remote, a, proposal), UnknownCommit(a))
-    refused(mirror.push(remote, b, proposal), UnknownCommit(a))
     refused(mirror.list(RepositoryId.parse("other").toOption.get, b, None, 2), UnknownCommit(b))
     val unknown = CommitId.parse("1" * b.value.length).toOption.get
     refused(mirror.fetch(remote, unknown), UnknownCommit(unknown))
@@ -115,8 +113,8 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
     assertEquals(read("link", 0), FileAt.NotAFile(EntryKind.Symlink))
     assertEquals(read("sub", 0), FileAt.NotAFile(EntryKind.Submodule))
     val b = ok(mirror.commit(repository, a, edits(put(":(glob)*", "")), meta))
-    assertEquals(ok(mirror.changed(repository, a, b, 1)), Changed.Paths(Vector(":(glob)*")))
-    assertEquals(ok(mirror.read(remote, b, path(":(glob)*"), 0)), FileAt.Content(Vector.empty, FileMode.Regular))
+    assertEquals(ok(mirror.changed(repository, a, b.id, 1)), Changed.Paths(Vector(":(glob)*")))
+    assertEquals(ok(mirror.read(remote, b.id, path(":(glob)*"), 0)), FileAt.Content(Vector.empty, FileMode.Regular))
   }
 
   check("rename counts twice and names outside the edit grammar are still visible") { f =>
@@ -140,10 +138,10 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
     refused(build(put("dir", "now a file"), delete("dir/file")), NotTheDifference(Set("dir/nested/f"), Set.empty))
     refused(build(put("single/child", "new")), NotTheDifference(Set("single"), Set.empty))
     val b = ok(build(put("dir", "now a file"), delete("dir/file"), delete("dir/nested/f"), put("single/child", "new"), delete("single")))
-    assertEquals(ok(mirror.read(remote, b, path("dir"), 20)), FileAt.Content(bytes("now a file"), FileMode.Regular))
-    assertEquals(ok(mirror.read(remote, b, path("single/child"), 3)), FileAt.Content(bytes("new"), FileMode.Regular))
+    assertEquals(ok(mirror.read(remote, b.id, path("dir"), 20)), FileAt.Content(bytes("now a file"), FileMode.Regular))
+    assertEquals(ok(mirror.read(remote, b.id, path("single/child"), 3)), FileAt.Content(bytes("new"), FileMode.Regular))
     val c = ok(build(Change.Put(path("single"), FileMode.Executable, bytes("same"))))
-    assertEquals(ok(mirror.read(remote, c, path("single"), 4)), FileAt.Content(bytes("same"), FileMode.Executable))
+    assertEquals(ok(mirror.read(remote, c.id, path("single"), 4)), FileAt.Content(bytes("same"), FileMode.Executable))
   }
 
   check("local deterministic commits; only a push anchored at the parent can publish") { f =>
@@ -152,28 +150,33 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
     ok(mirror.fetch(remote, a))
     val changes = edits(delete("erase"), put("file", "after"), put("nested/é", "added"))
     val b = ok(mirror.commit(repository, a, changes, meta))
-    assertEquals(ok(mirror.commit(repository, a, changes, meta)), b)
+    assertEquals(ok(mirror.commit(repository, a, changes, meta)).id, b.id)
     val other = CommitMeta.build("other", meta.authorName, meta.authorEmail, meta.at).toOption.get
     val c = ok(mirror.commit(repository, a, changes, other))
-    assertNotEquals(c, b)
+    assertNotEquals(c.id, b.id)
+    assertEquals(b.parent, a)
+    val second = Remote.build(RepositoryId.parse("other").toOption.get, url, None).toOption.get
+    refused(mirror.push(second, b, proposal), UnknownCommit(b.id))
     val target = proposal.branch
     assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Stale)
     assertEquals(tip(target), None)
     assertEquals(ok(mirror.head(remote, target)), None)
     setBranch(target, a)
-    assertEquals(ok(mirror.commit(repository, a, changes, meta)), b)
+    assertEquals(ok(mirror.commit(repository, a, changes, meta)).id, b.id)
     assertEquals(tip(target), Some(a))
     assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Updated)
-    assertEquals(ok(mirror.head(remote, target)), Some(b))
-    assertEquals(file(b, "erase"), None)
-    assertEquals(file(b, "file"), Some(bytes("after")))
-    assertEquals(file(b, "nested/é"), Some(bytes("added")))
+    assertEquals(ok(mirror.head(remote, target)), Some(b.id))
+    ok(mirror.fetch(second, b.id))
+    refused(mirror.push(second, b, proposal), UnknownCommit(a))
+    assertEquals(file(b.id, "erase"), None)
+    assertEquals(file(b.id, "file"), Some(bytes("after")))
+    assertEquals(file(b.id, "nested/é"), Some(bytes("added")))
     assertEquals(ok(mirror.push(remote, c, proposal)), Pushed.Stale)
     assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Stale)
-    assertEquals(tip(target), Some(b))
-    val d = ok(mirror.commit(repository, b, edits(delete("file")), meta))
+    assertEquals(tip(target), Some(b.id))
+    val d = ok(mirror.commit(repository, b.id, edits(delete("file")), meta))
     mirror.push(remote, d, proposal).unsafeRunSync() // reply lost to the caller
-    assertEquals(ok(mirror.head(remote, target)), Some(d))
+    assertEquals(ok(mirror.head(remote, target)), Some(d.id))
   }
 }
 

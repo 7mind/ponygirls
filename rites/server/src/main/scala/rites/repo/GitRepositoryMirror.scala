@@ -156,30 +156,24 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
     }
   }
 
-  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): CheckedIO[MirrorFailure, CommitId] = in(repository) { dir =>
+  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): CheckedIO[MirrorFailure, BuiltCommit] = in(repository) { dir =>
     for {
       _ <- known(dir, base)
       result <- GitCommit.build(git, dir, base, changes, meta)
-    } yield { admit(dir, result); result }
-  }
-
-  private def parentOf(dir: Path, commit: CommitId): Either[MirrorFailure, CommitId] = {
-    val raw = git.local(dir, List("cat-file", "commit", commit.value), bound = Int.MaxValue).stdout
-    val parents = text(raw).linesIterator.takeWhile(_.nonEmpty).collect { case s"parent $id" => objectId(id) }.toList
-    parents match {
-      case List(parent) => known(dir, parent).map(_ => parent)
-      case _ => Left(UnknownCommit(commit))
+    } yield {
+      admit(dir, result)
+      new BuiltCommit(result, base)
     }
   }
 
-  def push(remote: Remote, commit: CommitId, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = in(remote.repository) { dir =>
+  def push(remote: Remote, commit: BuiltCommit, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = in(remote.repository) { dir =>
     val target = ref(branch.branch)
     for {
-      _ <- known(dir, commit)
-      parent <- parentOf(dir, commit)
+      _ <- known(dir, commit.id)
+      _ <- known(dir, commit.parent)
       // A thin pack may try to delta a modified file against the absent parent blob.
-      out <- git.contact(remote, Push, dir, List("push", "--no-thin", "--porcelain", s"--force-with-lease=$target:${parent.value}", "--",
-        remote.url, s"${commit.value}:$target"))
+      out <- git.contact(remote, Push, dir, List("push", "--no-thin", "--porcelain", s"--force-with-lease=$target:${commit.parent.value}", "--",
+        remote.url, s"${commit.id.value}:$target"))
       result <- {
         val lines = text(out.stdout).linesIterator
         // '=' is already up to date: no move from the parent was performed.

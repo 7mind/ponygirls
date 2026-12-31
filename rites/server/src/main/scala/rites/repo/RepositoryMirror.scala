@@ -14,6 +14,7 @@ enum FileAt {
   case Absent, TooLarge
   case NotAFile(kind: EntryKind)
 }
+final class BuiltCommit private[repo] (val id: CommitId, val parent: CommitId)
 enum Pushed { case Updated, Stale }
 enum Operation { case Head, Fetch, Read, Push }
 enum MirrorFailure {
@@ -34,8 +35,8 @@ trait RepositoryMirror[F[+_, +_]] {
   def list(repository: RepositoryId, commit: CommitId, directory: Option[RepoPath], limit: Int): F[MirrorFailure, Listing]
   def read(remote: Remote, commit: CommitId, path: RepoPath, maxBytes: Int): F[MirrorFailure, FileAt]
   /** Deterministic, local only. Refuses any difference other than precisely the specified puts and removals. */
-  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): F[MirrorFailure, CommitId]
+  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): F[MirrorFailure, BuiltCommit]
   /** Compare and swap from the single available parent; missing or moved branch is Stale. On remote
     * failure the outcome is unknown: settle with head, not a retry. */
-  def push(remote: Remote, commit: CommitId, branch: ProposalBranch): F[MirrorFailure, Pushed]
+  def push(remote: Remote, commit: BuiltCommit, branch: ProposalBranch): F[MirrorFailure, Pushed]
 }

@@ -110,7 +110,7 @@ final class MemoryRepositoryMirror extends RepositoryMirror[CheckedIO] {
       }
     }
   }
-  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): CheckedIO[MirrorFailure, CommitId] = IO {
+  def commit(repository: RepositoryId, base: CommitId, changes: ChangeSet, meta: CommitMeta): CheckedIO[MirrorFailure, BuiltCommit] = IO {
     for {
       before <- lookup(repository, base)
       tree = applyChanges(before.tree, changes)
@@ -119,19 +119,18 @@ final class MemoryRepositoryMirror extends RepositoryMirror[CheckedIO] {
       val snapshot = Snapshot(Some(base), tree)
       val id = idOf(snapshot, meta)
       available.update((repository, id), snapshot)
-      id
+      new BuiltCommit(id, base)
     }
   }
-  def push(remote: Remote, commit: CommitId, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = IO {
+  def push(remote: Remote, commit: BuiltCommit, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = IO {
     for {
-      snapshot <- lookup(remote.repository, commit)
-      parent <- snapshot.parent.toRight(UnknownCommit(commit))
-      _ <- lookup(remote.repository, parent)
+      snapshot <- lookup(remote.repository, commit.id)
+      _ <- lookup(remote.repository, commit.parent)
     } yield at(remote.url) { origin =>
-      if (!origin.branches.get(branch.branch).contains(parent)) Pushed.Stale
+      if (!origin.branches.get(branch.branch).contains(commit.parent)) Pushed.Stale
       else {
-        origin.commits += commit -> snapshot
-        origin.branches += branch.branch -> commit
+        origin.commits += commit.id -> snapshot
+        origin.branches += branch.branch -> commit.id
         Pushed.Updated
       }
     }
