@@ -49,10 +49,16 @@ rites-worker   WORKSPACE MODEL_CONFIG TIMEOUT_SECONDS     # Nix package
   the credential stays in memory.
 - `TIMEOUT_SECONDS` — hard wall-clock deadline over the whole worker tree.
 
-stdin: exactly one `RunRequest` frame (EOF-terminated, <= 1 MiB). The
-supervisor validates it fully before launching anything; the worker
-re-validates. stdout: exactly one `RunResult` frame bound to the request
-`runId`. Exit 0 iff a bound frame was emitted.
+stdin: exactly one `RunRequest` frame. The supervisor validates it fully
+before launching anything; the worker re-validates. stdout: exactly one
+`RunResult` frame bound to the request `runId`. Exit 0 iff a bound frame was
+emitted. Both coordinator/supervisor and supervisor/worker pipes carry a
+four-byte unsigned **big-endian** payload length, then that many compact
+Baboon UEBA bytes, then EOF. The 1 MiB cap includes the prefix. There is no
+newline terminator; JSON, truncation, extra bytes and multiple frames are
+invalid. The supervisor arms its child-drain deadline at the declared frame
+end without waiting for EOF. This protocol does not apply to the Pi SDK's
+local tool calls or operator-supplied JSON model configuration.
 
 Result selection (a bound frame is necessary, never sufficient): deadline
 expiry before full tree reaping => `Cancelled/"deadline"` (overrides a

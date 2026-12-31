@@ -1,15 +1,17 @@
 package rites
 
 import io.circe.Json
+import java.nio.ByteBuffer
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermission
-import java.time.Instant
 import java.util.UUID
-import rites.worker.RunOutcome
-import scala.sys.process.*
+import ponygirls.wire.Ueba
+import rites.worker.{ModelSelection, RunOutcome, RunRequest, RunResult}
 
 final class AgentRunnerTest extends munit.FunSuite {
-  private val runId = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+  private val runId = UUID.fromString("12345678-9abc-4def-8012-3456789ab00a")
+  private def frame(payload: Array[Byte]): Array[Byte] = ByteBuffer.allocate(4).putInt(payload.length).array() ++ payload
+  private def completion(id: UUID): Array[Byte] = Ueba.encode(RunResult.codecUeba, RunResult("0.1.0", id, RunOutcome.Completed, None))
   private def quote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
   private def model: ModelConfig = {
     val document = Json.obj(
@@ -25,10 +27,11 @@ final class AgentRunnerTest extends munit.FunSuite {
   }
   private def worker(root: Path, report: Path, succeed: Boolean): Path = {
     val script = root.resolve("fake-worker")
-    val output = if (succeed) "printf '%s\\n' '{\"protocolVersion\":\"0.1.0\",\"runId\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"outcome\":\"Completed\",\"failureCode\":null}'" else "exit 1"
+    val response = Files.write(report.resolve("response"), frame(completion(runId)))
+    val output = if (succeed) s"cat ${quote(response.toString)}" else "exit 1"
     Files.writeString(script, s"""#!/bin/sh
 set -eu
-cat >/dev/null
+cat >${quote(report.resolve("request").toString)}
 readlink -f "$$2" >${quote(report.resolve("provided-path").toString)}
 stat -c '%a' "$$(dirname "$$2")" >${quote(report.resolve("directory-mode").toString)}
 stat -c '%a' "$$2" >${quote(report.resolve("file-mode").toString)}
@@ -59,8 +62,22 @@ $output
   }
   test("completed worker receives exact model fragment only through private outside-workspace config") {
     val (runner, selected, workspace, observed, cache) = fixture(true)
-    assertEquals(runner.run(workspace, "Synthetic prompt", runId, selected), RunOutcome.Completed)
+    val prompt = "Synthetic prompt Δ\n🐎"
+    assertEquals(runner.run(workspace, prompt, runId, selected), RunOutcome.Completed)
+    val bytes = Files.readAllBytes(observed.resolve("request"))
+    assertEquals(ByteBuffer.wrap(bytes).getInt(), bytes.length - 4)
+    val expected = RunRequest("0.1.0", runId, prompt, ModelSelection(selected.provider, selected.model, selected.thinkingLevel))
+    assertEquals(Ueba.decode(RunRequest.codecUeba, bytes.drop(4)).toOption, Some(expected))
     assertBoundary(observed, selected, workspace)
+  }
+  test("reject old, ambiguous, malformed and unbound worker completions even on a clean exit") {
+    val (runner, selected, workspace, observed, _) = fixture(true)
+    val payload = completion(runId)
+    val old = s"""{"protocolVersion":"0.1.0","runId":"$runId","outcome":"Completed","failureCode":null}""".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    for (response <- List(old, frame(old), frame(payload).dropRight(1), frame(payload) ++ frame(payload), frame(payload :+ 0.toByte), frame(completion(UUID.randomUUID())))) {
+      Files.write(observed.resolve("response"), response)
+      assertEquals(intercept[DomainError](runner.run(workspace, "Synthetic prompt", runId, selected)).code, "worker-protocol")
+    }
   }
   test("failed worker also cleans private outside-workspace config") {
     val (runner, selected, workspace, observed, cache) = fixture(false)

@@ -1,6 +1,6 @@
 // Service status must be visible, must visibly fail when unreachable, and
 // must never present stale success values as fresh. Includes the real-deadline
-// chunked-body regression: 200 headers + partial JSON then a stalled stream
+// chunked-body regression: 200 headers + partial UEBA then a stalled stream
 // must settle at the production 10 s deadline (no shortened timer).
 import assert from 'node:assert/strict';
 import { check, scene, triggerPoll, settlePoll } from './harness.mjs';
@@ -38,6 +38,25 @@ export async function run(env, counts) {
     } finally {
       fixture.setStatusMode('ok');
       await close();
+    }
+  });
+
+  await check(counts, 'the browser rejects legacy success and proxy errors instead of treating them as Rites data', async () => {
+    for (const status of [200, 503]) {
+      const { page, close } = await scene(browser, origin, { user: 'alice' });
+      try {
+        await page.getByText('scheduler enabled', { exact: true }).waitFor();
+        await page.route('**/api/status', route => route.fulfill({
+          status, headers: { 'X-Rites-User': 'user-alice' },
+          json: status === 200 ? { queuedRuns: '331', activeRuns: '9', schedulerEnabled: true } : { code: 'proxy-error' },
+        }));
+        await triggerPoll(page);
+        await page.getByText('Status unavailable.', { exact: false }).waitFor();
+        const text = await statusRegionText(page);
+        assert.ok(!text.includes('proxy-error') && !text.includes('queued runs:'));
+      } finally {
+        await close();
+      }
     }
   });
 

@@ -1,9 +1,10 @@
 package rites
 
 import io.circe.Json
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import java.nio.file.attribute.{PosixFilePermission, PosixFilePermissions}
+import ponygirls.wire.Ueba
 import rites.worker.{ModelSelection, RunOutcome, RunRequest, RunResult}
 import scala.jdk.CollectionConverters.*
 
@@ -36,19 +37,22 @@ final class ProcessAgentRunner(config: Config) extends AgentRunner {
     val paths = scala.util.Using.resource(Files.walk(root))(_.iterator.asScala.toList.sorted.reverse)
     paths.foreach(Files.deleteIfExists)
   }
+  // Both pipes carry one uint32 big-endian byte length and exactly that many compact UEBA bytes.
+  private val maxFrameBytes = 1024 * 1024
   private def runWithSecret(workspace: Path, prompt: String, runId: java.util.UUID, model: ModelConfig, secretPath: Path, home: Path): RunOutcome = {
     val selection = ModelSelection(model.provider, model.model, model.thinkingLevel)
     val request = RunRequest("0.1.0", runId, prompt, selection)
-    val stdin = (JsonSupport.encode(RunRequest.codecJson, request).noSpaces + "\n").getBytes(StandardCharsets.UTF_8)
-    Check(stdin.length <= 1048576, "invalid", "worker input exceeds bound")
-    val output = Processes.run(List(config.workerCommand, workspace.toString, secretPath.toString, config.scheduler.runTimeoutSeconds.toString), workspace, Processes.pathEnvironment + ("HOME" -> home.toString), stdin, 1048576, config.scheduler.runTimeoutSeconds + 5, "deadline")
+    val payload = Ueba.encode(RunRequest.codecUeba, request)
+    Check(payload.length <= maxFrameBytes - 4, "invalid", "worker input exceeds bound")
+    val stdin = ByteBuffer.allocate(4 + payload.length).putInt(payload.length).put(payload).array()
+    val output = Processes.run(List(config.workerCommand, workspace.toString, secretPath.toString, config.scheduler.runTimeoutSeconds.toString), workspace, Processes.pathEnvironment + ("HOME" -> home.toString), stdin, maxFrameBytes, config.scheduler.runTimeoutSeconds + 5, "deadline")
     // A deadline/worker tree failure above overrides any previously captured completion.
-    val deadlineFailure = output.code != 0
-    val result = try JsonSupport.decode(RunResult.codecJson, JsonSupport.parse(new String(output.stdout, StandardCharsets.UTF_8))) catch { case _: DomainError => throw DomainError("worker-protocol", "invalid worker response") }
-    Check(!deadlineFailure && result.protocolVersion == "0.1.0" && result.runId == runId, "worker-protocol", "worker exit or identity mismatch")
+    Check(output.code == 0 && output.stdout.length > 4 && ByteBuffer.wrap(output.stdout).getInt() == output.stdout.length - 4, "worker-protocol", "invalid worker frame or exit")
+    val result = Ueba.decode(RunResult.codecUeba, output.stdout.drop(4)).fold(_ => throw DomainError("worker-protocol", "invalid worker response"), identity)
+    Check(result.protocolVersion == request.protocolVersion && result.runId == runId, "worker-protocol", "worker identity mismatch")
     result.outcome match {
       case RunOutcome.Completed => Check(result.failureCode.isEmpty, "worker-protocol", "completion cannot carry a failure"); RunOutcome.Completed
-      case RunOutcome.Failed | RunOutcome.Cancelled => Check(result.failureCode.exists(c => c.nonEmpty && c.length <= 128 && c.matches("[a-z0-9-]+")), "worker-protocol", "invalid terminal failure"); result.outcome
+      case RunOutcome.Failed | RunOutcome.Cancelled => Check(result.failureCode.exists(_.matches("[a-z][a-z0-9-]{0,63}")), "worker-protocol", "invalid terminal failure"); result.outcome
     }
   }
 }

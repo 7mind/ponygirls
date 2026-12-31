@@ -11,8 +11,10 @@ web/tsconfig.json`) in the packaged layout (root `index.html` plus `web/` and
 `generated/`) and implements the documented REST contract (ABI 0.2.0:
 sessions/cookies, revisions and conflicts, role checks, write-only credential
 secrets, OAuth client metadata, run idempotency, `X-Rites-User` identity
-echo, same-origin + `Content-Type: application/json` mutation rules) against a
-fully in-memory dataset with synthetic names only.
+echo, same-origin mutations, `Accept: application/x-baboon-ueba` and matching
+body media except for empty logout) against an in-memory synthetic dataset.
+`wire.mjs` projects fixture values through the generated codecs on both sides
+of the HTTP boundary; it is also used by the native acceptance client.
 
 The fixture is **not** the real Rites backend. Passing here proves the UI's
 behavior against the contract; it does not prove backend conformance. The

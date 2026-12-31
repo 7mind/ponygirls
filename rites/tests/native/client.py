@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import http.client
 import json
+import subprocess
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
+from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
 
 
 JsonObject = dict[str, object]
 NO_BODY = object()
+UEBA = 'application/x-baboon-ueba'
 
 
 @dataclass(frozen=True)
@@ -32,9 +35,13 @@ class LoopbackTransport:
         self.timeout_seconds = timeout_seconds
 
     def request(self, method: str, path: str, body: object, headers: Mapping[str, str]) -> Response:
+        # Third-party forge/model fixtures and their private controls only.
+        payload = None if body is NO_BODY else json.dumps(body, separators=(",", ":")).encode()
+        return self.exchange(method, path, payload, headers)
+
+    def exchange(self, method: str, path: str, payload: bytes | None, headers: Mapping[str, str]) -> Response:
         if not path.startswith("/") or "://" in path:
             raise ValueError("request path must remain on the loopback origin")
-        payload = None if body is NO_BODY else json.dumps(body, separators=(",", ":")).encode()
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_seconds)
         try:
             connection.request(method, self.prefix + path, body=payload, headers=dict(headers))
@@ -42,18 +49,41 @@ class LoopbackTransport:
             data = raw.read(2 * 1024 * 1024 + 1)
             if len(data) > 2 * 1024 * 1024:
                 raise AssertionError("HTTP response exceeded acceptance bound")
-            content_type = raw.headers.get("Content-Type", "").split(";", 1)[0]
-            parsed: object
-            if not data:
-                parsed = None
-            elif content_type == "application/json":
-                parsed = json.loads(data)
-            else:
-                parsed = data.decode("utf-8", errors="replace")
             response_headers = {key.lower(): value for key, value in raw.headers.items()}
-            return Response(raw.status, response_headers, parsed)
+            return Response(raw.status, response_headers, self.decode(method, path, raw, data))
         finally:
             connection.close()
+
+    def decode(self, method: str, path: str, raw: http.client.HTTPResponse, data: bytes) -> object:
+        if not data:
+            return None
+        if raw.headers.get("Content-Type", "").split(";", 1)[0] == "application/json":
+            return json.loads(data)
+        return data.decode("utf-8", errors="replace")
+
+
+class ApiTransport(LoopbackTransport):
+    def codec(self, data: bytes, method: str, path: str, *status: str) -> bytes:
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("ueba.mjs")), method, path, *status],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=self.timeout_seconds,
+        )
+        if result.returncode != 0:
+            raise AssertionError(f"{method} {path}: Baboon client codec failed")
+        return result.stdout
+
+    def request(self, method: str, path: str, body: object, headers: Mapping[str, str]) -> Response:
+        wire_headers = {**headers, "Accept": UEBA}
+        payload = None
+        if body is not NO_BODY:
+            wire_headers["Content-Type"] = UEBA
+            payload = self.codec(json.dumps(body).encode(), method, path)
+        return self.exchange(method, path, payload, wire_headers)
+
+    def decode(self, method: str, path: str, raw: http.client.HTTPResponse, data: bytes) -> object:
+        if [value.lower() for value in raw.headers.get_all("Content-Type", [])] != [UEBA]:
+            raise AssertionError(f"{method} {path}: HTTP {raw.status} did not return UEBA")
+        return json.loads(self.codec(data, method, path, str(raw.status)))
 
 
 class FixtureControl:
@@ -102,7 +132,7 @@ class FixtureControl:
 
 class ApiSession:
     def __init__(self, base_url: str, login: str, user_id: str, password: str):
-        self.transport = LoopbackTransport(base_url, 15)
+        self.transport = ApiTransport(base_url, 15)
         self.base_url = base_url
         self.login_name = login
         self.user_id = user_id
@@ -113,7 +143,7 @@ class ApiSession:
         self.cookie = ""
         response = self.transport.request(
             "POST", "/api/login", {"login": self.login_name, "password": self.password},
-            {"Origin": self.base_url, "Content-Type": "application/json", "X-Rites-Version": "0.2.0"},
+            {"Origin": self.base_url, "X-Rites-Version": "0.2.0"},
         )
         if response.status != 200 or not isinstance(response.json, dict):
             raise AssertionError(f"login failed with HTTP {response.status}")
@@ -131,18 +161,16 @@ class ApiSession:
         return response.json
 
     def request(self, method: str, path: str, body: object, expected_status: int | set[int], authenticated: bool) -> Response:
-        headers = {"Origin": self.base_url, "X-Rites-Version": "0.2.0", "Accept": "application/json"}
+        headers = {"Origin": self.base_url, "X-Rites-Version": "0.2.0"}
         if authenticated:
             if not self.cookie:
                 raise AssertionError("authenticated request requires a current session")
             headers["Cookie"] = self.cookie
             headers["X-Rites-User"] = self.user_id
-        if body is not NO_BODY:
-            headers["Content-Type"] = "application/json"
         response = self.transport.request(method, path, body, headers)
         expected = {expected_status} if isinstance(expected_status, int) else expected_status
         if response.status not in expected:
-            code = response.json.get("code") if isinstance(response.json, dict) else "non-json"
+            code = response.json.get("code") if isinstance(response.json, dict) else "invalid-reply"
             raise AssertionError(f"{method} {path}: expected HTTP {sorted(expected)}, got {response.status} ({code})")
         if authenticated and response.status < 400 and response.headers.get("x-rites-user") != self.user_id:
             raise AssertionError(f"{method} {path}: authenticated actor echo missing or incorrect")
@@ -151,11 +179,11 @@ class ApiSession:
     def object(self, method: str, path: str, body: object, expected_status: int | set[int] = 200, authenticated: bool = True) -> JsonObject:
         response = self.request(method, path, body, expected_status, authenticated)
         if not isinstance(response.json, dict):
-            raise AssertionError(f"{method} {path}: expected JSON object")
+            raise AssertionError(f"{method} {path}: expected a typed API reply")
         return response.json
 
     def logout(self) -> None:
-        self.object("POST", "/api/logout", {})
+        self.object("POST", "/api/logout", NO_BODY)
         self.cookie = ""
 
     def run(self, run_id: str) -> JsonObject:

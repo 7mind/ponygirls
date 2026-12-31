@@ -74,6 +74,8 @@ export async function run(env, counts) {
       assert.equal(await page.getByRole('table', { name: 'Repositories', exact: true }).count(), 0, 'repository table must be gone');
       assert.equal(await page.getByRole('dialog').count(), 0, 'no dialogs remain after logout');
       assert.equal(await page.locator('input[name="secret"], input[name="refreshToken"]').count(), 0, 'no credential secret inputs remain after logout');
+      await page.reload();
+      await page.getByRole('heading', { name: 'Sign in to Rites', exact: true }).waitFor();
     } finally {
       await close();
     }
