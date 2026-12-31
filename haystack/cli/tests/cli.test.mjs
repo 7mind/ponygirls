@@ -10,6 +10,21 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {WebSocketServer} from 'ws';
 import {terminalProcess} from './pty.mjs';
+import * as api from '../dist/generated/typescript/haystack/api/index.js';
+import {BaboonCodecContext,decodeUeba,encodeUeba,UEBA_MEDIA_TYPE} from '../dist/generated/typescript/BaboonSharedRuntime.js';
+import {decodeAccountRequest,encodeAccountResponse} from '../dist/cli/src/account-ueba.js';
+
+// The loopback server chooses the generated types independently of the CLI route table.
+const domain={
+ '/api/versions':[null,api.VersionInfo], '/api/v1/health':[null,api.Ack], '/api/v1/whoami':[null,api.Identity],
+ '/api/v1/get':[api.GetRequest,api.Item], '/api/v1/put':[api.PutRequest,api.PutResult],
+ '/api/v1/history':[api.HistoryRequest,api.HistoryResult], '/api/v1/search':[api.SearchRequest,api.SearchResult],
+ '/api/v1/query/analyze':[api.QueryRequest,api.AnalyzeResult], '/api/v1/complete':[api.QueryRequest,api.CompletionResult],
+ '/api/v1/values':[api.ValuesRequest,api.ValuesResult], '/api/v1/capabilities':[null,api.RetrievalCapabilities],
+ '/api/v1/retrieve':[api.RetrieveRequest,api.RetrieveResult],
+};
+const encode=(type,value)=>encodeUeba(type.binCodec(),type.jsonCodec().decode(BaboonCodecContext.Default,value));
+const decode=(type,bytes)=>type.jsonCodec().encode(BaboonCodecContext.Default,decodeUeba(type.binCodec(),bytes));
 const cli=fileURLToPath(new URL('../dist/cli/src/main.js',import.meta.url));
 const token='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const secret=Buffer.alloc(32,1).toString('base64url');
@@ -24,12 +39,26 @@ function ok(result){assert.equal(result.code,0,result.stderr);return JSON.parse(
 function fault(result,exit,code){assert.equal(result.code,exit,result.stderr);assert.equal(result.stdout,'');assert.equal(JSON.parse(result.stderr).error.code,code);}
 before(async()=>{
  home=await mkdtemp(path.join(os.tmpdir(),'haystack-cli-'));
- server=http.createServer(async(req,res)=>{const chunks=[];for await(const c of req)chunks.push(c);const raw=Buffer.concat(chunks).toString();const body=raw?JSON.parse(raw):undefined;hits.push({method:req.method,url:req.url,headers:req.headers,body});
- const send=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(typeof value==='string'?value:JSON.stringify(value));};
+ server=http.createServer(async(req,res)=>{
+ const chunks=[];for await(const c of req)chunks.push(c);const raw=Buffer.concat(chunks);
+ assert.equal(req.headers.accept,UEBA_MEDIA_TYPE);
+ const account=req.url.startsWith('/api/account/v1');
+ const mutation=account?req.method==='POST':domain[req.url][0]!==null;
+ assert.equal(req.method,mutation?'POST':'GET');
+ assert.equal(req.headers['content-type'],mutation?UEBA_MEDIA_TYPE:undefined);
+ if(!mutation)assert.equal(raw.length,0);
+ const body=!mutation?undefined:account?decodeAccountRequest(req.method,req.url,raw):decode(domain[req.url][0],raw);
+ hits.push({method:req.method,url:req.url,headers:req.headers,body,raw});
+ const sendBytes=(bytes,status=200,type=UEBA_MEDIA_TYPE)=>{res.writeHead(status,{'content-type':type});res.end(bytes);};
+ const send=(value,status=200)=>sendBytes(account?encodeAccountResponse(req.method,req.url,status,value):encode(status>=400?api.Failure:domain[req.url][1],value),status);
  const fail=(code,status=400)=>send({code,message:'CANARY-SECRET-PASSWORD',spans:[],currentRevision:null},status);
  if(mode==='redirect'){res.writeHead(307,{location:base+'/api/v1/health'});res.end();return;}
- if(mode==='oversize'){send(' '.repeat(1024*1024));return;}
- if(mode==='malformed'){send('{');return;}
+ if(mode==='oversize'){sendBytes(Buffer.alloc(1024*1024));return;}
+ if(mode==='malformed'){sendBytes(Buffer.of(0));return;}
+ if(mode==='trailing'){sendBytes(Buffer.concat([encode(api.Ack,{ok:true}),Buffer.of(0)]));return;}
+ if(mode==='legacy'){sendBytes('{"ok":true}',200,'application/json');return;}
+ if(mode==='mislabeled'){sendBytes(encode(api.Ack,{ok:true}),200,'application/json');return;}
+ if(mode==='legacy-error'){sendBytes('{"code":"unauthorized","message":"CANARY","spans":[]}',401,'application/json');return;}
  if(mode==='delay'){setTimeout(()=>send({ok:true}),1000);return;}
  if(req.headers['x-haystack-version']!=='1.0.0'&&req.url!=='/api/versions'){fail('version-mismatch');return;}
  if(req.url==='/api/v1/health')return send({ok:true});
@@ -47,19 +76,35 @@ before(async()=>{
  if(req.url==='/api/v1/put'){
  const prev=replays.get(body.requestId);if(prev){if(prev.body!==JSON.stringify(body))return fail('replay-conflict',409);return send({...prev.result,replayed:true,...(mode==='wrong-replay-revision'?{revision:99}:{})});}
  const current=items.get(body.key);if((current?.revision??0)!==body.expectedRevision)return fail('conflict',409);
- const result={key:body.key,revision:body.expectedRevision+1,metadata,replayed:false};items.set(body.key,{key:body.key,revision:result.revision,document:body.document,metadata});replays.set(body.requestId,{body:JSON.stringify(body),result});putEffects.push(body);if(mode==='wrong-put-revision')return send({...result,revision:99});if(lose){lose=false;req.socket.destroy();return;}if(mode==='post-put-auth'){mode='normal';return fail('unauthorized',401);}if(badResponse){badResponse=false;return send({key:body.key});}return send(result);}
+ const result={key:body.key,revision:body.expectedRevision+1,metadata,replayed:false};items.set(body.key,{key:body.key,revision:result.revision,document:body.document,metadata});replays.set(body.requestId,{body:JSON.stringify(body),result});putEffects.push(body);if(mode==='wrong-put-revision')return send({...result,revision:99});if(lose){lose=false;req.socket.destroy();return;}if(mode==='post-put-auth'){mode='normal';return fail('unauthorized',401);}if(badResponse){badResponse=false;return sendBytes(encode(api.PutResult,result).slice(0,-1));}return send(result);}
  if(req.url==='/api/v1/get'){if(mode==='error-details')return send({code:'conflict',message:'CANARY-UNTRUSTED',currentRevision:17,spans:[]},409);const item=items.get(body.key);return item?send(item):fail('not-found',404);}
  if(req.url==='/api/v1/history')return send({revisions:mode==='empty-history'?[]:[{revision:1,modifiedAt:metadata.modifiedAt,modifiedBy:'bot',tokenId:'worker'}]});
  if(mode==='slow-pages'&&req.url==='/api/v1/search'){if(!body.cursor&&swapTokenFile!==undefined)await writeFile(swapTokenFile,secret+'\n',{mode:0o600});res.on('close',()=>slowPages.push({cursor:body.cursor,finished:res.writableEnded}));setTimeout(()=>send({items:[],cursor:body.cursor?null:'slow-cursor'}),400);return;}
  if(req.url==='/api/v1/search')return send({items:[...items.values()].map(v=>({key:v.key,project:'p',item:'i',revision:v.revision,title:'horse\u001b[31m',docType:'fact',status:'actual',importance:'low',humanAttention:'cleared',tags:[],modifiedAt:metadata.modifiedAt,modifiedBy:'bot'})),cursor:body.cursor?null:'opaque-cursor'});
  if(req.url==='/api/v1/capabilities'&&req.method==='GET')return send({modes:retrievalModes});
- if(req.url==='/api/v1/retrieve'){if(refusedModes.has(body.mode)){const [code,status,message]=refusedModes.get(body.mode);return send({code,message,spans:[],currentRevision:null},status);}return send(`{"sources":[],"mode":"${body.mode}","countScope":"ExactMatches","total":9223372036854775807,"rankingLimit":null,"pending":"${retrievalPending}"}`);}
+ if(req.url==='/api/v1/retrieve'){if(refusedModes.has(body.mode)){const [code,status,message]=refusedModes.get(body.mode);return send({code,message,spans:[],currentRevision:null},status);}return send({sources:[],mode:body.mode,countScope:'ExactMatches',total:'9223372036854775807',rankingLimit:null,pending:retrievalPending});}
  if(req.url==='/api/v1/query/analyze'){if(mode==='error-spans')return send({code:'invalid-query',message:'CANARY-UNTRUSTED',currentRevision:null,spans:[{start:2,end:5,message:'CANARY-UNTRUSTED'}]},400);return send({valid:true,spans:[]});}
  if(req.url==='/api/v1/complete')return send({suggestions:mode==='empty-completions'?[]:['type:fact']});
  if(req.url==='/api/v1/values')return send({values:mode==='empty-values'?[]:['fact']});
  return fail('unavailable',503);
  });await new Promise(r=>server.listen(0,'127.0.0.1',r));base=`http://127.0.0.1:${server.address().port}`;
- wss=new WebSocketServer({server,path:'/api/v1/live',verifyClient:(info,done)=>{if(mode==='hang-upgrade')return;done(info.req.headers.origin===base&&info.req.headers.cookie===`haystack-dev=${secret}`&&!info.req.headers.authorization);}});wss.on('connection',ws=>{ws.on('message',bytes=>{const frame=JSON.parse(bytes);if(frame.kind==='ping')ws.send(JSON.stringify({...frame,kind:'pong',serverTs:Date.now()}));});setTimeout(()=>ws.send(JSON.stringify({kind:'changed',key:liveKey,revision:99,nonce:null,clientTs:null,serverTs:null})),20);if(mode==='flood'){const timer=setInterval(()=>{if(ws.readyState===1&&ws.bufferedAmount<65536)ws.send(JSON.stringify({kind:'changed',key:'p'.repeat(220)+':'+ 'i'.repeat(220),revision:1,nonce:null,clientTs:null,serverTs:null}));},1);ws.on('close',()=>clearInterval(timer));}});
+ wss=new WebSocketServer({server,path:'/api/v1/live',verifyClient:(info,done)=>{if(mode==='hang-upgrade')return;done(info.req.headers.origin===base&&info.req.headers.cookie===`haystack-dev=${secret}`&&!info.req.headers.authorization);}});
+ wss.on('connection',ws=>{
+  ws.on('message',(bytes,binary)=>{
+   assert.ok(binary);
+   const frame=decode(api.LiveFrame,bytes);
+   assert.equal(frame.kind,'ping');
+   ws.send(encode(api.LiveFrame,{...frame,kind:'pong',serverTs:Date.now()}));
+  });
+  const changed={kind:'changed',key:liveKey,revision:99,nonce:null,clientTs:null,serverTs:null};
+  const event=mode==='legacy-frame'?JSON.stringify(changed):encode(api.LiveFrame,changed);
+  setTimeout(()=>ws.send(event),20);
+  if(mode==='flood'){
+   const frame=encode(api.LiveFrame,{...changed,key:'p'.repeat(220)+':'+ 'i'.repeat(220),revision:1});
+   const timer=setInterval(()=>{if(ws.readyState===1&&ws.bufferedAmount<65536)ws.send(frame);},1);
+   ws.on('close',()=>clearInterval(timer));
+  }
+ });
 });
 after(async()=>{wss.close();await new Promise(r=>server.close(r));await rm(home,{recursive:true,force:true});});
 test('help and version are credential/state/network lazy; human default under pipe',async()=>{
@@ -134,7 +179,7 @@ test('lost ACK retains immutable private operation and blocks fresh writes until
  lose=true;const failed=await run(['put','p:lost','--file','-','--expected-revision','0','--request-id','0193e8d5-6f5c-7a1b-8c2d-000000000002','--json','--allow-http'],{},doc);fault(failed,7,'uncertain-write');assert.ok(!failed.stderr.includes('horse'));
  const beforePending=hits.length;const pending=ok(await run(['pending','--json','--allow-http'],{HAYSTACK_TOKEN:'intentionally-unavailable-token'}));assert.equal(hits.length,beforePending);assert.equal(pending.result.operation.requestId,'0193e8d5-6f5c-7a1b-8c2d-000000000002');
  const before=hits.filter(h=>h.url==='/api/v1/put').length;fault(await run(['put','p:fresh','--file','-','--expected-revision','0','--json','--allow-http'],{},doc),7,'pending-write');assert.equal(hits.filter(h=>h.url==='/api/v1/put').length,before);
- const replay=ok(await run(['replay','--json','--allow-http']));assert.equal(replay.result.replayed,true);const calls=hits.filter(h=>h.url==='/api/v1/put'&&h.body.key==='p:lost');assert.deepEqual(calls[0].body,calls[1].body);
+ const replay=ok(await run(['replay','--json','--allow-http']));assert.equal(replay.result.replayed,true);const calls=hits.filter(h=>h.url==='/api/v1/put'&&h.body.key==='p:lost');assert.deepEqual(calls[0].body,calls[1].body);assert.deepEqual(calls[0].raw,calls[1].raw);
 });
 test('malformed successful write response remains uncertain, reconcile replays original ID',async()=>{
  badResponse=true;fault(await run(['put','p:badack','--file','-','--expected-revision','0','--json','--allow-http'],{},doc),7,'uncertain-write');assert.equal(ok(await run(['reconcile','--json','--allow-http'])).result.replayed,true);
@@ -173,10 +218,13 @@ test('non-replayable token issue lost response is blocked, never blind-retried',
  const count=hits.length;fault(await run(['token','issue','--name','lost','--secret-file',destination,'--json','--allow-http']),7,'pending-account');assert.equal(hits.length,count);
 });
 test('redirects, malformed/oversized replies and timeouts are sanitized and never followed',async()=>{
- for(const [value,extra,code] of [['redirect',[],'redirect-refused'],['malformed',[],'invalid-response'],['oversize',['--max-response-bytes','1024'],'too-large'],['delay',['--timeout-ms','100'],'unavailable']]){mode=value;const n=hits.length;const result=await run(['health','--json','--allow-http',...extra]);fault(result,6,code);assert.equal(hits.length,n+1);assert.ok(!result.stderr.includes('CANARY'));}mode='normal';
+ for(const [value,extra,code] of [['redirect',[],'redirect-refused'],['malformed',[],'invalid-response'],['trailing',[],'invalid-response'],['legacy',[],'invalid-response'],['legacy-error',[],'invalid-response'],['mislabeled',[],'invalid-response'],['oversize',['--max-response-bytes','1024'],'too-large'],['delay',['--timeout-ms','100'],'unavailable']]){mode=value;const n=hits.length;const result=await run(['health','--json','--allow-http',...extra]);fault(result,6,code);assert.equal(hits.length,n+1);assert.ok(!result.stderr.includes('CANARY'));}mode='normal';
 });
 test('watch has bounded cancellation and clean NDJSON frames',async()=>{
  const result=await run(['watch','--json','--allow-http','--duration-ms','150','--max-events','1']);assert.equal(result.code,0,result.stderr);assert.equal(result.stderr,'');const lines=result.stdout.trim().split('\n').map(JSON.parse);assert.equal(lines.length,1);assert.equal(lines[0].event.kind,'changed');assert.equal(lines[0].event.revision,99);
+});
+test('watch rejects a legacy text event without printing it',async()=>{
+ mode='legacy-frame';try{fault(await run(['watch','--json','--allow-http','--duration-ms','1000','--max-events','1']),6,'invalid-response');}finally{mode='normal';}
 });
 test('state symlinks fail closed; session never leaks across origins',async()=>{
  const alternate=await mkdtemp(path.join(os.tmpdir(),'haystack-cli-link-'));const link=path.join(alternate,'state');await symlink(path.join(home,'state'),link);

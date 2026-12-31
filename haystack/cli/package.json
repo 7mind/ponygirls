@@ -10,7 +10,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && cp \"${ACCOUNT_WEB_ROOT:-../../shared/account-web}/account-ueba.js\" dist/cli/src/",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test --test-concurrency=1 tests/*.test.mjs",
     "test:real": "npm run build && bash tests/run-real.sh"

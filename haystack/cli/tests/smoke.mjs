@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { encodeUeba, UEBA_MEDIA_TYPE } from '../dist/generated/typescript/BaboonSharedRuntime.js';
+import { Identity, VersionInfo } from '../dist/generated/typescript/haystack/api/index.js';
 
 const executable = process.env.HAYSTACK_CLI_EXECUTABLE;
 assert.ok(executable, 'HAYSTACK_CLI_EXECUTABLE must name the installed wrapper');
@@ -21,8 +23,10 @@ before(async () => {
     request.resume();
     if (request.url === '/api/v1/put') { request.socket.destroy(); return; }
     if (request.url === '/api/v1/whoami') whoamiAuthorization.push(request.headers.authorization);
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(request.url === '/api/versions' ? { current: '1.0.0', minimum: '1.0.0', supported: ['1.0.0'] } : { userId: 'bot', userType: 'agent', tokenId: 'worker', activityProjectId: 'corporate-activity' }));
+    assert.equal(request.headers.accept, UEBA_MEDIA_TYPE);
+    response.writeHead(200, { 'content-type': UEBA_MEDIA_TYPE });
+    response.end(request.url === '/api/versions' ? encodeUeba(VersionInfo.binCodec(), new VersionInfo('1.0.0', '1.0.0', ['1.0.0']))
+      : encodeUeba(Identity.binCodec(), new Identity('bot', 'agent', 'worker', 'corporate-activity')));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;

@@ -19,10 +19,8 @@ function cookie(client:Client,response:Response):string {
 }
 export async function login(client:Client,name:string,password:string):Promise<unknown> {
   // A login deliberately replaces only a presented session, never an API bearer.
-  const saved=await client.state.read('session');const extra:Record<string,string>={Origin:client.config.origin};
-  if(saved!==undefined){const credentials=await client.credentials();Object.assign(extra,credentials);}
-  const result=await client.raw('/api/account/v1/login',{login:name,password},'POST',false,extra);
-  const {check}=await import('./protocol.ts');if(!check(loginSchema,result.body))return fail('invalid-response','invalid login response',6);
+  const saved=await client.state.read('session');
+  const result=await client.account('/login',{login:name,password},'POST',loginSchema,undefined,saved!==undefined);
   const pair=cookie(client,result.response);await client.state.replace('session',{cookie:pair});return result.body;
 }
 export async function account(client:Client):Promise<unknown> {return(await current(client)).body;}
