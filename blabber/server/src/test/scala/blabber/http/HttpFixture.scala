@@ -130,10 +130,13 @@ object Backend {
   * given: its accounts, its chat store), the log lines they wrote, the live hub, and the published
   * configuration a test reloads. `storage`: the composition under the routes. `told`: whether the account layer tells the hub of ended credentials and changed
   * accounts (as in production); without it a socket learns of them only by its own checks. `app` serves through a
-  * WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
+  * WebSocket builder of its own; a listener passes its own to [[Http.app]]. `hang` and `again`: what [[whenLogged]]
+  * and [[restarted]] do, which only the routes of [[Routes.over]] can: routes that a suite composed itself have a log
+  * and a storage of that suite's making. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val accounts: AccountLayer, val clock: TestClock, val lines: Ref[IO, Vector[String]],
   val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO], val storage: BlabberStorage,
-  providers: SignInProviders[CheckedIO]) {
+  providers: SignInProviders[CheckedIO], hang: (String => Boolean, IO[Unit]) => IO[Unit] = (_, _) => Routes.composedElsewhere,
+  again: AuthConfig => Resource[IO, Routes] = _ => Resource.eval(Routes.composedElsewhere)) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
@@ -213,6 +216,15 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   /** Installs and publishes `config` as a reload does, loaded with the identity providers of the routes, and tells
     * what it changed. */
   def reload(config: AuthConfig): IO[Either[Throwable, BlabberAuth]] = accounts.reload(IO(BlabberAuth.withDigests(config, DigestReader.Bounded, providers)))
+  /** `step` runs once, when the service next writes a line of its log for which `of` holds: after the line is among
+    * [[lines]] and before whoever wrote it goes on. One step waits at a time. */
+  def whenLogged(of: String => Boolean)(step: IO[Unit]): IO[Unit] = hang(of, step)
+  /** The service started again on the storage of these routes, as the process that follows another on a store: under
+    * `config`, loaded with identity providers of its own and installed as `Main` installs the configuration of a
+    * start; with a log of its own, and with the clock of these routes ([[clock]]) for its accounts. From then on the
+    * storage's chat units judge their callers by what the new start publishes, and these routes are asked nothing
+    * more. */
+  def restarted(config: AuthConfig): Resource[IO, Routes] = again(config)
 
   def attach(token: String, session: String, nick: String, room: String = "deploy-sync", topic: Option[String] = None, accept: api.Accept = api.Accept.Room): IO[Reply] =
     call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
@@ -250,22 +262,42 @@ object Routes {
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits, backend: Backend, told: Boolean,
     search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, Routes] =
     over(limits, store, live, backend, told, search, webRoot).map(_._1)
+  private def composedElsewhere[A]: IO[A] =
+    IO.raiseError(new IllegalStateException("test wiring: only the routes of Routes.over hang a step on their log or start again on their storage"))
+  /** What the starts of the service on one store have in common in a test, as the processes that serve one database:
+    * the storage composition, the clock, and the published configuration of the start that began last, by which the
+    * storage's chat units judge their callers. */
+  private final class Ground(val storage: BlabberStorage, val clock: TestClock, val serving: AtomicReference[Option[PublishedAuth]])
+
   /** The routes with the store they were built over, for a test that holds it (a store with barriers). */
   def over[S <: ChatStore](limits: Limits, store: ChatStore => S, live: LiveLimits, backend: Backend, told: Boolean,
     search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, (Routes, S)] = for {
+    clock <- Resource.eval(IO(new TestClock(Fixtures.Start)))
+    serving <- Resource.eval(IO(new AtomicReference(Option.empty[PublishedAuth])))
+    // As `Main`: the storage is built over the published configuration, here that of the start that serves on it.
+    storage <- backend.create(clock, new blabber.auth.Standing(() =>
+      serving.get.getOrElse(throw new IllegalStateException("test wiring: a caller's standing was asked of a storage no start serves on")).current))
+    started <- start(limits, store, live, told, search, webRoot, new Ground(storage, clock, serving), _ => Accounts.auth)
+  } yield started
+  /** One start of the service on `ground`, under the configuration `initial` loads with the start's identity providers. */
+  private def start[S <: ChatStore](limits: Limits, store: ChatStore => S, live: LiveLimits, told: Boolean, search: blabber.support.SearchSetup,
+    webRoot: Option[java.nio.file.Path], ground: Ground, initial: SignInProviders[CheckedIO] => BlabberAuth): Resource[IO, (Routes, S)] = for {
     pages <- Resource.eval(WebRoot.load(webRoot))
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
+    hung <- Resource.eval(Ref.of[IO, Option[(String => Boolean, IO[Unit])]](None))
     connections <- Resource.eval(Connections.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
     sessions <- Resource.eval(Ref.of[IO, Map[String, Session]](Map.empty))
-    log = (line: String) => lines.update(_ :+ line)
-    clock = new TestClock(Fixtures.Start)
-    // As `Main`: the published configuration, the storage built over it, the account layer on the storage's accounts
-    // with the installation of declared ids in the storage's unit, then the installation.
-    published = new PublishedAuth(Accounts.auth)
-    storage <- backend.create(clock, new blabber.auth.Standing(() => published.current))
-    // As `Main`: the runtime of the accounts holds the identity providers that every reload is loaded with.
+    log = (line: String) => lines.update(_ :+ line) *>
+      hung.modify(waiting => if (waiting.exists(_._1(line))) (None, waiting.fold(IO.unit)(_._2)) else (waiting, IO.unit)).flatten
+    clock = ground.clock
+    storage = ground.storage
+    // As `Main`: the identity providers of the command, which the configuration of the start and every reload are
+    // loaded with and the runtime of the accounts holds; the published configuration; the account layer on the
+    // storage's accounts with the installation of declared ids in the storage's unit, then the installation.
     registry <- providers
+    published <- Resource.eval(IO(new PublishedAuth(initial(registry))))
+    _ <- Resource.eval(IO(ground.serving.set(Some(published))))
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2, registry).evalMap { runtime =>
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
@@ -273,7 +305,7 @@ object Routes {
         IndexingPolicy.defaults, Http.json, Http.labelled, Http.BodyReadTimeout, log)
     }
     built = store(storage.chat)
-    _ <- Resource.eval(accounts.install(Accounts.auth))
+    _ <- Resource.eval(accounts.install(published.current))
     world <- Resource.eval(World.create(built, built, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
     reads = new LiveReads[CheckedIO] {
@@ -285,7 +317,9 @@ object Routes {
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.chat, world.search, hub, connections,
-    new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage, registry), built)
+    new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage, registry,
+    (of, step) => hung.set(Some((of, step))),
+    config => start(limits, store, live, told, search, webRoot, ground, BlabberAuth.withDigests(config, DigestReader.Bounded, _)).map(_._1)), built)
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, Backend.memory, told = true)
   def create(limits: Limits, store: ChatStore => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = create(limits, identity)
