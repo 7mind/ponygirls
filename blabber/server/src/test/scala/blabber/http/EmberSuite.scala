@@ -80,7 +80,7 @@ final class EmberSuite extends ChatSuite {
     s"POST /api/v1/$operation HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $token\r\nAccept: ${Ueba.MediaType}\r\nContent-Type: ${Ueba.MediaType}\r\nContent-Length: ${bytes.length}\r\n\r\n"
       .getBytes(StandardCharsets.US_ASCII) ++ bytes
   }
-  /** One response of a connection that stays open: its status line and body. */
+  /** One response, including the status line and headers. */
   private def response(input: InputStream): (String, Array[Byte]) = {
     val head = new StringBuilder
     while (!head.endsWith("\r\n\r\n")) {
@@ -91,10 +91,30 @@ final class EmberSuite extends ChatSuite {
     val lines = head.toString.linesIterator.toVector
     val length = lines.collectFirst { case line if line.toLowerCase.startsWith("content-length:") => line.drop(15).trim.toInt }.getOrElse(fail("no Content-Length"))
     assert(lines.exists(_.equalsIgnoreCase(s"Content-Type: ${Ueba.MediaType}")))
-    (lines.head, input.readNBytes(length))
+    (head.toString, input.readNBytes(length))
   }
   private def connect(server: Listening): IO[Socket] = IO.blocking(new Socket("127.0.0.1", server.address.getPort))
   private def write(socket: Socket, bytes: Array[Byte]): IO[Unit] = IO.blocking { socket.getOutputStream.write(bytes); socket.getOutputStream.flush() }
+
+  // Regression: a client reused a connection that advertised keep-alive after a partially read search, and was reset.
+  check("a fully read chunked refusal permits reuse; an over-bound chunked body is answered with 413 and closes the connection") { server =>
+    // Too large for search, but history must read all of it before refusing it as an invalid DTO.
+    val bytes = new Array[Byte](24 * 1024)
+    def chunked(operation: String): Array[Byte] =
+      (s"POST /api/v1/$operation HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${Accounts.Alice}\r\n" +
+        s"Accept: ${Ueba.MediaType}\r\nContent-Type: ${Ueba.MediaType}\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n${bytes.length.toHexString}\r\n")
+        .getBytes(StandardCharsets.US_ASCII) ++ bytes ++ "\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
+    Resource.make(connect(server))(socket => IO.blocking(socket.close())).use { socket => for {
+      _ <- write(socket, chunked("history"))
+      invalid <- IO.blocking(response(socket.getInputStream))
+      _ = assert(invalid._1.startsWith("HTTP/1.1 400") && Ueba.decode(api.Failure.codecUeba, invalid._2).exists(_.code == "invalid"))
+      _ <- write(socket, chunked("search"))
+      refused <- IO.blocking(response(socket.getInputStream))
+      _ = assert(refused._1.startsWith("HTTP/1.1 413") && Ueba.decode(api.Failure.codecUeba, refused._2).exists(_.code == "too-large"))
+      _ = assertEquals(refused._1.linesIterator.map(_.toLowerCase).filter(_.startsWith("connection:")).toList, List("connection: close"))
+      _ <- eventually("the server closed the interrupted upload")(server.routes.connections.count.map(_ == 0))
+    } yield () }
+  }
 
   check("a client that disconnects from a long poll leaves no waiter behind, without the pull's time passing") { server => for {
     // Attached in process: the socket below is the listener's only connection.

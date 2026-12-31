@@ -244,6 +244,10 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       val result = if (modelsResponse && !UebaHttp.accepts(request)) IO.pure((UebaHttp.notAcceptable, None))
         else IO.defer(operation).map((answer, caller) => (deliver(answer), caller)).handleErrorWith {
           case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
+          // We stopped a chunked body at the byte cap. Ember cannot reuse that connection; do not advertise
+          // keep-alive to a client about to send its next request. Fully read domain refusals are unaffected.
+          case TooLarge if request.isChunked =>
+            IO.pure((refused(TooLarge, modelsResponse = false).putHeaders(Header.Raw(CIString("Connection"), "close")), None))
           case error => failure(route, error, modelsResponse).map(answer => (deliver(answer), None))
         }
       result.flatMap { case (response, caller) =>
