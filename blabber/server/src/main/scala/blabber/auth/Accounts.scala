@@ -9,7 +9,7 @@ import distage.{ModuleDef, Tag, TagKK}
 import io.circe.Json
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountReads, AccountUser, Authority, Captured, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
+import ponygirls.auth.{AccountEvent, AccountFailure, AccountLifecycle, AccountReads, AccountUser, Authority, Captured, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
   CallerRefusal, CallerRefused, ClientAddress, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
 import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, Refusal, SecureAttribute, SessionCookies}
@@ -26,10 +26,13 @@ object Accounts {
   /** Session cookies: `__Host-blabber` on HTTPS, `blabber-dev` on an origin listed as plain HTTP (design 4.4). */
   val Cookies: SessionCookies = SessionCookies("__Host-blabber", "blabber-dev", CookieValue.Trimmed)
 
+  /** `events`: the writer of the service's account events ([[AccountPlanes.audit]]). The service has no other
+    * construction: with the writer, the installation of a start and of a reload ends the accounts that nobody can
+    * sign in to and writes an event of each (`shared/service-auth`, "The accounts that nobody can sign in to"). */
   def service(storage: AccountStorage, current: () => BlabberAuth, runtime: ImperativeRuntime, indexing: IndexingPolicy,
-    installation: DeclaredInstallation[BlabberAuth], lifecycle: AccountLifecycle): DeclarativeAccountService[BlabberAuth] =
+    installation: DeclaredInstallation[BlabberAuth], lifecycle: AccountLifecycle, events: AccountEvent => IO[Unit]): DeclarativeAccountService[BlabberAuth] =
     new DeclarativeAccountService[BlabberAuth](storage, current, runtime, IndexingService.Blabber, indexing, BearerSecretPasswords.Refused, installation,
-      lifecycle)
+      lifecycle, Some(events))
 
   def callers(service: DeclarativeAccountService[BlabberAuth]): ServiceCallers[BlabberAuth, Identified] =
     new ServiceCallers[BlabberAuth, Identified](service, ServiceCallerSettings[BlabberAuth, Identified](_.originPolicy, Cookies, SecureAttribute.Last,
@@ -193,12 +196,15 @@ final class AccountOrigins(current: () => BlabberAuth) extends LiveSessions with
   * The plane's sign-in window and credential gate guard every password sign-in. Live sockets are ended by credential id
   * through the service's lifecycle, not by the plane. */
 object AccountPlanes {
+  /** The writer of the account events: one JSON object of an event's fields on one line of `log`. The plane writes
+    * the events of its replies through it, and the service those of an installation, which no reply carries. */
+  def audit(log: String => IO[Unit]): AccountEvent => IO[Unit] =
+    event => log(Json.obj(event.fields.map((name, value) => name -> Json.fromString(value))*).noSpaces)
   def apply(service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth, respond: (Status, Json) => Response[IO],
-    delivered: (Response[IO], ponygirls.auth.Captured) => Response[IO], bodyTimeout: FiniteDuration, log: String => IO[Unit]): AccountPlane[BlabberAuth] =
+    delivered: (Response[IO], ponygirls.auth.Captured) => Response[IO], bodyTimeout: FiniteDuration, audit: AccountEvent => IO[Unit]): AccountPlane[BlabberAuth] =
     new AccountPlane[BlabberAuth](service, AccountPlaneSettings[BlabberAuth](
       current = current, origins = _.originPolicy, cookies = Accounts.Cookies, cookieOrder = SecureAttribute.Last, respond = respond,
-      failureCode = Accounts.accountCode, status = Accounts.accountStatus,
-      audit = event => log(Json.obj(event.fields.map((name, value) => name -> Json.fromString(value))*).noSpaces),
+      failureCode = Accounts.accountCode, status = Accounts.accountStatus, audit = audit,
       endSession = _ => IO.unit, clientAddress = Accounts.clientAddress, admitted = _ => (), delivered = delivered, bodyTimeout = bodyTimeout,
       retryAfterOn503 = true))
   /** The plane's routes. The account protocol requires `Retry-After` on every `503`; one the plane raises outside its
@@ -279,19 +285,21 @@ object AccountLayer {
       make[DirectoryInstallation].fromValue(declared)
       make[DeclaredUnit[CheckedIO]].from[StorageInstallation]
       make[DeclaredInstallation[BlabberAuth]].from((ids: DeclaredIds[CheckedIO]) => DeclaredInstallation.Own[BlabberAuth](s => ids.install(s).rethrow))
+      // One writer of the account events, for the plane's replies and for the service's installations.
+      make[AccountEvent => IO[Unit]].fromValue(AccountPlanes.audit(log))
       make[DeclarativeAccountService[BlabberAuth]].from {
-        (current: () => BlabberAuth, live: Deferred[IO, LiveHub], installation: DeclaredInstallation[BlabberAuth]) =>
+        (current: () => BlabberAuth, live: Deferred[IO, LiveHub], installation: DeclaredInstallation[BlabberAuth], audit: AccountEvent => IO[Unit]) =>
           Accounts.service(storage, current, runtime, indexing, installation, AccountLifecycle.Observed(
             credentialEnded = id => live.tryGet.flatMap(_.traverse_(_.endSession(id))),
-            accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))), log = log))
+            accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))), log = log), audit)
       }
       make[ServiceCallers[BlabberAuth, Identified]].from((service: DeclarativeAccountService[BlabberAuth]) => Accounts.callers(service))
       make[AccountDirectory[CheckedIO]].from[SharedDirectory]
       make[CredentialReads[CheckedIO, Request[IO]]].from[HttpCredentialReads]
       make[AccountCallers]
       make[AccountOrigins]
-      make[AccountPlane[BlabberAuth]].from { (service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth) =>
-        AccountPlanes(service, current, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId), bodyTimeout, log)
+      make[AccountPlane[BlabberAuth]].from { (service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth, audit: AccountEvent => IO[Unit]) =>
+        AccountPlanes(service, current, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId), bodyTimeout, audit)
       }
       make[AccountLayer]
     }

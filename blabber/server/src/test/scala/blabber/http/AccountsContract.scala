@@ -1,6 +1,7 @@
 package blabber.http
 
 import blabber.api
+import blabber.auth.AuthConfig
 import blabber.domain.{Caller, LiveLimits}
 import blabber.storage.ChatStore
 import blabber.support.{BatchingPullStore, ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket, SearchSetup}
@@ -14,7 +15,7 @@ import org.http4s.{Header, Method, Request}
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import ponygirls.auth.{Totp, UnitsOpen}
-import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
+import ponygirls.auth.boundary.{DeclaredIdentityConfig, DeclaredTokenConfig, DeclaredUserConfig, IdentityConfig, ProviderConfig, RuleConfig, SignInConfig}
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -138,8 +139,9 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     }
   private def revoke(routes: Routes, session: Session, id: String): IO[Unit] =
     acting(routes, session, Method.POST, s"/tokens/$id/revoke", Some(Json.obj())).map(ok("token revocation")).void
-  private def reloaded(routes: Routes, users: Vector[DeclaredUserConfig]): IO[Unit] =
-    routes.reload(Accounts.config(users)).map(result => assert(result.isRight, s"a reload refused: ${result.left.toOption.map(_.getClass.getSimpleName)}"))
+  private def reloaded(routes: Routes, users: Vector[DeclaredUserConfig]): IO[Unit] = reloaded(routes, Accounts.config(users))
+  private def reloaded(routes: Routes, config: AuthConfig): IO[Unit] =
+    routes.reload(config).map(result => assert(result.isRight, s"a reload refused: ${result.left.toOption.map(_.getClass.getSimpleName)}"))
   private def changed(id: String)(change: DeclaredUserConfig => DeclaredUserConfig): Vector[DeclaredUserConfig] =
     Accounts.users.map(user => if (user.id == id) change(user) else user)
 
@@ -849,6 +851,123 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       // A domain route renews a browser session's cookie on its answer.
       rooms <- routes.browserGet("/api/v1/rooms", "alice")
       _ = assert(renews(rooms, alice.cookie), "a domain answer renews the session's cookie")
+    } yield ()
+  }
+
+  // ---- one account per person: what a provider identity signed in to before configuration assigned it to a declared
+  // user is ended by the installation of that configuration, at a start and at a reload (`shared/service-auth`, "The
+  // accounts that nobody can sign in to") ----
+
+  private def text(value: String): Json = Json.fromString(value)
+  /** The provider `people`, of the kind `dummy` of a mock world, which asks nobody: a callback whose `code` is a
+    * person's id signs that person in. A rule admits Stan's team; Gail's and Gus's is for review. */
+  private val People: SignInConfig = SignInConfig(None, SignInConfig.StandardSessionDays, SignInConfig.StandardOtherwise, SignInConfig.StandardPasswordForm,
+    Vector(ProviderConfig("people", "dummy", true, "People", Json.obj("people" -> Json.fromValues(Vector("stan" -> "staff", "gail" -> "guests", "gus" -> "guests").map { (id, team) =>
+      Json.obj("id" -> text(id), "scope" -> text("people.test"), "subject" -> text(s"subject-of-$id"), "login" -> text(id), "name" -> text(s"Person $id"),
+        "asserted" -> Json.obj("team" -> Json.arr(text(team))))
+    })))),
+    Vector("staff" -> "admit", "guests" -> "review").map((team, outcome) => RuleConfig(team, "people", false, Vector("team" -> Vector(team)), None, outcome)))
+  /** The fixture's accounts with imperative accounts on and provider sign-in. `assigned`: the people whose identity
+    * the configuration assigns, each to a declared user. */
+  private def signedOn(assigned: (String, String)*): AuthConfig = Accounts.imperative(Accounts.config(Accounts.users)).copy(sso = Some(People),
+    identities = assigned.toVector.map((person, user) => DeclaredIdentityConfig(user, "people", IdentityConfig(None, s"subject-of-$person"))))
+  /** A provider sign-in of the person `id` as a browser makes it: the start, then the callback as the provider's site
+    * sends the browser to it, with the flow cookie of the start and neither an `Origin` nor a session cookie. Where
+    * the callback sent the browser, and the session cookie it set, when it set one. */
+  private def arrive(routes: Routes, id: String): IO[(Option[String], Option[String])] = {
+    def cookie(reply: Reply, name: String): Option[String] = reply.all("Set-Cookie").find(_.startsWith(name + "=")).map(_.takeWhile(_ != ';')).filter(_ != name + "=")
+    for {
+      start <- routes.account(Method.POST, "/sso/people/start", None, Some(Json.obj("returnTo" -> text("/")))).map(ok("the start of a provider sign-in"))
+      flow = cookie(start, Routes.Cookie + "-sso").getOrElse(fail("a start without the flow cookie"))
+      back = start.json.hcursor.get[String]("location").fold(_ => fail("a start without a location"), org.http4s.Uri.unsafeFromString).withQueryParam("code", id)
+      done <- routes.send(Request[IO](Method.GET, org.http4s.Uri(path = back.path, query = back.query)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
+        Header.Raw(CIString("Sec-Fetch-Site"), "cross-site"), Header.Raw(CIString("Cookie"), flow)))
+    } yield (done.header("Location"), cookie(done, Routes.Cookie))
+  }
+  private def whoami(routes: Routes, session: Session): IO[Reply] = routes.send(routes.asBrowser(routes.request(Method.GET, "/api/v1/whoami", None, None), session))
+  /** The session of the account a rule admits, which the provider sign-in of the person `id` made. */
+  private def admitted(routes: Routes, id: String): IO[Session] = arrive(routes, id).flatMap { (_, cookie) =>
+    val held = cookie.getOrElse(fail(s"the provider sign-in of $id set no session cookie"))
+    routes.send(routes.request(Method.GET, "/api/v1/whoami", None, None).putHeaders(Header.Raw(CIString("Cookie"), held), Header.Raw(CIString("Origin"), Accounts.Origin)))
+      .map(reply => ok("whoami")(reply).as(api.Identity.codecJson)).map(identity => Session(held, identity.actor, identity.tokenId))
+  }
+  /** The lines of the log that tell of an account a reconciliation ended, each as the fields of its event. */
+  private def superseded(lines: Vector[String]): Vector[Map[String, String]] =
+    lines.flatMap(line => io.circe.parser.parse(line).toOption.flatMap(_.as[Map[String, String]].toOption)).filter(_.get("event").contains("account.sso.superseded"))
+
+  check("a start under a configuration that assigns provider identities to declared users ends what those identities signed in to, before it serves: an application and an approved account that nobody signed in to are deleted, an account in use is disabled and its session and its token authenticate no more, and the log has one line for each") { f =>
+    val first = f.routes
+    for {
+      _ <- reloaded(first, signedOn())
+      applied <- List("gail", "gus").traverse(arrive(first, _))
+      _ = assertEquals(applied, List("gail", "gus").map(id => (Some(s"/#account-sso=pending&provider=people&user=$id"), None)))
+      root <- first.signIn("root")
+      _ <- acting(first, root, Method.POST, "/admin/users/gus/approve", Some(Json.obj())).map(ok("the approval"))
+      stan <- admitted(first, "stan")
+      (_, token) <- issue(first, stan)
+      held <- (whoami(first, stan), first.get("/api/v1/whoami", Some(token))).tupled
+      _ = assertEquals((held._1.status, held._2.status), (200, 200))
+      _ <- first.restarted(signedOn("gail" -> "alice", "gus" -> "bob", "stan" -> "root")).use { second =>
+        for {
+          // What the start left, before any request of an administrator.
+          ended <- (whoami(second, stan), second.get("/api/v1/whoami", Some(token))).tupled
+          _ = assertEquals((ended._1.status, ended._2.status), (401, 401), "the session and the token of the account in use after the start")
+          written <- second.lines.get.map(superseded)
+          _ = assertEquals(written.map(event => (event.get("target"), event.get("outcome"), event.get("declared"))).sorted,
+            Vector(("gail", "deleted", "alice"), ("gus", "deleted", "bob"), ("stan", "disabled", "root")).map((account, outcome, user) => (Option(account), Option(outcome), Option(user))))
+          administrator <- second.signIn("root")
+          users <- acting(second, administrator, Method.GET, "/admin/users", None).map(ok("the users list")).map { reply =>
+            reply.json.hcursor.get[Vector[Json]]("users").fold(_ => fail("a users list without users"), identity).flatMap(user => user.hcursor.get[String]("id").toOption.map(_ -> user)).toMap
+          }
+          _ = assertEquals(users.keySet.intersect(Set("gail", "gus")), Set.empty[String])
+          _ = assertEquals(users.get("stan").map(user => (user.hcursor.get[String]("status").toOption, user.hcursor.downField("superseded").get[String]("by").toOption)),
+            Some((Some("disabled"), Some("root"))))
+          // The list reconciles too: it found nothing left to end.
+          after <- second.lines.get.map(superseded)
+          _ = assertEquals(after, written)
+        } yield ()
+      }
+    } yield ()
+  }
+
+  check("a reload that assigns the identity of an account to a declared user has ended that account before it publishes: when the log has the line of it, the account's session authenticates no more, the published configuration is the one of before, and a request of the imperative core is unavailable; once published, the identity signs in the declared user") { f =>
+    val routes = f.routes
+    val assigning = signedOn("stan" -> "alice")
+    for {
+      _ <- reloaded(routes, signedOn())
+      stan <- admitted(routes, "stan")
+      root <- routes.signIn("root")
+      between <- IO.ref(Option.empty[(Vector[DeclaredIdentityConfig], Reply, Reply, (Option[String], Option[String]))])
+      _ <- routes.whenLogged(line => superseded(Vector(line)).exists(_.get("target").contains("stan"))) {
+        (IO(routes.accounts.current.config.identities), whoami(routes, stan), acting(routes, root, Method.GET, "/admin/users", None), arrive(routes, "stan")).tupled
+          .flatMap(seen => between.set(Some(seen)))
+      }
+      _ <- reloaded(routes, assigning)
+      (published, session, list, signIn) <- between.get.map(_.getOrElse(fail("the reload wrote no line of the account it was to end")))
+      _ = assertEquals(published, Vector.empty, "the identities that the published configuration assigned when the account had been ended")
+      _ = assertEquals(session.status, 401, "the session of the account when the line of its end was written")
+      _ = assertEquals((list.status, list.code, list.header("Retry-After").nonEmpty), (503, Some("unavailable"), true))
+      _ = assertEquals(signIn, (Some("/#account-sso=unavailable"), None))
+      _ = assertEquals(routes.accounts.current.config.identities, assigning.identities)
+      declared <- arrive(routes, "stan")
+      _ = assertEquals((declared._1, declared._2.nonEmpty), (Some("/#account-sso=ok&provider=people&user=alice"), true))
+    } yield ()
+  }
+
+  check("live sockets: an account whose identity a reload assigns to a declared user has its sockets closed with 4401 when the reload ends it; others stay") { f =>
+    val routes = f.routes
+    for {
+      _ <- reloaded(routes, signedOn())
+      stan <- admitted(routes, "stan")
+      alice <- routes.session("alice")
+      _ <- (socket(routes, stan), socket(routes, alice)).tupled.use { (ended, other) =>
+        for {
+          _ <- List(ended, other).traverse_(drain)
+          _ <- reloaded(routes, signedOn("stan" -> "bob"))
+          frames <- (drain(ended), drain(other)).tupled
+          _ = assertEquals((closed(frames._1), closed(frames._2)), (Some(LiveHub.SignedOut), None))
+        } yield ()
+      }
     } yield ()
   }
 }
