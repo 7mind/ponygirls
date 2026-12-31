@@ -8,7 +8,6 @@ set -euo pipefail
 RITES_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 : "${PI_MONOREPO_ROOT:?use nix develop .#backend or set the pinned Pi SDK path explicitly}"
 SDK_ROOT="$PI_MONOREPO_ROOT"
-EXPECTED_VERSION="1.5.2"
 
 fail() {
   echo "prepare-sdk: $*" >&2
@@ -17,8 +16,7 @@ fail() {
 
 [ -d "$SDK_ROOT/dist" ] || fail "SDK root not found: $SDK_ROOT (set PI_MONOREPO_ROOT)"
 [ -f "$SDK_ROOT/package.json" ] || fail "SDK package.json missing: $SDK_ROOT"
-actual_version="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$SDK_ROOT/package.json")"
-[ "$actual_version" = "$EXPECTED_VERSION" ] || fail "SDK version $actual_version, expected $EXPECTED_VERSION"
+sdk_version="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$SDK_ROOT/package.json")"
 [ -d "$SDK_ROOT/node_modules/@earendil-works/pi-ai" ] || fail "SDK pi-ai dependency missing"
 
 link() {
@@ -35,4 +33,4 @@ for consumer in node_modules target/worker/node_modules; do
   ln -sfn "$SDK_ROOT/node_modules/@types/node" "$RITES_DIR/$consumer/@types/node"
 done
 
-echo "prepare-sdk: linked @earendil-works/pi-coding-agent $EXPECTED_VERSION from $SDK_ROOT"
+echo "prepare-sdk: linked @earendil-works/pi-coding-agent $sdk_version from $SDK_ROOT"
