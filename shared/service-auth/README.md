@@ -43,7 +43,7 @@ MongoDB implementation in `shared/service-auth-mongodb`, and a contract suite th
 | `AccountStorage` | `transaction(work)` is one unit of work over all account rows: kept whole when `work` returns, not at all when it throws, durable when the effect succeeds. Of two units that change one owner's sessions or tokens, and of two installations of the declared directory, one takes effect after the other, or one fails with the store's `conflict-with-writer`: they never interleave for one owner. `read(work)` is a unit of work that only reads: its view, `AccountReads`, has no call that writes or excludes; it reads what units that ended wrote; a store may give all its calls one state and need not; where the store can, it does not wait for units that write, nor they for it. A unit fails with what `work` threw, and then nothing of it exists, or by the store itself: `unit-too-long`, `unit-too-large` and `conflict-with-writer` say that nothing of the unit exists (after the last it may be run again); any other failure of the store leaves the outcome unknown, the whole unit or nothing, unless `afterCommit(failure)` tells that it came after the commit (`outcome-unknown` where the store knows it could not tell). The codes are those of `ponygirls.storage.StorageFailureClass` (`shared/service-runtime`) |
 | `AccountReads` | The reads of `AccountStore`, and the view of a unit that only reads: `directory`, `activeImperativeUsers`, `tokens` and `administrator` each answer from one state of the store; `browser` and `bearer` read the credential and then its owner's fingerprint, without a lock, and a store may read the two at different states |
 | `AccountStore` | The view of one transaction, which extends `AccountReads`: sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences are read and changed together. A session is unique by id and by secret, an issued token by id and by secret; `tokens(owner)` lists active tokens first, then by creation time |
-| `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction |
+| `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction. `holds(userId)` says whether the store holds a session or a token of the owner (a session past its end, a managed and a revoked token too); its body in the trait answers that it does, so the accounts of sessions that state nothing of it are never found unused, and are disabled and never deleted ("The accounts that nobody can sign in to") |
 | `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
 | `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
 | `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is known to only read before it runs: an operation that answers a read may still exclude the other units of its owner or of the directory and delete expired enrollments, and one that is refused early does neither. A failure of the store itself is as `AccountStorage` states |
@@ -52,12 +52,15 @@ MongoDB implementation in `shared/service-auth-mongodb`, and a contract suite th
 
 **The identities of provider sign-in.** An identity is one row under the SHA-256 of its key, which is the provider's
 name in configuration, the issuer scope and the subject (`IdentityKey.digest`). The row holds the imperative account
-it signs in to (none while configuration assigns the identity to a declared user), what the provider reported at the
+it signs in to (none for an identity that configuration assigns to a declared user, unless the row still names the
+account it signed in to before, which was kept, disabled), what the provider reported at the
 last check (login, name, address: for display, never compared), the judgement of the last check (outcome and rule),
 and two instants: `createdAt`, which for a row with an account is the `createdAt` of that account's row, and
 `checkedAt`. `ImperativeUserRepository` has four members for it: `identities`, `identity`, `putIdentity` (insert, or
 replace the row of the key), `deleteIdentity`. Each has a body in the trait that refuses
 (`AccountReads.unstated`), so a view that wraps a store must pass them on; every store of the library states them.
+So has `removeUser(id)`, which removes exactly one row that is not pending (`deleteUser` removes exactly one that
+is); without such a row the unit ends `unavailable`.
 
 The stores keep it without a new version of any schema or layout: PostgreSQL in the table
 `ponygirls_account_identities`, which `ImperativeAccountSql.initialize` creates (`ponygirls_imperative_schema` stays
@@ -690,6 +693,42 @@ Which other units could judge a second time (they write after a read of the swit
 | sign-out (`logout`), the end of a replaced session | before the unit; in the unit | the session deleted | none; the reply is the unit's own |
 | account read | before the unit | nothing | does not apply |
 
+The reconciliation at an installation ("The accounts that nobody can sign in to"). `DeclarativeAccountService`
+takes, as its last parameter, the sink of the service's account events (`events`, the function the service gives
+its plane as `audit`); without it, which is the construction of before, no installation reconciles, so that nothing
+is ended without its event. With it `install(s)`, which a service calls at its start and `reloaded` calls for every
+reload, is: the installation of the declared directory; `s` remembered as the configuration last installed; and
+then the whole reconciliation under `s`, when `s` differs, in the master switch of imperative accounts or in
+`sso.declared`, from the configuration under which a reconciliation last committed in this process. There is none
+when the process starts, and none again from the moment a reconciliation begins until its last unit has committed:
+after one that failed, the next installation reconciles although its configuration is the one already installed.
+The units run under `s`, which they are handed and do not ask the supplier for (a service may publish it only once
+`reloaded` has returned). What a unit changed is told as an observed lifecycle is told of any unit: once the unit
+committed, never after a rollback, in a region that cannot be cancelled, and also when releasing the connection
+failed after the commit (the storage's `afterCommit`). The lifecycle is told first; then the sink is given the
+unit's events, with the client `installation`, before the next unit begins. A unit that the store refused for
+another writer (`conflict-with-writer`) is run again, 20 times at the most
+(`ImperativeAccountApi.ReconciliationRepeats`); any other failure fails the installation, and so does a sink that
+fails, whose failure is never taken for the unit's. What the units before the failure changed stays, and the sink
+has their events. A reload publishes such an installation as it publishes any that failed, and tells nothing; the
+reload after it tells what differs from the configuration of the last installation that ended without a failure,
+so that the declared accounts which the failed one changed are told then. With the master switch off no unit is
+opened.
+
+The assignments in the unit that decides. Every unit of the core that the service runs (the dispatcher's, and the
+deciding unit of a provider sign-in) ends with one more judgement: when the identities that the configuration it
+read assigns to declared users are not those of the configuration last installed, it is `unavailable` and nothing
+of it is kept (`503` with `Retry-After`; the outcome `unavailable` for a sign-in). An installation is remembered
+before its reconciliation begins. So a unit that decided under other assignments either returned before that, and
+the reconciliation reads what it left and ends it (on a store that refuses instead of waiting, one of the two fails
+`conflict-with-writer` and leaves nothing), or is refused: once the accounts that the earlier assignments left are
+ended, no unit of this process decides under those assignments. From the installation until the service has
+published the configuration, the units that read the earlier one are refused; a reload that changes no assignment
+refuses none; a service that publishes a configuration it never installed has its units refused for good, and one
+that has installed nothing has installed no assignment. The policy's other units (a declared password sign-in, the
+token routes, the indexing routes) decide nothing about an identity or about an account's status, and are not judged
+so.
+
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
 security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
@@ -759,7 +798,10 @@ Three more choices of the service, without defaults:
   and id, no secret) and changes neither the operation's result nor later
   notifications. **The callbacks run on the operation's fiber, after its commit: they must
   be quick and must not block.** No queue. A reload (`reloaded(next, publish)`) installs,
-  then `publish`es its result, then tells; a failing notification does not fail it.
+  then `publish`es its result, then tells; a failing notification does not fail it. What
+  it tells is what differs from the configuration of the last installation that ended
+  without a failure: a reload whose installation failed tells nothing, and the reload
+  after it tells the changes of both.
 
 `ImperativeAccounts.administrator` and `ImperativeAccountSql.administrator(c, settings,
 declared, userId)` read an account's effective administrator flag (the rule of the
@@ -1021,6 +1063,16 @@ every reply of the account protocol is the reply of before, member for member, a
    `AccountReplies.signInAnswer`. `SignInDispatch.served(settings, provider)` says whether the two routes exist for a
    path's provider.
 
+5. **The reconciliation at an installation** ("The accounts that nobody can sign in to"). A service on
+   `DeclarativeAccountService` gives it the sink of its account events, the function it gives its plane
+   (`events = Some(audit)`). Its installation at start then reconciles, and so does the installation of a reload
+   whose configuration differs, in the master switch or in the identities it assigns, from the one last
+   reconciled, or that follows a reconciliation that failed; any other reload opens no unit for it. A service that
+   installs its configuration itself calls `ImperativeAccountApi.reconcile(settings, transactions, write)` once at
+   its start, after its own installation and before it accepts a request; `write` is the writer of its account
+   events, which is given each unit's events once that unit committed. A service that does neither is reconciled
+   by its requests alone: the users list, the sign-in of an assigned identity, an approval.
+
 `ConfiguredProvider`, `ExternalSignIn` and the rest of `ImperativeSettings.sso` are data: provider instances and
 their caches live in the registry, and the dispatcher takes an instance by the name and the fingerprint of the
 settings its request runs under (`SignInProviders.held`). A request that holds settings older than a reload that
@@ -1160,7 +1212,10 @@ cap of rows (`signup.maxUsers`, at most 1000), which counts accounts that provid
 ### Events
 
 `AccountEvent` has a sixth allowlisted field, `provider` (the provider's configured name), absent from every event
-that is not of a provider sign-in; its five-argument construction states none.
+that is not of a provider sign-in; its five-argument construction states none. It has a seventh, `declared` (the id
+of the declared user that configuration assigns an identity to), in `account.sso.superseded` alone: a deleted
+account leaves no other record of the user it was superseded by. The five- and six-argument constructions state
+none.
 
 | Kind | When | `target` | `outcome` |
 |---|---|---|---|
@@ -1168,6 +1223,31 @@ that is not of a provider sign-in; its five-argument construction states none.
 | `account.sso.applied` | the account waits for an administrator | the account | `created` when the sign-in made it |
 | `account.sso.refused` | a sign-in that reached the rows was refused | the account, when the identity has one | `denied`, `disabled`, `full`, `no-name` |
 | `account.sso.failed` | the provider took the code and its answer failed a check | none | the check in lower case (`tokenshape`, `algorithm`, `keyunknown`, `signature`, `issuer`, `audience`, `expiry`, `nonce`, `subject`, `tenant`, `profile`) |
+| `account.sso.superseded` | a reconciliation changed an account that nobody can sign in to, once for each account; no `actor`, since nobody acted | the account | `deleted`, `disabled`, or `admin-revoked` (a disabled account lost the administrator flag). `provider` and `declared`: the provider of the identity and the declared user it is assigned to; both absent for an account that no identity signs in to |
+| `account.deleted` | an administrator deleted an account; `actor`: the administrator | the account | none |
+| `account.approved` | as before | as before | `distinct` when the approval carried the confirmation that the applicant is another person than the declared user of the same name, else none as before |
+
+An account that a reconciliation changed has its event, and a deleted account has no other record. A reply carries
+the events of what its unit of work reconciled, before its own and also when it is a refusal: an approval that is
+refused, the users list, `GET /admin/sign-in` (whose unit is the list's), and the callback of a declared user's
+sign-in, which writes `account.sso.superseded` and then `account.sso.signed-in`. The units of an installation have
+no reply. Their events go to the service's own writer of account events, those of each unit once that unit has
+committed and before the next begins: to the sink the service gave `DeclarativeAccountService`, or to the function
+it gives `ImperativeAccountApi.reconcile`. So a unit that fails ends the reconciliation with the events of the
+units before it written, and the next reconciliation writes those of what was left. Their `clientAddress` is the
+word `installation` (`AccountEvent.Installation`). A refused enabling and a refused confirmation write no event,
+like every refusal without effect.
+
+A change is left without its event only by a failure between its commit and the writer, and then for good, since
+the account is at rest and no later reconciliation finds it:
+
+- the process ends there;
+- the writer fails. At an installation its failure ends the reconciliation, and is never taken for a failure of
+  the unit, which would be run again;
+- the store fails after the commit, as a connection that does not close. `DeclarativeAccountService` gives the sink
+  the events of an installation's unit also then, where its storage says that the failure came after the commit
+  (`afterCommit`). A reply of such a unit is a failure and carries no event, as it carried none of its own
+  before, and `ImperativeAccountApi.reconcile` is told nothing of a commit behind a `run` that failed.
 
 What a stranger can cause at will writes no event: `cancelled`, `rate-limited`, a missing or foreign flow, an `iss`
 of the query that is not the issuer's, a code the provider does not take, a provider that is not reached,
@@ -1195,7 +1275,7 @@ decides; `otherwise` when none does).
 
 | Owner | Judgement | Answer |
 |---|---|---|
-| declared user that can hold a session | not judged | `Established`; a waiting application the row bound is deleted |
+| declared user that can hold a session | not judged | `Established`; the account that the row bound, of any status, is reconciled first ("The accounts that nobody can sign in to") |
 | declared user that cannot | not judged | `Refused(Disabled)`, nothing written |
 | account, disabled | any | `Refused(Disabled)` |
 | account | deny | `Refused(Denied)` |
@@ -1211,8 +1291,11 @@ decides; `otherwise` when none does).
 | nobody | review by `otherwise`, `applications` false | `Deferred`, nothing written |
 
 Every session it makes ends `sso.sessionLifetime` after it was made (`establishEnding`). The identity row is written
-with the reported values, the judgement and `checkedAt` in every case that leaves the identity with an owner. No
-judgement reads or sets the administrator flag; the three failure counters are not touched.
+with the reported values, the judgement and `checkedAt` in every case that leaves the identity with an owner. For a
+declared user it is written with `admit` and no rule: with the account and the `createdAt` it had where the
+reconciliation kept that account, so that it keeps binding it, and with no account otherwise. No other write leaves
+a row without an account. No judgement reads or sets the administrator flag; the three failure counters are not
+touched.
 
 The username of a new account is derived, never asked (`ProviderUsername`): from the login, else the address, else
 the name the provider reported, fitted to the username pattern, `user` when none is usable; then the base and the
@@ -1230,6 +1313,85 @@ declared user, assigns the identity to that user) is rendered from the settings 
 whose provider is configured, and holds the scope exactly when `ConfiguredProvider.scope`, the provider's one scope as
 its descriptor stated it at the load, is empty.
 
+### The accounts that nobody can sign in to
+
+An identity that configuration assigns to a declared user signs in that user and nothing else. What it signed in to
+before must not stay able to act beside the declared user. Two kinds of account without credentials of its own are
+therefore ended, each a fact of the rows and the configuration that every unit of work derives again and no store
+records:
+
+- **superseded by D**: an identity row binds the account, and `sso.declared` assigns that row's key to the declared
+  user D;
+- **stranded**: no identity row binds it. Nobody can ever sign in to it: it has no password, and no operation gives
+  an existing account an identity. (Releases before this one left one whenever a declared user signed in with an
+  identity whose row bound an active account.)
+
+Such an account is **at rest** when it is disabled and has no administrator flag. The **reconciliation**
+(`ImperativeAccounts`) brings the others to rest, each read again under its owner's exclusion, taken with the
+operation's other owners in its one `lockOwners` call:
+
+| The account | Superseded by D | Stranded |
+|---|---|---|
+| pending (an application) | deleted | deleted |
+| active, unused | deleted | disabled; the list says it is `deletable` |
+| active, not unused | disabled, without the administrator flag, its sessions ended, its tokens revoked | the same |
+| disabled, with the administrator flag | the flag is removed, nothing else | the same |
+| disabled, without the flag | nothing; an administrator deletes it when it is unused | the same |
+
+Whether an account is deleted is decided once, when it could still act: a pass after a disabling does not delete
+what the first one kept, although ending its sessions is what makes it unused. A stranded account is never deleted
+by the library: it is known by a row that is not there, and a store that lost its identity rows has every such
+account stranded. A row with credentials of its own is never touched, nor an account whose identity is assigned to
+nobody.
+
+**Unused**: the store holds no session and no token of it (`AccountSessions.holds`, a revoked token included); no
+imperative row names it as `approvedBy` or `createdBy` and no enrollment as `createdBy`; and either the rows show
+that nobody ever signed in to it (exactly one identity row binds it, sent to review, whose `checkedAt` is its
+`createdAt`: every sign-in that reaches the rows writes `checkedAt`), or the service retains nothing under its name
+(`IdentityHistory.retained`). A disabling writes what `setEnabled(false)` writes and removes the flag; the identity
+row is not touched and keeps naming the account, which is what says who superseded it and lets the assignment be
+undone. A deletion tells the service that an account that was active stopped standing (`revokeSessions`,
+`revokeTokens`, `updated`) before the row goes, and deletes the enrollments of the name and every identity row that
+names it; the row goes by `deleteUser` when it is pending and by `removeUser` otherwise. The name is free again
+exactly where the service retains nothing under it.
+
+Where it runs, under the configuration of the core that runs it and nothing else:
+
+| Operation | What it reconciles |
+|---|---|
+| a start, and a reload that changes the master switch or the assignments, of a service that gave `DeclarativeAccountService` the sink of its events; `ImperativeAccountApi.reconcile` of a service that installs its configuration itself | every such account, in units of work of at most 64 accounts (`ImperativeAccounts.reconcileIdentities`), in the order of their names, until a unit leaves none. A store at rest costs a unit two reads, no owner's exclusion and no write |
+| `listUsers` (`GET /admin/users`, and `GET /admin/sign-in`, which proves its administrator by it) | one such unit, once the caller is found to be a live administrator. A caller whose own account it ended is `unauthorized`, and the unit commits. What it did not reach is listed with `superseded` and the status it still has |
+| `providerSignIn` of an assigned identity | the account that the identity's row binds, of any status, before the declared user's session is made |
+| `approve` | the target, when it is superseded or stranded; it is then not approved: `not-found` when that deleted it or it was disabled before, `forbidden` when that disabled it |
+
+`setEnabled` enables no superseded and no stranded account (`forbidden`, nothing written); disabling and `setAdmin`
+are as before, and a flag given to a disabled account gives nothing and goes at the next reconciliation.
+`delete` removes a disabled account without credentials of its own, other than the caller's, that is unused, whether
+it is superseded, stranded or neither; anything else that exists is `forbidden`, a declared user too. The
+administrator's password is not asked: the account cannot act and holds nothing. An account that left something
+that lasts (a token row, also a revoked one; what the service retains under its name; an approval or an invitation
+it gave) stays a disabled row, which keeps its name from being given to someone else.
+
+**The name that had to avoid a declared user.** The library matches nobody by a name. It knows why a derived name
+has a suffix: the *namesake* of an account without credentials of its own is the first declared user, in the order
+of the declared directory, for whom the account's name is one of `ProviderUsername.candidates(n)` other than `n`,
+where `n` is the user's id or login in ASCII lower case when it has the form of a username. `approve`, of an
+application and of an active account that waits for review, takes `distinctFrom`: the namesake's id where the target
+has a namesake, absent where it has none; otherwise `invalid`, and nothing is written. When the identity is assigned
+later, the account is reconciled as above, whatever was confirmed.
+
+`ListedSignIn` has `superseded` (`ListedSuperseded(by)`: the declared user, none for a stranded account; the
+standing is then none), `namesake` (of an account that is not superseded) and `deletable` (of a disabled account
+without credentials of its own: whether `delete` removes it). The standing of a declared user is `Admitted` while a
+row of one of its identities is stored, whatever account that row names.
+
+What it does not give. Nothing is merged: what a superseded account created, and its tokens, stay under its name.
+A process that does not know an assignment (a release before this one, or one that still runs the configuration of
+before, beside one that has reconciled) is held back by nothing in the store: it can approve an application of the
+assigned identity or, where a rule admits it, make a new account for it, until the next reconciliation of a process
+that knows the assignment ends that. A deployment that needs one account for a person from the first instant stops
+the earlier processes first.
+
 ### An account without credentials of its own
 
 A first provider sign-in makes an ordinary imperative row: `created_via` `signup`, a password hash that no password
@@ -1241,7 +1403,8 @@ row's hash is: the password sign-in answers it as a name without an account (`40
 discarded, nothing counted); `redeemReset` answers `not-found` and writes nothing; `changePassword`, `replaceTotp`,
 `setTotpRequired` and the proof of an administrator (`setAdmin`, `issueReset`, the indexing override) end
 `proof-rejected`; `issueReset` refuses it as a target (`403`). `recover` accepts no code and counts on the recovery
-counter. `changeEmail`, `setEnabled`, `setAdmin` by another administrator, `approve` and `reject` work. `approve`
+counter. `changeEmail`, `setEnabled`, `setAdmin` by another administrator, `approve` and `reject` work, but for
+what "The accounts that nobody can sign in to" says of an account that is superseded or stranded. `approve`
 also takes an active account without credentials of its own that no administrator has approved: it stores the
 approver and changes nothing else. `reject` deletes every identity row that names the application.
 
@@ -1332,6 +1495,23 @@ offers to try again.
   were. A provider removed while a rule or a declared identity names it is a configuration fault.
 - An older release that is given a configuration with the block either ignores it or refuses to start, by how
   strictly it reads its configuration: going back, the block is removed first.
+- The reconciliation adds no table, column, kind, collection or layout version, and writes no row of a new shape:
+  the first start of this release on a store is the repair of what the releases before left, and a release before
+  starts on a reconciled store and reads every row of it. It finds a deleted account as no row, with no identity row
+  that names it, so that the assigned identity is listed under its declared user without values, like one that has
+  not signed in; and a superseded account as a disabled row without the administrator flag, with the identity row
+  that binds it. A row without an account is written in one place only, a declared user's sign-in, with `admit` and
+  no rule, as the releases before write it.
+- What a release before does not keep, having none of the guards: an administrator can enable a superseded account
+  there (nobody can sign in to it all the same; where tokens are gated and not revoked, its tokens authenticate
+  again), an application of an assigned identity can be approved, and a declared user's sign-in writes the identity
+  row with no account, which strands the account for good. The next start of this release reconciles what was left.
+- The tokens and sessions of a superseded account that is kept stop at the first start of this release, or at the
+  reload that brings the assignment; whatever runs with such a token fails until the person issues one as the
+  declared user.
+- A wrong assignment (another person's subject under a declared user) deletes that person's unused account at the
+  next start or reload and disables a used one. The disabling is undone by correcting the configuration and enabling
+  the account; a deleted account is made again by the person's next sign-in and needs a new approval.
 
 ## Account HTTP protocol v1
 
@@ -1408,16 +1588,49 @@ naming the session owner: missing or malformed `400 invalid`, another owner
 | POST `/profile/password` | M | `{currentPassword,newPassword}` | `{ok:true}` plus a replacement session cookie; other sessions deleted | imperative self |
 | POST `/profile/totp` | M | `{currentPassword,totpSecret,totpCode}`, plus `currentTotp` exactly while TOTP is required | `{ok:true}` | imperative self |
 | POST `/profile/totp-required` | M | `{required,totp}` | `{ok:true}`; enabling deletes the other sessions | imperative self |
-| GET `/admin/users` | M | none | `{users:[{id,login,displayName,type,source,status,admin,email,createdAt,createdVia,createdBy,approvedBy,totpRequired,totpState,locked,pendingEnrollment}]}`; while provider sign-in is configured or the store holds an identity row, each user also has `identities:[{provider,scope,subject,login,name,email,checkedAt,outcome,rule,declaration}]` (`declaration`: `{provider,subject}` and `scope` for a provider without one scope; absent for a provider that is not configured), `standing` (`"admitted"`, `"approved"`, `"waiting"`, `"denied"` or `null`) and `credentials` (`"own"`, `"none"`, `null` for a declared user) | admin |
+| GET `/admin/users` | M | none | `{users:[{id,login,displayName,type,source,status,admin,email,createdAt,createdVia,createdBy,approvedBy,totpRequired,totpState,locked,pendingEnrollment}]}`; while provider sign-in is configured or the store holds an identity row, each user also has `identities:[{provider,scope,subject,login,name,email,checkedAt,outcome,rule,declaration}]` (`declaration`: `{provider,subject}` and `scope` for a provider without one scope; absent for a provider that is not configured), `standing` (`"admitted"`, `"approved"`, `"waiting"`, `"denied"` or `null`) and `credentials` (`"own"`, `"none"`, `null` for a declared user), and may have `superseded`, `namesake`, `deletable` (below). The unit reconciles before it lists | admin |
 | GET `/admin/sign-in` | M, in a service that has the sign-in dispatcher | none | `{origin,sessionDays,otherwise,passwordForm,providers:[{name,kind,enabled,label,redirect,settings:[{name,value}],keysFetchedAt}],rules:[{name,provider,everyone,asserted:[{attribute,values}],identity,outcome}],switches:{signup,approval,enrollment,reset}}`: read-only, what a provider's descriptor makes public and no secret or path of one; `identity` is `null` or `{subject}` with `scope` for a provider without one scope; without provider sign-in the first four are `null` and the lists empty | admin: `401`, `403` as `/admin/users` |
-| POST `/admin/users/{id}/approve` | M | `{}` | `{ok:true}` | admin; pending target; 409 if the name is now claimed |
+| POST `/admin/users/{id}/approve` | M | `{}` or `{distinctFrom}` | `{ok:true}` | admin; pending target; 409 if the name is now claimed; 400 `invalid` when the target has a namesake and `distinctFrom` is not its id, or has none and the member is there; 404 `not-found` or 403 `forbidden` for a superseded or stranded target |
 | POST `/admin/users/{id}/reject` | M | `{}` | `{ok:true}`; the application is deleted | admin; pending target |
-| POST `/admin/users/{id}/enabled` | M | `{enabled}` | `{ok:true}` | admin; imperative target other than self |
+| POST `/admin/users/{id}/enabled` | M | `{enabled}` | `{ok:true}` | admin; imperative target other than self; 403 `forbidden` when enabling a superseded or stranded account |
+| POST `/admin/users/{id}/delete` | M | `{}` | `{ok:true}` | admin; a disabled account without credentials of its own, other than the caller's, that is unused; 403 `forbidden` otherwise, 404 `not-found` for no row |
 | POST `/admin/users/{id}/admin` | M | `{admin,currentPassword}` | `{ok:true}` | admin; imperative target other than self; fresh proof |
 | POST `/admin/users/{id}/reset` | M | `{currentPassword}` | `{enrollment,code}` | admin; active imperative target other than self; fresh proof |
 | GET `/admin/enrollments` | M | none | `{enrollments:[{id,username,kind,createdBy,createdAt,expiresAt}]}` (invitations only while E) | admin |
 | POST `/admin/enrollments` | E | `{username}` | `{enrollment,code}`; replaces a pending invitation for the name | admin |
 | POST `/admin/enrollments/{id}/revoke` | M | `{}` | `{ok:true}` | admin |
+
+Members of a user of `GET /admin/users` for the accounts that nobody can sign in to ("The accounts that nobody can
+sign in to"). Like `identities`, `standing` and `credentials` they exist only while the list has the part of
+provider sign-in. Each is absent where it does not apply, and never `null`: the page refuses a list that holds one
+as `null`.
+
+| Member | Present for | Value |
+|---|---|---|
+| `superseded` | an account without credentials of its own that is superseded or stranded | `{"by": "<id of the declared user>"}`; `{"by": null}` for a stranded one. With it `standing` is `null`, and an identity of the account has no `declaration` when configuration assigns it |
+| `namesake` | such an account that has a namesake and no `superseded` | the id of the declared user |
+| `deletable` | a disabled account without credentials of its own | `true` when it is unused, so that the deletion removes it, else `false` |
+
+A user with `superseded` is disabled once the reconciliation has reached it; the list's unit reconciles at most 64
+accounts, and on a store with more the rest are listed with `superseded` and the status they still have. A superseded
+account as the list gives it, and an application with a namesake (the members that matter here):
+
+```json
+{"id": "alice-2", "login": "alice-2", "displayName": "alice-2", "type": "human", "source": "imperative",
+ "status": "disabled", "admin": false, "email": "alice@example.org", "createdAt": "2026-12-29T10:00:00Z",
+ "createdVia": "signup", "createdBy": null, "approvedBy": "alice", "totpRequired": false, "totpState": "none",
+ "locked": false, "pendingEnrollment": null,
+ "identities": [{"provider": "corp", "scope": "tenant-one", "subject": "subject-of-alice", "login": "alice",
+   "name": "Alice", "email": "alice@example.org", "checkedAt": "2026-12-30T08:00:00Z", "outcome": "admit", "rule": null}],
+ "standing": null, "credentials": "none", "superseded": {"by": "alice"}, "deletable": false}
+
+{"id": "bob-2", "status": "pending", "source": "imperative", "credentials": "none", "standing": "waiting",
+ "namesake": "bob", "identities": [{"provider": "corp", "subject": "subject-of-bob", "login": "bob",
+   "declaration": {"provider": "corp", "subject": "subject-of-bob"}, "outcome": "review", "rule": null}]}
+```
+
+`POST /admin/users/bob-2/approve` with `{"distinctFrom": "bob"}` answers `{"ok": true}`; with `{}` it answers
+`400 {"error": {"code": "invalid", "message": "invalid"}}` and writes nothing.
 
 Non-admins get `403 forbidden`, a declarative session on self-service `403
 forbidden`, a wrong `currentPassword` or code on these endpoints `403
@@ -1575,7 +1788,7 @@ socket peer.
 A reply with a failure status is a normal value: failure counters and consumed
 TOTP steps are committed before it is sent. The adapter logs `AccountReply.events`
 after commit with the field allowlist `event, actor, target, outcome,
-clientAddress, provider` (`provider`: of a provider sign-in alone); events never contain secrets, e-mail addresses, codes or bodies.
+clientAddress, provider, declared` (`provider`: of a provider sign-in alone; `declared`: of `account.sso.superseded` alone); events never contain secrets, e-mail addresses, codes or bodies.
 
 ## Verification
 
@@ -1771,9 +1984,21 @@ that is not the browser's own is answered, the windows, the bound of provider op
 replaced by a reload, and that every provider call is made with no unit of work open); `CallbackQuerySuite` (the
 callback's query as a text); and the cases of `AccountPlaneContract` on the four stores (the two routes and their
 boundaries, the cookies of both security classes, each outcome's redirect, the additions to `/policy`, `/profile`
-and `/admin/users` with the answers of before beside them, `/admin/sign-in`). That a session of a provider sign-in
-ends at its end is held through the plane where the leg moves the store's clock (the in-memory leg), and on the four
-stores by `AccountRulesContract` and `ProviderSignInContract`. `ProviderTransportContract` runs on the memory transport and on the JDK's client against `TlsHosts` (a loopback
+and `/admin/users` with the answers of before beside them, `/admin/sign-in`). The accounts that nobody can sign in
+to are held by `ProviderSignInContract` and `ImperativeAccountContract` on the four stores (the reconciliation, its
+bound, `removeUser`, `holds`) and by `ProviderSignInRaceSuite`, `ClickHouseProviderSignInRaceSuite` and
+`PostgresSignInExclusionSuite` (the reconciliation beside a sign-in, a token issue and a password sign-in);
+`ImperativeAccountApiSuite` and `SignInDispatcherSuite` hold the route of a deletion, the confirmation of an
+approval, the three members of the list and the events of a reply that reconciled, a refusal's too; and
+`AccountPlaneContract` on the four stores holds the reconciliation at an installation with and without the sink, a
+reload in the two ways a service publishes (in the callback of `reloaded`, and once it has returned), a reload after
+a reconciliation that failed, the unit that read other assignments than the installed ones, and
+`ImperativeAccountApi.reconcile` with the unit after the first failing: the writer has the first unit's events then.
+`ServiceCallersContract` holds what an observed service is told: the account that an installation's unit ended,
+before the reload is published; the lifecycle and the sink after a unit that committed and whose connection did not
+close; the installation that a failing sink fails; and the declared accounts of a reload whose reconciliation
+failed, at the reload after it. That a session of a provider sign-in ends at its end is held through the plane
+where the leg moves the store's clock (the in-memory leg), and on the four stores by `AccountRulesContract` and `ProviderSignInContract`. `ProviderTransportContract` runs on the memory transport and on the JDK's client against `TlsHosts` (a loopback
 `HttpsServer` with a certificate that `keytool` makes). `OidcProviderSuite` and `GithubProviderSuite` run over the
 memory transport under a controlled clock, and their first case also over the JDK's client. `SignInProvidersSuite`
 holds the registry and the absence of the `dummy` kind from a production command; `ProviderSettingsSuite` each refusal
