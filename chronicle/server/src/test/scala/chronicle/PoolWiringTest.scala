@@ -302,7 +302,7 @@ final class PoolWiringTest extends munit.FunSuite {
           // The account plane (its own handler): the account of the browser session.
           def account(): (HttpResponse[String],FiniteDuration) = {
             val started=System.nanoTime()
-            val response=Using.resource(JClient.newHttpClient())(_.send(HttpRequest.newBuilder(URI.create(base+Http.accountPrefix)).header("Cookie",s"chronicle_session=$cookie").GET().build(),HttpResponse.BodyHandlers.ofString()))
+            val response=Using.resource(JClient.newHttpClient())(_.send(HttpRequest.newBuilder(URI.create(base+Http.accountPrefix)).header("Accept",UebaClient.media).header("Cookie",s"chronicle_session=$cookie").GET().build(),UebaClient.handler(Http.accountPrefix,"GET")))
             (response,(System.nanoTime()-started).nanos)
           }
           def accountUnavailable(what: String): Unit = {

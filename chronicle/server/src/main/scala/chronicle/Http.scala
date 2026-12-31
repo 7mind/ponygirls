@@ -92,8 +92,11 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountHttp.decode(r,_))
   private def accountEmpty(j: io.circe.Json): Unit = Check(j.asObject.exists(_.isEmpty),"invalid","empty object required")
   private def accountOk: Response[IO] = UebaHttp.projected(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
-  // Gate only routes actually mounted here: a disabled account feature must stay a plain 404.
-  private def handleAccount(r: Request[IO])(io: => IO[Response[IO]]): IO[Response[IO]] = AccountHttp.serve(r)(handleBrowser(io,shared=true))
+  private def handleAccount(r: Request[IO],retryOnUnavailable: Boolean = false)(io: => IO[Response[IO]]): IO[Response[IO]] = AccountHttp.serve(r) {
+    val answered=handleBrowser(io,shared=true)
+    // Include a 503 raised outside the dispatcher (e.g. by the session lookup) before final delivery.
+    if(retryOnUnavailable) answered.map(AccountReplies.unavailableRetryAfter) else answered
+  }
   private def handleBrowser(io: => IO[Response[IO]],shared: Boolean): IO[Response[IO]] = {
     def refused(code: String): Response[IO] = {
       val safe=AccountJson.code(code)
@@ -125,7 +128,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   /** The existing account boundary, then a shared dispatcher; logs audit events after its transaction commits. */
   private def accountOperation(r: Request[IO],plane: AccountPlane,strictRead: Boolean = false)(dispatch: AccountRequest => IO[AccountReply]): IO[Response[IO]] = {
     val mutating=r.method!=Method.GET
-    val answered=handleAccount(r) {
+    handleAccount(r,retryOnUnavailable=true) {
       val body=IO(accountBoundary(r,mutating)).flatMap { _ =>
         if(mutating) accountBody(r).map(Some(_))
         else if(strictRead) r.body.take(1).compile.last.timeout(30.seconds).map { first =>
@@ -138,8 +141,6 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         (value,session) => BrowserAccessModule.checked(dispatch(AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),value,accountActors(r),session,presentedSession(r),clientAddress(r)))),
         accountReply).rethrow
     }
-    // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
-    answered.map(AccountReplies.unavailableRetryAfter)
   }
   // Provider sign-in (the shared account library's dispatcher, `plane.signIn`), under Chronicle's own boundaries.
   private val flowCookieName=config.sessionCookieName+FlowCookie.Suffix
@@ -149,7 +150,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * switched on, before the body is read; the body; then the request's `Origin` is the sign-in origin, or the start is
     * refused before the dispatcher counts it or seals a flow (the flow cookie is set for the host at which the
     * callback is accepted). No session is asked. The flow cookie is added beside what the reply sets. */
-  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r) {
+  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount(r,retryOnUnavailable=true) {
     IO { accountBoundary(r,true); SignInDispatch.served(Some(access.settings),provider).getOrElse(throw DomainError("not-found","no such sign-in")) }.flatMap { served =>
       accountBody(r).flatMap { body =>
         Check(r.headers.headers.filter(_.name==CIString("Origin")).map(_.value)==List(served.signIn.origin.toString),"forbidden","Origin not allowed")
@@ -158,7 +159,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         }
       }
     }
-  }.map(AccountReplies.unavailableRetryAfter)
+  }
   /** `GET /sso/{provider}/callback`: a navigation that the provider's site started, so it is asked no proof of same
     * origin, no `Origin`, no custom header and no session; what stands in for them is the `state` bound to the sealed
     * flow cookie, which the dispatcher judges. The account boundary's rules without its query rule and its `Origin`
@@ -188,7 +189,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   }.map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
   private def signInResponse(refused: => Response[IO])(result: Either[java.time.Duration,Response[IO]]): Response[IO] =
     result.fold(wait => retryAfter(refused,Http.retryAfterSeconds(wait)),identity)
-  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount(r) {
+  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount(r,retryOnUnavailable=true) {
     val address=clientAddress(r)
     IO(accountBoundary(r,true)) *> plane.browser.accountLogin(address,BrowserAccessModule.checked(accountBody(r)))(
       body => AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),Some(body),accountActors(r),None,presentedSession(r),address),
@@ -197,7 +198,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         case None => retryAfter(UebaHttp.projected(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds)
         case Some((user,secret)) => UebaHttp.projected(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       }).rethrow.map(signInResponse(UebaHttp.projected(Status.TooManyRequests,AccountJson.failure("rate-limited"))))
-  }.map(AccountReplies.unavailableRetryAfter)
+  }
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
     def render(result: Option[LegacyLogin]): Response[IO] = result match {
@@ -232,6 +233,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       case r if plane.access.nonEmpty && relativeAccountPath(r).nonEmpty =>
         val access=plane.access.get
         accountOperation(r,plane)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
+      // A dashboard distinguishes an absent feature from an untrusted proxy response by its typed
+      // not-found. No dispatch, body read or credential lookup, even for an authenticated request.
+      case r if r.uri.path.renderString.startsWith("/api/account/") => AccountHttp.serve(r) {
+        val missing=UebaHttp.projected(Status.NotFound,AccountJson.failure("not-found"))
+        IO.pure(if(r.uri.path.renderString.endsWith("/callback")) missing.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")) else missing)
+      }
     }
   }
   /** The shared plane of the dashboard's Models view (`ModelsPlane`), where the wiring mounts the view. It is made

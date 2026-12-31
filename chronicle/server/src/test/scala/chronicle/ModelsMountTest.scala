@@ -60,9 +60,10 @@ object ModelsMountCases extends munit.Assertions {
   def get(port: Int,path: String,headers: (String,String)*): Answer = asked(port,path,"GET",headers)
   def asked(port: Int,path: String,method: String,headers: Seq[(String,String)]): Answer = {
     val builder=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).method(method,HttpRequest.BodyPublishers.noBody())
-    if(path=="/api/versions") builder.header("Accept",UebaClient.media)
+    val structured=path=="/api/versions" || path.startsWith("/api/models/")
+    if(structured) builder.header("Accept",UebaClient.media)
     val request=headers.foldLeft(builder)((builder,header) => builder.header(header._1,header._2)).build()
-    val handler=if(path=="/api/versions") UebaClient.handler(path,method) else HttpResponse.BodyHandlers.ofString()
+    val handler=if(structured) UebaClient.handler(path,method) else HttpResponse.BodyHandlers.ofString()
     val response=Using.resource(HttpClient.newHttpClient())(_.send(request,handler))
     Answer(response.statusCode,response.headers,response.body)
   }
@@ -227,6 +228,9 @@ final class ModelsMountTest extends munit.FunSuite {
       val cookie=session(store,config)
       val token="Authorization" -> s"Bearer ${IdentityCases.readToken(store.db,config,"a")}"
       def ask(path: String,headers: (String,String)*): Answer = get(running.port,path,headers*)
+      val old=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:${running.port}$summaryPath")).header(cookie._1,cookie._2).GET().build()
+      val legacy=Using.resource(HttpClient.newHttpClient())(_.send(old,HttpResponse.BodyHandlers.ofByteArray()))
+      assertEquals((legacy.statusCode(),legacy.body().length,legacy.headers().firstValue("Cache-Control").orElse("")),(406,0,"no-store"))
       def answered(answer: Answer,status: Int,code: String): Unit = {
         assertEquals((answer.status,answer.code),(status,code),answer.body)
         assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control")),(Nil,List("no-store")),answer.body)
@@ -234,7 +238,7 @@ final class ModelsMountTest extends munit.FunSuite {
       (summaryPath::List("1h","24h","7d","30d").map(history)).foreach { path =>
         val answer=ask(path,cookie)
         assertEquals((answer.status,answer.json.hcursor.get[Int]("version").toOption),(200,Some(1)),path)
-        assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List("application/json")),path)
+        assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List(UebaClient.media)),path)
       }
       // Refused before anything of the readings is read: each answer comes while no reader gets at their tables,
       // and the store is not asked for it. A read of a held table waits for it until its statement's time has run

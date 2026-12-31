@@ -26,10 +26,11 @@ class AccountHttpTest extends munit.FunSuite {
   }
   private final case class Fixture(config: Config,services: PostgresTestServices,client: Client[IO],base: String,configured: StaticTokenConfig,configuredSecret: String) {
     def request(method: Method,path: String,cookie: Option[String],body: String,extra: List[(String,String)]): IO[Reply] = {
-      val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map("Cookie"->_).toList++extra
+      val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin)++
+        Option.when(method==Method.POST)("Content-Type"->UebaClient.media)++cookie.map("Cookie"->_).toList++extra
       val bare=Request[IO](method,Uri.unsafeFromString(base+path))
-      val sent: List[Header.ToRaw]=headers.map { case (k,v) => Header.Raw(CIString(k),v) }
-      val request=if(path=="/api/login") UebaClient.request(bare.putHeaders(sent*),body) else bare.withEntity(body).putHeaders(sent*)
+      val request=if(path=="/api/login") UebaClient.request(bare.putHeaders(headers.map((k,v) => Header.Raw(CIString(k),v))*),body)
+        else UebaClient.account(bare,body,headers)
       client.run(request).use(r => UebaClient.read(request,r).map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
     }
     def login(name: String): IO[Reply]=request(Method.POST,root+"/login",None,s"""{"login":"$name","password":"synthetic"}""",Nil)
@@ -133,6 +134,26 @@ class AccountHttpTest extends munit.FunSuite {
       replay <- f.get(logged.cookie)
       _ <- IO { assertEquals(logout.status,Status.Ok); assertEquals(replay.status,Status.Unauthorized) }
       _ <- IO.blocking(assertEquals(new Auth(f.services.database,f.config).bearer(f.configuredSecret).user.scopes,List(Scope.Ingest)))
+    } yield () }.unsafeRunSync()
+  }
+
+  test("an old account client cannot clear a live session, with or without a UEBA Accept") {
+    fixture.use { f => for {
+      logged <- f.login("a")
+      legacy=Request[IO](Method.POST,Uri.unsafeFromString(f.base+root+"/logout")).withEntity("{}")
+        .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Origin"),f.config.allowedOrigin),
+          Header.Raw(CIString("Host"),java.net.URI.create(f.config.allowedOrigin).getRawAuthority),Header.Raw(CIString("Cookie"),logged.cookie),
+          Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("a")))
+      _ <- List(legacy -> Status.NotAcceptable,legacy.putHeaders(UebaClient.accept) -> Status.UnsupportedMediaType).traverse_ { (request,status) =>
+        f.client.run(request).use(r => r.body.compile.toList.map { bytes =>
+          assertEquals((r.status,bytes,r.headers.get(CIString("Set-Cookie")).isDefined),(status,List.empty[Byte],false))
+          assertEquals(r.headers.get(CIString("Cache-Control")).map(_.head.value),Some("no-store"))
+        })
+      }
+      retained <- f.get(logged.cookie)
+      out <- f.post("a","/logout",logged.cookie,"{}")
+      after <- f.get(logged.cookie)
+      _ = assertEquals((retained.status,out.status,after.status),(Status.Ok,Status.Ok,Status.Unauthorized))
     } yield () }.unsafeRunSync()
   }
 
