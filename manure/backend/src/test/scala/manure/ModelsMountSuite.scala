@@ -15,7 +15,7 @@ import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher}
 import ponygirls.retrieval.*
-import ponygirls.runtime.{JdbcDatabase,RuntimeFailure}
+import ponygirls.runtime.{JdbcDatabase,RuntimeFailure,UebaHttp}
 import scala.concurrent.duration.*
 
 /** The Models view of a server from its embedding client to its answers, on PostgreSQL, the one store of Manure:
@@ -113,7 +113,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
     def search: IO[wire.SearchPage] =
       services.search.query(producer,wire.SearchQuery(keyword,wire.SearchMode.Semantic,wire.SearchFilter(None,None,None,Nil,None,None),20,None),world.config.apiOrigin)
     private def asked(method: Method,target: String,headers: Header.Raw*): IO[Response[IO]] =
-      http.app.run((List(Header.Raw(CIString("Host"),Authority),Header.Raw(CIString("Accept"),"application/json")) ++ headers)
+      http.app.run((List(Header.Raw(CIString("Host"),Authority),TestWire.accept) ++ headers)
         .foldLeft(Request[IO](method,Uri.unsafeFromString(target)))((request,header) => request.putHeaders(header)))
     private val cookie = Header.Raw(CIString("Cookie"),session)
     private val bearer = Header.Raw(CIString("Authorization"),"Bearer " + world.token)
@@ -147,18 +147,20 @@ final class ModelsMountPostgresSuite extends FunSuite:
     def forged(target: String): IO[Response[IO]] =
       asked(Method.GET,target,Header.Raw(CIString("Cookie"),sessionName + "=" + secret.drop(secret.length/2) + secret.take(secret.length/2)))
     /** An answer of the view to the signed-in user. */
-    def answer(target: String): IO[Json] = signedIn(target).flatMap(response => response.as[String].map { text =>
-      assertEquals(response.status.code,200,text)
-      CurrentWire.parse(text)
-    })
+    def answer(target: String): IO[Json] = signedIn(target).flatMap { response =>
+      assertEquals(response.status.code,200)
+      TestWire.readModels(response,target)
+    }
     /** The view's own answer, without the routes' admission: what the plane reads of the store and answers. A
       * request's admission reads its account, and that is a unit of work under the payload root's lease. */
-    def view(target: String): IO[Json] = unadmitted.routes(Request[IO](Method.GET,Uri.unsafeFromString(target))).flatMap(response => response.as[String].map { text =>
-      assertEquals(response.status.code,200,text)
-      CurrentWire.parse(text)
-    })
-    private lazy val unadmitted = models.plane(ModelsPlaneSettings(_ => IO.unit,(status,body) => Response[IO](status).withEntity(body.noSpaces),
-      code => Response[IO](Status.InternalServerError).withEntity(code),_ => IO.unit))
+    def view(target: String): IO[Json] =
+      val request = Request[IO](Method.GET,Uri.unsafeFromString(target)).putHeaders(TestWire.accept)
+      ModelsHttp.serve(request)(unadmitted.routes(request)).flatMap { response =>
+        assertEquals(response.status.code,200)
+        TestWire.readModels(response,target)
+      }
+    private lazy val unadmitted = models.plane(ModelsPlaneSettings(_ => IO.unit,UebaHttp.projected,
+      code => fail(s"unadmitted view refused: $code"),_ => IO.unit))
     /** The rows of the minutes' table. */
     def minutes: IO[Long] = services.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,s"SELECT count(*) FROM $MinutesTable")(_.getLong(1)).head)
 
@@ -182,8 +184,8 @@ final class ModelsMountPostgresSuite extends FunSuite:
     gate <- CredentialGate.resource
     http = AccountFixture.http(served,services.artifacts,services.catalogue,auth,SystemDomainClock,services.search,accounts,
       metadata,gate,FastPasswordHasher,models)
-    signedIn <- Resource.eval(http.app.run(Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity("""{"login":"owner","password":"fixture-password"}""")
-      .putHeaders(Header.Raw(CIString("Host"),Authority),Header.Raw(CIString("Origin"),Origin),Header.Raw(CIString("Content-Type"),"application/json"))))
+    signedIn <- Resource.eval(http.app.run(TestWire.account(Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")),
+      """{"login":"owner","password":"fixture-password"}""").putHeaders(Header.Raw(CIString("Host"),Authority),Header.Raw(CIString("Origin"),Origin))))
     session = signedIn.headers.headers.find(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';')).getOrElse(fail("the sign-in set no cookie: " + signedIn.status))
     _ <- Resource.make(models.loop.getOrElse(IO.never).start)(_.cancel)
   yield new Server(services,models,http,accounts,auth,world,session,reads,lookups)
@@ -222,9 +224,9 @@ final class ModelsMountPostgresSuite extends FunSuite:
   private def headers(response: Response[IO],name: String): List[String] = response.headers.headers.filter(_.name == CIString(name)).map(_.value)
   /** A refusal as Manure writes one: its status, its code in the envelope of the nil request id, its `Cache-Control`
     * headers, and whether it set a cookie. */
-  private def refusal(response: Response[IO]): IO[(Int,wire.ErrorCode,List[String],Boolean)] = response.as[String].map { text =>
-    if response.status.isSuccess then fail(s"expected a refusal, answered ${response.status.code}: ${text.take(200)}")
-    val envelope = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text))
+  private def refusal(response: Response[IO]): IO[(Int,wire.ErrorCode,List[String],Boolean)] = TestWire.readModels(response,Summary).map { value =>
+    if response.status.isSuccess then fail(s"expected a refusal, answered ${response.status.code}")
+    val envelope = CurrentWire.decode(wire.ServerEnvelope.codecJson,value)
     assertEquals(envelope.requestId,NilId)
     (response.status.code,envelope.result.asInstanceOf[wire.Result.Error].failure.code,headers(response,"Cache-Control"),headers(response,"Set-Cookie").nonEmpty)
   }

@@ -90,9 +90,9 @@ final class PoolWiringSuite extends FunSuite:
       val config = f.config.copy(apiOrigin=ApiOrigin.parse(origin),port=47329,database=f.config.database.copy(limits=limits),
         databasePool=JdbcPoolSizing.partitioned(limits,None,None,0).toOption.get)
       def account(method: Method,path: String): Request[IO] = Request[IO](method,Uri.unsafeFromString("/api/account/v1" + path))
-        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
+        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"),TestWire.accept)
       def json(r: Request[IO],body: String): Request[IO] =
-        r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Origin"),origin))
+        TestWire.account(r,body).putHeaders(Header.Raw(CIString("Origin"),origin))
       (JdbcDatabase.resource(config.database,config.databasePool),CredentialGate.resource,cats.effect.Resource.eval(Semaphore[IO](1L))).tupled.use { (pool,credentials,gate) =>
         CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
           include(ManurePlugin)
@@ -107,7 +107,7 @@ final class PoolWiringSuite extends FunSuite:
         },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres) ++ ponygirls.storage.Files.activation(ponygirls.storage.Files.Filesystem)).use { services =>
           /** The status, the body and the Retry-After of an answer. */
           def answered(r: Request[IO]): IO[(Status,String,Option[String])] = services.http.app.run(r).flatMap(response =>
-            response.as[String].map(body => (response.status,body,response.headers.get(CIString("Retry-After")).map(_.head.value))))
+            ponygirls.auth.http4s.AccountFrames.result(r,response).map(body => (response.status,body.noSpaces,response.headers.get(CIString("Retry-After")).map(_.head.value))))
           for
             signedIn <- services.http.app.run(json(account(Method.POST,"/login"),"""{"login":"owner","password":"fixture-password"}"""))
             cookie = Header.Raw(CIString("Cookie"),signedIn.headers.get(CIString("Set-Cookie")).map(_.head.value.takeWhile(_ != ';')).getOrElse(""))

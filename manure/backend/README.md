@@ -608,6 +608,12 @@ its existing Origin contract. Logout invalidates the server session and its
 content grants, not API tokens. Missing/malformed password references fail
 closed; `check-config` still does not open referenced files.
 
+The account and Models interfaces use their own shared Baboon types. Send `Accept: application/x-baboon-ueba` on
+these reads and writes and the same `Content-Type` on account POSTs (even `EmptyRequest` has a binary body).
+The method, target path and response status select the type, including the account error or Manure branch of the
+Models failure. Only the provider callback is a browser navigation; its redirect has no body. Neither control plane
+is available on a content host.
+
 Current generated artifact API ([`../docs/current-api.md`](../docs/current-api.md)): `POST /api/current`
 (`ClientEnvelope`) and `POST /__manure/current` under an artifact root (`ContentEnvelope`) take one compact
 Baboon UEBA value and answer `ServerEnvelope`. Use `application/x-baboon-ueba` for both `Accept` and

@@ -11,6 +11,8 @@ import manure.{api => wire}
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,ImperativeAccountApi,IndexingPolicy,Password,Secrets,Totp}
 import ponygirls.auth.boundary.{DigestReader,ProviderConfig,RuleConfig,SignInConfig}
 import ponygirls.auth.sso.SignInProviders
+import ponygirls.auth.http4s.AccountFrames
+import ponygirls.wire.Ueba
 import ponygirls.runtime.CheckedIO
 import io.circe.Json
 import java.nio.file.{Files,Path}
@@ -41,11 +43,11 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private val gate = CredentialGate.resource.use(IO.pure).unsafeRunSync()
 
   protected def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
-    var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
+    var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"),TestWire.accept)
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
     origin.foreach(v => r = r.putHeaders(Header.Raw(CIString("Origin"),v)))
     r
-  protected def json(r: Request[IO],body: String): Request[IO] = r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+  protected def json(r: Request[IO],body: String): Request[IO] = TestWire.account(r,body)
   protected def withCookie(r: Request[IO],cookie: String): Request[IO] = r.putHeaders(Header.Raw(CIString("Cookie"),cookie))
   protected def actor(r: Request[IO],id: String): Request[IO] = r.putHeaders(Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))
   /** Appends a header, keeping every earlier value of the same name. */
@@ -101,7 +103,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     assertEquals(r.status.code,200)
     value(setCookies(r).head)
   }
-  /** Manure's failure bodies as the protocol writes them, literally. */
+  /** Manure's failure values as projected by the account client. */
   private val Refusals: Map[String,String] = Map(
     "invalid" -> """{"error":{"code":"invalid","message":"invalid"}}""",
     "unauthorized" -> """{"error":{"code":"unauthorized","message":"unauthorized"}}""",
@@ -111,11 +113,12 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     "unavailable" -> """{"error":{"code":"unavailable","message":"unavailable"}}""")
   protected def failure(code: String): String = Refusals(code)
   /** Status, body and response; assertions on them report fixed messages, never the body or a header value. */
-  protected def answer(h: Http,r: Request[IO]): IO[(Int,String,Response[IO])] = h.app.run(r).flatMap(res => res.as[String].map(body => (res.status.code,body,res)))
+  protected def answer(h: Http,r: Request[IO]): IO[(Int,String,Response[IO])] =
+    h.app.run(r).flatMap(res => AccountFrames.result(r,res).map(body => (res.status.code,body.noSpaces,res)))
   /** The headers of an account response other than the entity's length and the cookie, each occurrence counted. */
   private def securityHeaders(r: Response[IO]): Vector[(String,String)] =
     r.headers.headers.filterNot(h => Set("Content-Length","Set-Cookie").contains(h.name.toString)).map(h => h.name.toString -> h.value).toVector.sorted
-  private val AccountHeaders: Vector[(String,String)] = Vector("Content-Type" -> "application/json","Origin-Agent-Cluster" -> "?1",
+  private val AccountHeaders: Vector[(String,String)] = Vector("Content-Type" -> Ueba.MediaType,"Origin-Agent-Cluster" -> "?1",
     "Cross-Origin-Opener-Policy" -> "same-origin","Cross-Origin-Resource-Policy" -> "same-origin","X-Content-Type-Options" -> "nosniff",
     "Cache-Control" -> "no-store","Referrer-Policy" -> "no-referrer").sorted
   protected def ownerFile(f: BackendFixture): Path = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
@@ -170,7 +173,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       secret = cookie.stripPrefix("manure-dev=")
       read <- h.app.run(withCookie(request(Method.GET,Root),cookie))
       issue <- h.app.run(actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"terminal","scopes":["api"]}"""),cookie),f.identity.userId))
-      id <- issue.as[String].map(text => CurrentWire.parse(text).hcursor.downField("token").get[String]("id").toOption.get)
+      id <- TestWire.readAccount(issue,Method.POST,"/tokens").map(_.hcursor.downField("token").get[String]("id").toOption.get)
       revoke <- h.app.run(actor(withCookie(json(request(Method.POST,s"$Root/tokens/$id/revoke",None,Some(Origin)),"{}"),cookie),f.identity.userId))
       indexing <- h.app.run(withCookie(request(Method.GET,Root + "/indexing"),cookie))
       refused <- h.app.run(request(Method.GET,Root))
@@ -240,8 +243,10 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         ("token issue from another origin",h,actor(withCookie(issue(request(Method.POST,Root + "/tokens",None,Some("http://127.0.0.1:1"))),cookie),owner),403,"forbidden"),
         ("account read with a cookie that is not a secret",h,withCookie(request(Method.GET,Root),"manure-dev=not-a-secret"),401,"unauthorized"),
         ("account read with two Host headers",h,adding(withCookie(request(Method.GET,Root),cookie),"Host","127.0.0.1:47329"),400,"invalid"),
-        ("token issue with a media type in capitals",h,actor(withCookie(request(Method.POST,Root + "/tokens",None,Some(Origin)).withEntity("""{"name":"terminal","scopes":["api"]}""")
-          .putHeaders(Header.Raw(CIString("Content-Type"),"Application/JSON")),cookie),owner),400,"invalid"),
+        ("token issue without a content type",h,actor(withCookie(issue(request(Method.POST,Root + "/tokens",None,Some(Origin)))
+          .removeHeader(CIString("Content-Type")),cookie),owner),400,"invalid"),
+        ("token issue with two content types",h,actor(withCookie(adding(issue(request(Method.POST,Root + "/tokens",None,Some(Origin))),
+          "Content-Type",Ueba.MediaType),cookie),owner),400,"invalid"),
         ("logout with Transfer-Encoding",h,adding(actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),owner),"Transfer-Encoding","chunked"),400,"invalid"),
         ("indexing on GET with a body",h,withCookie(json(request(Method.GET,Root + "/indexing"),"{}"),cookie),400,"invalid"))
       _ <- cases.traverse_ { (name,service,req,status,code) => answer(service,req).map { (actual,body,response) =>
@@ -253,6 +258,25 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       _ <- IO(assertEquals(fetchSite.status.code,200))
     yield ()
   }}
+
+  test("legacy account writes and probes are refused before credential work, without a body, cookie or mutation") { run { f => for
+    (h,units) <- counted(f,_.copy(rateLimitPerMinute=1))
+    cookie <- signedIn(h)
+    send = request(Method.POST,Root + "/tokens",None,Some(Origin))
+    issue = actor(withCookie(json(send,"""{"name":"terminal","scopes":["api"]}"""),cookie),f.identity.userId)
+    old = issue.withEntity("""{"name":"terminal","scopes":["api"]}""").putHeaders(Header.Raw(CIString("Content-Type"),"Application/JSON"))
+    get = withCookie(request(Method.GET,Root),cookie)
+    _ <- IO(units.set(0))
+    _ <- Vector(old -> 415,old.putHeaders(Header.Raw(CIString("Accept"),"application/json")) -> 406,
+      issue.removeHeader(CIString("Accept")) -> 406,get.removeHeader(CIString("Accept")) -> 406).traverse_ { (asked,expected) =>
+      h.app.run(asked).flatMap { reply => reply.body.compile.toVector.map { bytes =>
+        assertEquals((reply.status.code,bytes.size,units.get),(expected,0,0))
+        assertEquals((headerValues(reply,"Cache-Control"),headerValues(reply,"Retry-After"),setCookies(reply)),(List("no-store"),Nil,Nil))
+      }}
+    }
+    allowed <- h.app.run(issue)
+    _ <- IO(assertEquals(allowed.status.code,200))
+  yield () }}
 
   test("the sign-in window counts before the body what does not end signed in, a malformed body included, and its refusal carries Retry-After; account mutations share the per-user limit without Retry-After") { run { f =>
     val limited = app(f,_.copy(loginRatePerMinutePerIp=2,rateLimitPerMinute=2))
@@ -376,7 +400,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       initially <- whoami(f.token)
       _ <- IO.blocking(Files.delete(owner))
       removed <- whoami(f.token)
-      listing <- h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(_.as[String]).map(CurrentWire.parse)
+      listing <- h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(TestWire.readAccount(_))
       _ <- IO.blocking(Files.writeString(owner,"malformed\n"))
       malformed <- whoami(f.token)
       _ <- IO.blocking(Files.writeString(owner,digest))
@@ -398,7 +422,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     for
       cookie <- signedIn(h)
       issued <- h.app.run(actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"both","scopes":["api"]}"""),cookie),f.identity.userId))
-      secret <- issued.as[String].map(text => CurrentWire.parse(text).hcursor.get[String]("secret").toOption.get)
+      secret <- TestWire.readAccount(issued,Method.POST,"/tokens").map(_.hcursor.get[String]("secret").toOption.get)
       before <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
       _ <- IO.blocking(Files.writeString(digestFile(f,"other"),SecretCodec.sha256(secret) + "\n"))
       both <- h.app.run(command(wire.Command.Whoami(),Some(secret)))
@@ -421,7 +445,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       cookie <- signedIn(h)
       issueRequest = actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"counted","scopes":["api"]}"""),cookie),owner)
       issue <- count(h,transactions,issueRequest)
-      id <- h.app.run(issueRequest).flatMap(_.as[String]).map(text => CurrentWire.parse(text).hcursor.downField("token").get[String]("id").toOption.get)
+      id <- h.app.run(issueRequest).flatMap(AccountFrames.result(issueRequest,_)).map(_.hcursor.downField("token").get[String]("id").toOption.get)
       revoke <- count(h,transactions,actor(withCookie(json(request(Method.POST,s"$Root/tokens/$id/revoke",None,Some(Origin)),"{}"),cookie),owner))
       bearerIssue <- count(h,transactions,json(request(Method.POST,Root + "/tokens",Some(f.token),Some(Origin)),"""{"name":"counted","scopes":["api"]}"""))
       indexing <- count(h,transactions,withCookie(request(Method.GET,Root + "/indexing"),cookie))
@@ -487,8 +511,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     h.app.run(behindProxy(client)(signInRequest(name,password))).flatMap { response =>
       response.body.compile.drain *> (setCookies(response).headOption.map(value) match
         case None => IO.pure((response.status.code,false))
-        case Some(cookie) => h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(read => read.as[String].map { body =>
-          (response.status.code,read.status.code == 200 && CurrentWire.parse(body).hcursor.downField("user").get[String]("login").toOption.contains(name))
+        case Some(cookie) => h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(read => TestWire.readAccount(read).map { body =>
+          (response.status.code,read.status.code == 200 && body.hcursor.downField("user").get[String]("login").toOption.contains(name))
         }))
     }
 
@@ -655,12 +679,12 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       cookie <- signedIn(h)
       // The lookup is the request's first metadata transaction; the indexing transaction, its second, waits to start.
       (arrived,release) <- IO(gate.arm(2))
-      response <- whileRunning(h,actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),
-          f.identity.userId),release) { response =>
+      asked = actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),f.identity.userId)
+      response <- whileRunning(h,asked,release) { response =>
         IO.fromCompletableFuture(IO(arrived)) *> IO.blocking(Files.writeString(file,Password.hash("replacement password".toCharArray) + "\n")) *>
           IO(release.countDown()) *> response
       }
-      (status,body) <- response.as[String].map(text => (response.status.code,text))
+      (status,body) <- AccountFrames.result(asked,response).map(value => (response.status.code,value.noSpaces))
       _ <- IO.blocking(Files.writeString(file,original))
       preference <- f.metadata.transaction(_.accounts.indexingPreferences(f.config.indexingPolicy).get(f.identity.userId))
       _ <- IO {
@@ -675,9 +699,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     * the bytes it wrote to standard output (where the account event lines go), in one comparison. */
   private def refusalWork(h: Http,transactions: AtomicInteger,label: String,fill: IO[Unit],probe: Request[IO] => Request[IO]): IO[Unit] =
     val read = new java.util.concurrent.atomic.AtomicBoolean(false)
-    val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
-    val refusal = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
-      .withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
+    val asked = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
+    val refusal = asked.withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ asked.body)
     val captured = new java.io.ByteArrayOutputStream()
     val capture = new java.io.PrintStream(captured,true,"UTF-8")
     val original = System.out
@@ -844,9 +867,30 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     }.mkString("/","/","")))
     val indexingOnes = ponygirls.auth.IndexingAccountEndpoint.values.toVector.map(endpoint => (endpoint.method,endpoint.path))
     val declaredOnes = Vector(("GET",""),("POST","/logout"),("POST","/tokens"),("POST","/tokens/some-token/revoke"))
+    // The session lookup follows frame decoding on the imperative and indexing routes. Supply real request types
+    // to reach the faulting unit. No field is acted on: the store refuses that lookup.
+    def message(path: String): Array[Byte] =
+      import ponygirls.accounts.api.*
+      path match
+        case "/tokens" => Ueba.encode(IssueTokenRequest.codecUeba,IssueTokenRequest("terminal",List("api")))
+        case "/indexing" => Ueba.encode(SetIndexingRequest.codecUeba,SetIndexingRequest("inherit"))
+        case "/admin/indexing" => Ueba.encode(SetOverrideRequest.codecUeba,SetOverrideRequest(user,"inherit","proof"))
+        case "/signup" => Ueba.encode(SignupRequest.codecUeba,SignupRequest("guest","guest@example.test","pw","key","code",false))
+        case "/enrollments/inspect" => Ueba.encode(InspectEnrollmentRequest.codecUeba,InspectEnrollmentRequest("code"))
+        case "/enrollments/redeem" => Ueba.encode(RedeemEnrollmentRequest.codecUeba,RedeemEnrollmentRequest("code",None,"pw","key","code",false))
+        case "/recover" => Ueba.encode(RecoverRequest.codecUeba,RecoverRequest("guest","code","pw"))
+        case "/profile/email" => Ueba.encode(ChangeEmailRequest.codecUeba,ChangeEmailRequest("guest@example.test"))
+        case "/profile/password" => Ueba.encode(ChangePasswordRequest.codecUeba,ChangePasswordRequest("before","after"))
+        case "/profile/totp" => Ueba.encode(ReplaceTotpRequest.codecUeba,ReplaceTotpRequest("proof","key","code",None))
+        case "/profile/totp-required" => Ueba.encode(RequireTotpRequest.codecUeba,RequireTotpRequest(false,"code"))
+        case "/admin/enrollments" => Ueba.encode(InviteRequest.codecUeba,InviteRequest("guest"))
+        case value if value.endsWith("/enabled") => Ueba.encode(SetEnabledRequest.codecUeba,SetEnabledRequest(true))
+        case value if value.endsWith("/admin") => Ueba.encode(SetAdminRequest.codecUeba,SetAdminRequest(false,"proof"))
+        case value if value.endsWith("/reset") => Ueba.encode(IssueResetRequest.codecUeba,IssueResetRequest("proof"))
+        case _ => Ueba.encode(EmptyRequest.codecUeba,EmptyRequest())
     (declaredOnes ++ indexingOnes ++ imperativeOnes).map { (method,path) =>
       val asked = if method == "GET" then withCookie(request(Method.GET,Root + path),cookie)
-        else actor(withCookie(json(request(Method.POST,Root + path,None,Some(Origin)),"{}"),cookie),user)
+        else actor(withCookie(TestWire.post(request(Method.POST,Root + path,None,Some(Origin)),message(path)),cookie),user)
       (s"$method $Root$path",asked)
     }
   /** The adapter over a store that fails the units a case names, with the store's failures as `later` knows them. */
@@ -1158,7 +1202,14 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         _ <- queries.traverse_((name,query) => refused(h,withCookie(navigation(s"$SignIn/people/callback?$query"),start.flow)).map(seen => assertEquals(seen,invalid,name)))
         // On a content host there is no account plane, and the routes of content answer; without the block there is
         // no such route.
-        hosted <- refused(content,returning("people",start,"stan","0123456789abcdef0123456789abcdef.localhost:47329")).map(_._1)
+        hosted <- content.app.run(returning("people",start,"stan","0123456789abcdef0123456789abcdef.localhost:47329")).flatMap { response =>
+          TestWire.answer(response).map { envelope =>
+            assertEquals((headerValues(response,"Cache-Control"),headerValues(response,"Referrer-Policy"),cookiesSet(response),sentTo(response)),
+              (List("no-store"),List("no-referrer"),Nil,Nil))
+            assertEquals(envelope.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.NotFound)
+            response.status.code
+          }
+        }
         absent <- refused(without,returning("people",start,"stan"))
         // A POST is not the callback: it is a request of the plane, which takes no query.
         posted <- refused(h,more(json(request(Method.POST,own.uri.renderString,None,Some(Origin)),"{}"),"Cookie",start.flow))
@@ -1179,8 +1230,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       /** The secret of the session that a sign-in's answer set. */
       def secretOf(r: Response[IO]): String = sessionOf(r,"__Host-manure").getOrElse(fail("no session cookie of the secure class")).stripPrefix("__Host-manure=")
       def start: IO[Started] = h.app.run(secure(startRequest("people","127.0.0.1:47329",Https))).flatMap { begun =>
-        begun.as[String].map(body => Started(value(setCookies(begun).head),
-          CurrentWire.parse(body).hcursor.get[String]("location").toOption.get.split("state=",2)(1).takeWhile(_ != '&')))
+        TestWire.readAccount(begun,Method.POST,"/sso/people/start").map(body => Started(value(setCookies(begun).head),
+          body.hcursor.get[String]("location").toOption.get.split("state=",2)(1).takeWhile(_ != '&')))
       }
       def reads(secret: String): IO[(Int,Option[String])] = answer(h,secure(withCookie(request(Method.GET,Root),"__Host-manure=" + secret))).map { (status,body,_) =>
         (status,Option.when(status == 200)(CurrentWire.parse(body).hcursor.downField("user").get[String]("id").toOption).flatten)
@@ -1227,7 +1278,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       val h = signInApp(f,registry,overHttps(f))
       for
         begun <- h.app.run(secure(startRequest("people","127.0.0.1:47329",Https)))
-        location <- begun.as[String].map(body => CurrentWire.parse(body).hcursor.get[String]("location").toOption.get)
+        location <- TestWire.readAccount(begun,Method.POST,"/sso/people/start").map(_.hcursor.get[String]("location").toOption.get)
         flow = setCookies(begun)
         done <- h.app.run(secure(withCookie(navigation(location.stripPrefix(Https)),value(flow.head))))
         _ <- IO {
@@ -1456,12 +1507,12 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
       cookie <- signedIn(h)
       // The lookup's transaction takes the metadata lock first; the indexing transaction waits at its acquisition.
       (arrived,release) <- IO(recorder.armLock(2))
-      response <- whileRunning(h,actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),
-          f.identity.userId),release) { response =>
+      asked = actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),f.identity.userId)
+      response <- whileRunning(h,asked,release) { response =>
         IO.fromCompletableFuture(IO(arrived)) *> IO.blocking(Files.writeString(file,Password.hash("replacement password".toCharArray) + "\n")) *>
           IO(release.countDown()) *> response
       }
-      (status,body) <- response.as[String].map(text => (response.status.code,text))
+      (status,body) <- AccountFrames.result(asked,response).map(value => (response.status.code,value.noSpaces))
       _ <- IO.blocking(Files.writeString(file,original))
       preference <- f.metadata.transaction(_.accounts.indexingPreferences(f.config.indexingPolicy).get(f.identity.userId))
       _ <- IO {
@@ -1490,7 +1541,7 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
         read <- count(off,withCookie(request(Method.GET,Root),cookie))
         issueRequest = actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"counted","scopes":["api"]}"""),cookie),owner)
         issue <- count(off,issueRequest)
-        id <- off.app.run(issueRequest).flatMap(_.as[String]).map(text => CurrentWire.parse(text).hcursor.downField("token").get[String]("id").toOption.get)
+        id <- off.app.run(issueRequest).flatMap(AccountFrames.result(issueRequest,_)).map(_.hcursor.downField("token").get[String]("id").toOption.get)
         revoke <- count(off,actor(withCookie(json(request(Method.POST,s"$Root/tokens/$id/revoke",None,Some(Origin)),"{}"),cookie),owner))
         whoamiBearer <- count(off,command(wire.Command.Whoami(),Some(f.token)))
         whoamiCookie <- count(off,withCookie(command(wire.Command.Whoami(),None),cookie))
@@ -1521,9 +1572,8 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
     * database and the bytes it wrote to standard output (where the account event lines go), in one comparison. */
   private def refusalCost(h: Http,recorder: StatementRecorder,label: String,fill: IO[Unit],probe: Request[IO] => Request[IO]): IO[Unit] =
     val read = new java.util.concurrent.atomic.AtomicBoolean(false)
-    val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
-    val refusal = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
-      .withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
+    val asked = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
+    val refusal = asked.withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ asked.body)
     val captured = new java.io.ByteArrayOutputStream()
     val capture = new java.io.PrintStream(captured,true,"UTF-8")
     val original = System.out

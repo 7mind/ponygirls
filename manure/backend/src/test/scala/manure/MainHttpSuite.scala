@@ -58,7 +58,7 @@ object MainHttpFixture:
       headers.foreach((name,value) => connection.setRequestProperty(name,value))
       body.foreach { bytes =>
         connection.setDoOutput(true)
-        connection.setFixedLengthStreamingMode(bytes.length)
+        // Let HttpURLConnection compute Content-Length: streaming mode discards 401 response bodies.
         Using.resource(connection.getOutputStream)(_.write(bytes))
       }
       val status = connection.getResponseCode
@@ -194,9 +194,9 @@ final class MainHttpMemorySuite extends MainHttpContract(persistent = false,mode
           "asserted" -> Json.obj("team" -> text("staff"))))))),
       "rules" -> Json.arr(Json.obj("name" -> text("staff"),"provider" -> text("people"),"asserted" -> Json.obj("team" -> text("staff")),"outcome" -> text("admit"))))
     def request(method: Method,path: String,headers: (String,String)*): Request[IO] =
-      Request[IO](method,Uri.unsafeFromString(path)).putHeaders((("Host" -> s"127.0.0.1:$Port") +: headers).map((name,value) => Header.Raw(CIString(name),value))*)
-    def posting(path: String,body: String): Request[IO] =
-      request(Method.POST,path,"Origin" -> Listening).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+      val req = Request[IO](method,Uri.unsafeFromString(path)).putHeaders((("Host" -> s"127.0.0.1:$Port") +: headers).map((name,value) => Header.Raw(CIString(name),value))*)
+      if req.uri.path.renderString.endsWith("/callback") then req else req.putHeaders(TestWire.accept)
+    def posting(path: String,body: String): Request[IO] = TestWire.account(request(Method.POST,path,"Origin" -> Listening),body)
     def cookies(response: Response[IO]): List[String] = response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';'))
     AccountFixture.mockProviders { registry => MemoryLeg.deployment.use { deployment => for
       key <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("accounts.key"),ponygirls.auth.Secrets.generate()))
@@ -206,18 +206,19 @@ final class MainHttpMemorySuite extends MainHttpContract(persistent = false,mode
       config <- IO.blocking(Config.load(cfg.path))
       _ <- Main.resourcesWithProviders(config,registry).use { services =>
         val app = services.http.app
-        def json(response: Response[IO]): IO[Json] = response.as[String].map(CurrentWire.parse)
+        def ask(req: Request[IO]): IO[Json] = app.run(req).flatMap(ponygirls.auth.http4s.AccountFrames.result(req,_))
         for
           _ <- IO(services.http.setBoundPort(Port))
-          policy <- app.run(request(Method.GET,Account + "/policy")).flatMap(json)
-          start <- app.run(posting(Account + "/sso/people/start","{\"returnTo\":\"/\"}"))
-          location <- json(start).map(_.hcursor.get[String]("location").toOption.get)
+          policy <- ask(request(Method.GET,Account + "/policy"))
+          startRequest = posting(Account + "/sso/people/start","{\"returnTo\":\"/\"}")
+          start <- app.run(startRequest)
+          location <- ponygirls.auth.http4s.AccountFrames.result(startRequest,start).map(_.hcursor.get[String]("location").toOption.get)
           back <- app.run(request(Method.GET,location.stripPrefix(Listening),"Sec-Fetch-Site" -> "cross-site","Cookie" -> cookies(start).mkString("; ")))
           session = cookies(back).find(_.startsWith("manure-dev=")).getOrElse(fail("the callback set no session cookie"))
           read <- app.run(request(Method.GET,Account,"Cookie" -> session))
-          account <- json(read)
+          account <- TestWire.readAccount(read)
           admin <- app.run(posting(Account + "/login","{\"login\":\"loginonly\",\"password\":\"fixture-password\"}"))
-          methods <- app.run(request(Method.GET,Account + "/admin/sign-in","Cookie" -> cookies(admin).mkString("; "))).flatMap(json)
+          methods <- ask(request(Method.GET,Account + "/admin/sign-in","Cookie" -> cookies(admin).mkString("; ")))
           _ <- IO {
             assertEquals((policy.hcursor.get[String]("passwordForm").toOption,policy.hcursor.downField("providers").downArray.get[String]("label").toOption),
               (Some("folded"),Some("People")))
