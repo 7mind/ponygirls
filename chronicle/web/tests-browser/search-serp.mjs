@@ -713,11 +713,11 @@ try {
   });
   await group('invalid source scalar endpoints fail closed at the context reply boundary', async () => {
     const failures = [];
-    for (const [name, span] of [['full anchor', new api.Span('m1', 1, 2)], ['full anchor end', new api.Span('m1', 0, 1)], ['partial preview', new api.Span('m1', 1, 2050)], ['non-scalar excerpt', new api.Span('m1', 0, 1)]]) {
+    for (const [name, span] of [['full anchor', new api.Span('m1', 1, 2)], ['full anchor end', new api.Span('m1', 0, 1)], ['partial preview', new api.Span('m1', 1, 2050)], ['excerpt length mismatch', new api.Span('m1', 0, 1)]]) {
       const known = errors.length;
       const { page, context } = await scene(fixture => {
         fixture.archiveSearchTransform = result => withSpan(result, span);
-        fixture.contextTransform = result => result.with({ excerpts: [new api.ContextExcerpt(new api.PassageSourceSpan('m1', 0, 0, 4), 'user', name === 'non-scalar excerpt' ? '\ud800x' : '猫x')], previous: undefined, next: undefined });
+        fixture.contextTransform = result => result.with({ excerpts: [new api.ContextExcerpt(new api.PassageSourceSpan('m1', 0, 0, 4), 'user', name === 'excerpt length mismatch' ? 'abc' : '猫x')], previous: undefined, next: undefined });
       });
       await submit(page); await rows(page).first().getByRole('alert').waitFor();
       const pageErrors = errors.slice(known), unavailable = await rows(page).first().getByRole('alert').count();
@@ -725,6 +725,30 @@ try {
       assert.equal(await page.locator('[data-hit]').count(), 0); await context.close();
     }
     assert.deepEqual(failures, [], 'Invalid scalar boundaries must yield an explicit source-unavailable result, never an uncaught render exception');
+  });
+  await group('a non-scalar UTF-8 excerpt stops the protocol before any source is displayed', async () => {
+    const { page, context } = await scene(fixture => {
+      fixture.archiveSearchTransform = result => withSpan(result, new api.Span('m1', 0, 3));
+      const handle = fixture.handle.bind(fixture);
+      fixture.handle = (operation, envelope, send, entry) => {
+        if (!(operation instanceof api.Operation_ReadMessageContext)) return handle(operation, envelope, send, entry);
+        const source = new api.PassageSourceSpan('m1', 0, 0, 4);
+        const excerpt = new api.ContextExcerpt(source, 'user', '猫x');
+        const result = fixture.context(operation).with({ excerpts: [excerpt], previous: undefined, next: undefined });
+        const message = new api.ServerEnvelope(envelope.requestId, new api.Result_MessageContext(result));
+        const frame = Buffer.from(api.encodeUeba(api.ServerEnvelope.binCodec(), message));
+        // A surrogate is not encodable. Replace only the three bytes of 猫 with the invalid UTF-8 for U+D800.
+        const offset = frame.indexOf(excerpt.text);
+        assert.ok(offset >= 0);
+        frame.set([0xed, 0xa0, 0x80], offset);
+        entry.socket.send(frame);
+        return true;
+      };
+    });
+    await submit(page);
+    await page.locator('.connection-widget[data-state="protocol-error"]').waitFor();
+    assert.equal(await page.locator('[data-hit]').count(), 0);
+    await context.close();
   });
   for (const change of ['disconnect', 'identity']) await group(`${change} clears results and fences pending replies`, async () => {
     const { page, fixture, context } = await scene(); await submit(page); await ready(page); fixture.holdContext = true;
