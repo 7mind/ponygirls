@@ -159,8 +159,8 @@ the rendered `webRoot` first: the page's headers arrive as the backend sent them
 file's included; a foreign `Host` is 421 and never forwarded; the live socket's upgrade reaches the backend in
 HTTP/1.1 with one `Sec-WebSocket-Version: 13`, and frames pass; a long poll's first bytes arrive while the backend
 still holds the answer; `/` is the backend's page, or 404 at the listener when headless; an absent backend gives an
-empty 503; nothing of a request reaches
-nginx's log; the active read timeout of `/api/`, comments ignored, is the module's 90 s),
+empty 503; nothing of a request reaches nginx's log; the active read timeout of `/api/`, comments ignored, is the
+module's 90 s),
 and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
 `agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
 `hm-service-unit-graph-vm`).
@@ -484,14 +484,13 @@ are named by absolute paths. A refusal names the member, never its value.
 Each structured body is a single compact Baboon UEBA value. Route and status select its generated type; there is no
 outer type marker or JSON envelope. Send exactly one `Accept: application/x-baboon-ueba` on every structured HTTP
 operation, including health, discovery and reads, and one `Content-Type: application/x-baboon-ueba` on DTO requests.
-Neither takes parameters. A missing or different `Accept` returns an empty `406`, a missing or different body type
-an empty `415`, both `no-store` and before any chat operation. Successful chat responses and `Failure` bodies use the
-same media type. Do not decode a proxy's response as a service failure. Page navigation and the live upgrade need
-neither header. Upgrade clients and server together: old HTTP and text-frame clients are unsupported. This changes
-neither the stored chat nor the domain version.
+Neither takes parameters. A missing or different `Accept` returns an empty `406`; on chat POSTs a missing or
+different body type returns an empty `415`, both `no-store` and before any chat operation. Chat replies use the
+same media type for successes and `Failure`. Do not decode a proxy's response as a service failure. Page navigation,
+including a sign-in callback, and the live upgrade need neither header. Upgrade clients and server together: JSON
+requests and text-frame clients are unsupported. This changes neither the stored chat nor the domain version.
 
-A request may carry
-`X-Blabber-Version`; without it it is served as 0.2.0, with any other value, or with the header twice, it is
+A request may carry `X-Blabber-Version`; without it the request is served as 0.2.0. Any other value, or the header twice, is
 `version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` need no credential
 and ignore the version header, `Host` and `Origin` (ruling R52: as Haystack serves its own health and discovery routes,
 before and outside its transport rule). Everything else under `/api/v1/` needs one credential, taken through the shared
@@ -876,7 +875,9 @@ The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET
 (`ponygirls.retrieval.ModelsPlane`; `shared/model-http/README.md` states the answer member by member). Neither is an
 operation of `blabber.api`: the contract, its route table, the response shapes the dashboard reads its routes through
 and the contract suite do not know them, and no client but the dashboard asks them. Blabber gives the plane its own
-admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`).
+admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`). The shared Models contract
+selects a compact `Summary`, `History` or `Failure` after the session check. A refusal uses the Blabber branch of that
+contract, including the `404` on a store without the view. The `Accept` rule applies there too.
 
 - **Who reads.** Every signed-in person, and nobody else: a browser session, admitted as every route admits its caller
   (the version header where one is sent, exactly one allowed `Host`, at most one allowed `Origin`, one credential;
@@ -975,8 +976,9 @@ replica), like the pull signals.
   socket's report (see "Presence"); a report that starts or ends is a change of the roster and so a `room` hint to
   the room's members. The socket sees frames as they arrive (the listener joins no fragments): a non-final data
   frame or a continuation is refused with 1009 when it arrives. The listener answers control pings and closes itself.
-- **From the server.** One compact `LiveFrame` per binary message: `pong` (`nonce` and `clientTs` echoed, `serverTs` the server's time in milliseconds); `room`
-  (`room` and its `head`): something was committed in a room the account may read now, the same frame whatever it was
+- **From the server.** One compact `LiveFrame` per binary message: `pong` (`nonce` and `clientTs` echoed, `serverTs`
+  the server's time in milliseconds); `room` (`room` and its `head`): something was committed in a room the account
+  may read now, the same frame whatever it was
   (a message, room or direct, a roster or topic change, an archive); `rooms`: read `whoami` and `rooms` again.
 - **Who is offered a hint.** At each commit the room is offered to the sockets of the room's member accounts, of an
   account that acted as an administrator, and of an account that could read the room at its socket's last read.
@@ -2058,7 +2060,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   an ordinary token. `othersDirect` needs that and `administrators.othersDirect`.
 - **The account plane** (`/api/account/`, `AccountPlane` with Blabber's cookies, the protocol's bodies and statuses, the
   security events as one JSON line each, `Retry-After` on a dispatcher's `503`): login, logout, the account read, token
-  issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. A bearer
+  issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. Use the
+  shared account UEBA types, including `EmptyRequest` for logout and revocation. A single wrong media type returns
+  `415`; missing or duplicate body headers can still give the account protocol's `invalid` refusal. A bearer
   secret, configured (also a disabled account's) or a live issued token, is verified as a wrong password at sign-in
   and is `weak-password` as a new password. Every password sign-in, with imperative accounts on or off, takes a slot
   of the plane's window of sign-in attempts per client: 10 a minute, one window across the master switch; only an

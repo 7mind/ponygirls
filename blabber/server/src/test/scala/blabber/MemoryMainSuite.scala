@@ -1,6 +1,7 @@
 package blabber
 
 import blabber.support.ChatHttp
+import ponygirls.auth.http4s.AccountWire
 import ponygirls.wire.Ueba
 import blabber.support.{ChatSuite, MainChild, ManifestServer}
 import io.circe.Json
@@ -81,10 +82,12 @@ final class MemoryMainSuite extends munit.FunSuite {
           "settings" -> Json.obj("clientId" -> text("0123456789abcdef0123"), "clientSecretFile" -> text(secret)))),
         "rules" -> Json.arr())))))).top.get
     def account(method: String, path: String, body: Option[Json]): (Int, Json) = {
-      val request = HttpRequest.newBuilder(URI.create(s"$origin/api/account/v1$path")).timeout(JavaDuration.ofSeconds(30)).header("Origin", origin)
-      val sent = body.fold(request.GET())(json => request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.noSpaces))).build()
-      val answer = client.send(sent, HttpResponse.BodyHandlers.ofString())
-      answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$method $path answered ${answer.statusCode} without JSON"), identity)
+      val target = "/api/account/v1" + path
+      val request = HttpRequest.newBuilder(URI.create(origin + target)).timeout(JavaDuration.ofSeconds(30)).header("Origin", origin).header("Accept", Ueba.MediaType)
+      val sent = body.fold(request.GET())(json => request.header("Content-Type", Ueba.MediaType)
+        .POST(HttpRequest.BodyPublishers.ofByteArray(AccountWire.encodeRequest(method, target, json)))).build()
+      val answer = ChatHttp.checked(client.send(sent, HttpResponse.BodyHandlers.ofByteArray()))
+      answer.statusCode -> AccountWire.decodeResponse(method, target, answer.statusCode, answer.body).fold(throw _, identity)
     }
     def start: (Int, Json) = account("POST", "/sso/hub/start", Some(Json.obj("returnTo" -> text("/"))))
     val path = configuration(dir, port, signIn(enabled = true))
