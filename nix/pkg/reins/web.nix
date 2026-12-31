@@ -21,6 +21,7 @@ in buildNpmPackage {
       ../../../reins/web/tsconfig.test.json
       ../../../shared/account-web/account.js
       ../../../shared/account-web/account-client.js
+      ../../../shared/account-web/account-ueba.js
       ../../../shared/account-web/account.css
       ../../../shared/ui-web/theme-init.js
       ../../../shared/ui-web/tokens.css

@@ -3,6 +3,8 @@
 // No DOM, no storage, no clock and no timer but the injected ones, no network but the injected `fetch`.
 // Design: docs/drafts/20261205-0030-embedding-models/v2-models-web-design.md; the answer: shared/model-http/README.md.
 
+import { MAX_MODELS_BYTES, UEBA_MEDIA_TYPE, decodeModelsResponse } from './models-ueba.js';
+
 export const MODELS_API_PATH = '/api/models/v1';
 export const MODELS_VERSION = 1;
 export const MODELS_REQUEST_TIMEOUT_MS = 15_000;
@@ -142,7 +144,7 @@ export const TEXT = Object.freeze({
 export class ModelsApiError extends Error {
   constructor(status) { super(`Models request failed with status ${status}`); this.status = status; }
 }
-/** The answer is no JSON or not of the shape of its version. `reason` names the first member that is not. */
+/** The answer is not UEBA or not of the shape of its version. `reason` names the first failed check. */
 export class ModelsResponseError extends Error {
   constructor(reason) { super(`Invalid models response: ${reason}`); this.reason = reason; }
 }
@@ -154,7 +156,7 @@ export class ModelsVersionError extends Error {
 const HTTP_UNAUTHORIZED = 401, HTTP_FORBIDDEN = 403, HTTP_UNAVAILABLE = 503;
 /**
  * What the view makes of a failed read: `unauthorized` (401, 403), `unavailable` (503: the store), `version`, or
- * `failed` (anything else: another status, no answer in time, no JSON, another shape). An aborted read is none of them:
+ * `failed` (anything else: another status, no answer in time, no UEBA, another shape). An aborted read is none of them:
  * callers ask `isAbort` first.
  */
 export function classifyFailure(cause) {
@@ -286,18 +288,52 @@ function checkHistory(value, asked) {
 // ---------------------------------------------------------------------------------------------
 // The two reads
 
+// Bound the bytes actually delivered by the stream, even with no Content-Length or after content decoding.
+async function frame({ headers, body }) {
+  const reject = reason => {
+    if (body !== null) void body.cancel().catch(() => {});
+    fail(reason);
+  };
+  if (headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE || body === null) reject('no UEBA');
+  if (Number(headers.get('Content-Length')) > MAX_MODELS_BYTES) reject('too large');
+  const reader = body.getReader();
+  const chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_MODELS_BYTES) {
+        void reader.cancel().catch(() => {});
+        fail('too large');
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
 /**
- * `summary(signal)` and `history(range, signal)`: one GET each, as the dashboard's session (the cookie; no header of
- * the module's own). A read ends with the checked answer or throws ModelsApiError, ModelsResponseError,
+ * `summary(signal)` and `history(range, signal)`: one GET each, as the dashboard's session, accepting only UEBA.
+ * A read ends with the checked answer or throws ModelsApiError, ModelsResponseError,
  * ModelsVersionError, the fetch's own failure, or an abort of `signal` or of the read's time (`requestTimeoutMs`).
  */
 export function createModelsClient({ fetch, requestTimeoutMs }) {
   async function get(path, signal, check) {
-    const response = await fetch(MODELS_API_PATH + path, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-      signal: AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), signal]), headers: { Accept: 'application/json' } });
-    if (!response.ok) throw new ModelsApiError(response.status);
+    const endpoint = MODELS_API_PATH + path;
+    const response = await fetch(endpoint, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), signal]), headers: { Accept: UEBA_MEDIA_TYPE } });
     let data;
-    try { data = await response.json(); } catch (cause) { if (signal.aborted) throw cause; throw new ModelsResponseError('no JSON'); }
+    try { data = decodeModelsResponse(endpoint, response.status, await frame(response)); } catch (cause) {
+      if (signal.aborted || cause instanceof ModelsResponseError) throw cause;
+      throw new ModelsResponseError('no UEBA');
+    }
+    // Only the service's typed refusals may invalidate a session or change the store's status.
+    if (!response.ok) throw new ModelsApiError(response.status);
     return check(data);
   }
   return {
