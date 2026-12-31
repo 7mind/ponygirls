@@ -3,7 +3,7 @@ package haystack.auth
 import cats.effect.IO
 import haystack.domain.{Fault,Principal}
 import io.circe.Json
-import ponygirls.auth.{AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,AccountStorage,Authority,BearerSecretPasswords,Captured,DeclarativeAccountService,DeclaredInstallation,IndexingPolicy,IndexingService,ImperativeSettings,LoginAttempt,SignedIn}
+import ponygirls.auth.{AccountEvent,AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,AccountStorage,Authority,BearerSecretPasswords,Captured,DeclarativeAccountService,DeclaredInstallation,IndexingPolicy,IndexingService,ImperativeSettings,LoginAttempt,SignedIn}
 import ponygirls.auth.boundary
 import ponygirls.auth.boundary.{BoundaryRefused,ConfigRefused}
 
@@ -18,13 +18,16 @@ val ImperativeRuntime=ponygirls.auth.ImperativeRuntime
   * Only the shared service's refusals become `Fault`s: a failure of the store is raised as the storage raised it,
   * and the routes answer it by its class (`Http.storeFailure`); a reload whose installation fails so publishes the
   * failure and every request fails closed until a later reload succeeds. */
-final class AccountService(storage:AccountStorage,getAuth:()=>Auth,imperative:ImperativeRuntime,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults) {
+final class AccountService(storage:AccountStorage,getAuth:()=>Auth,imperative:ImperativeRuntime,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults,
+    val audit:AccountEvent=>IO[Unit]=AccountService.audit) {
   private[haystack] val shared=new DeclarativeAccountService[Auth](storage,
     getAuth,imperative,IndexingService.Haystack,indexingPolicy,
     // Without a supplied hash the Home Manager stack derives the operator's browser password from its token: it signs in.
     BearerSecretPasswords.Accepted,DeclaredInstallation.Reconciled,
     // Live sockets end through the account plane's `endSession`, by session secret.
-    AccountLifecycle.Unobserved)
+    AccountLifecycle.Unobserved,
+    // What an installation's reconciliation ends has no reply to carry its events: they are written as a reply's are.
+    Some(audit))
   private def faults[A](operation:IO[A]):IO[A]=operation.adaptError { case refused:AccountRefused=>AccountService.translated(refused) }
   def install(auth:Auth):IO[Unit]=faults(shared.install(auth))
   /** The caller publishes the result itself; Haystack is told nothing (`AccountLifecycle.Unobserved`). */
@@ -53,6 +56,9 @@ final class AccountService(storage:AccountStorage,getAuth:()=>Auth,imperative:Im
   def revoke(captured:Authenticated,id:String,actor:Vector[String]):IO[Unit]=faults(shared.revoke(AccountService.captured(captured),id,actor))
 }
 object AccountService {
+  /** An account event as Haystack writes it: its fields (exactly the shared allowlist) as one JSON object on a line of
+    * the standard output. */
+  val audit:AccountEvent=>IO[Unit]=event=>IO.println(Json.obj(event.fields.map((name,value)=>name->Json.fromString(value))*).noSpaces)
   /** Haystack's failure codes and messages for the refusals of the shared account service. */
   def fault(refusal:AccountRefusal):Fault=refusal match {
     case AccountRefusal.InvalidCredentials=>Fault("unauthorized","invalid credentials")

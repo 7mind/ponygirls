@@ -7,7 +7,7 @@ import haystack.auth.{AccountService, Auth, ImperativeRuntime}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{HaystackStorage, StoreUnderTest, TestSupport}
 import java.nio.file.Path
-import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.{AccountEvent, IndexingPolicy}
 
 /** A lexical-only server over one storage, with the parts a case reaches for: the application and the routes know the
   * storage's ports only, so the same wiring serves every backend. */
@@ -24,11 +24,15 @@ object ServerUnderTest {
   def retrieval(storage: HaystackStorage): HaystackRetrieval = new HaystackRetrieval(Policy, None, storage.index, storage.background, None, 4)
   /** `Main`'s start-up over a fresh storage of `store`, in its order: the store's own, the accounts with `initial`
     * installed, the projection; then the routes, which read the configuration through `getAuth`. */
-  def start(store: StoreUnderTest, initial: Auth, getAuth: () => Auth, runtime: ImperativeRuntime, indexing: IndexingPolicy, webRoot: Option[Path]): IO[ServerUnderTest] = {
+  def start(store: StoreUnderTest, initial: Auth, getAuth: () => Auth, runtime: ImperativeRuntime, indexing: IndexingPolicy, webRoot: Option[Path]): IO[ServerUnderTest] =
+    start(store, initial, getAuth, runtime, indexing, webRoot, AccountService.audit)
+  /** `audit`: what the server's account events are given to, in place of the line `Main`'s server writes. */
+  def start(store: StoreUnderTest, initial: Auth, getAuth: () => Auth, runtime: ImperativeRuntime, indexing: IndexingPolicy, webRoot: Option[Path],
+      audit: AccountEvent => IO[Unit]): IO[ServerUnderTest] = {
     val storage = store.open(Policy, None, indexing)
     for {
       _ <- storage.migrate(TestSupport.Activity)
-      accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), getAuth, runtime, indexing)
+      accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), getAuth, runtime, indexing, audit)
       _ <- accounts.install(initial)
       hub <- LiveHub.create
       _ <- storage.initializeProjection

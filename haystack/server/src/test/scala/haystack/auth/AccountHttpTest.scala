@@ -12,9 +12,13 @@ import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountFailure,AccountJson,IndexingPolicy,Password,PasswordHasher,Secrets,Totp,UnitsOpen}
+import ponygirls.auth.boundary.{DigestReader,ProviderConfig,RuleConfig,SignInConfig}
+import haystack.storage.StoreUnderTest
 import java.nio.file.Path
 import java.time.{Clock,Instant,ZoneOffset}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
+import scala.jdk.CollectionConverters.*
 
 /** Behavioral Blackbox Good-Communication: the production routes and the account plane over each storage, the
   * in-memory one and an owned PostgreSQL. */
@@ -123,7 +127,26 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
     }
     def signup(name:String):IO[(Response[IO],String)]=send(Method.POST,"/api/account/v1/signup",Some(
       s"""{"username":"$name","email":"$name@example.test","password":"$UserPassword","totpSecret":"$TotpSecret","totpCode":"$TotpCode","requireTotp":false}"""))
+    /** The whole sign-in of the person `id` of the provider `people` in a browser of its own: the start, then the
+      * callback as the provider's site sends the browser to it. Where the callback sends the browser, and the session
+      * it set. */
+    def providerSignIn(id:String):IO[(String,Option[String])]=for{
+      (started,body)<-send(Method.POST,"/api/account/v1/sso/people/start",Some("""{"returnTo":"/"}"""))
+      _=assertEquals(started.status,Status.Ok)
+      state=io.circe.parser.parse(body).flatMap(_.hcursor.get[String]("location")).fold(throw _,identity).split("state=",2)(1).takeWhile(_!='&')
+      flow=cookieNamed(started,"__Host-haystack-sso").getOrElse(fail("the start set no flow cookie"))
+      callback=Request[IO](Method.GET,Uri.unsafeFromString(s"/api/account/v1/sso/people/callback?code=$id&state=$state")).putHeaders(
+        Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Sec-Fetch-Site"),"cross-site"),Header.Raw(CIString("Cookie"),s"__Host-haystack-sso=$flow"))
+      done<-http.routes(ws).orNotFound(callback)
+      _=assertEquals(done.status,Status.SeeOther)
+    }yield done.headers.get(CIString("Location")).map(_.head.value).getOrElse(fail("the callback names no place"))->cookieNamed(done,"__Host-haystack")
+    /** Who a caller of Haystack's API is under this session, or under this token. */
+    def whoami(session:Option[String]=None,token:Option[String]=None):IO[(Status,Option[String])]=
+      send(Method.GET,"/api/v1/whoami",None,cookie=session,bearer=token,origin=token.isEmpty)
+        .map((response,body)=>response.status->io.circe.parser.parse(body).toOption.flatMap(_.hcursor.get[String]("userId").toOption))
   }
+  private def cookieNamed(response:Response[IO],name:String):Option[String]=
+    response.headers.headers.filter(_.name==CIString("Set-Cookie")).map(_.value).find(_.startsWith(name+"=")).map(_.takeWhile(_!=';').drop(name.length+1))
   private def cookie(response:Response[IO]):String=
     response.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';').dropWhile(_!='=').drop(1)
   private def code(body:String):String=io.circe.parser.parse(body).toOption.flatMap(_.hcursor.downField("error").get[String]("code").toOption).getOrElse(fail("error body expected"))
@@ -340,6 +363,101 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
         (health,_)<-h.send(Method.GET,"/api/v1/health",None,origin=false)
         (versions,_)<-h.send(Method.GET,"/api/versions",None,origin=false)
         _=assertEquals((health.status,versions.status),(Status.Ok,Status.Ok))
+      }yield()
+    }
+  }}
+
+  // ---- the accounts that nobody can sign in to once configuration assigns their identity: Haystack's start and reload ----
+
+  /** Alice, the declared administrator, and Bob, declared too; provider sign-in of the kind `dummy`, which admits staff
+    * and puts guests under review. */
+  private def signInConfig(dir:Path):AuthConfig={
+    import ProviderSignInFixtures.{people,person}
+    val cfg=accountsConfig(dir,requireApproval=true)
+    val signIn=SignInConfig(Some(Secure),7,"deny","shown",
+      Vector(ProviderConfig("people","dummy",true,"People",people(person("stan","staff"),person("gail","guests"),person("hugo","guests")))),
+      Vector(RuleConfig("staff","people",false,Vector("team"->Vector("staff")),None,"admit"),RuleConfig("guests","people",false,Vector("team"->Vector("guests")),None,"review")))
+    cfg.copy(users=cfg.users:+UserConfig("bob","human","Bob",Vector.empty,Some("bob"),cfg.users.head.passwordHashFile,true),
+      accounts=cfg.accounts.map(_.copy(sso=Some(signIn))))
+  }
+  /** `cfg` with the identity of each of these people assigned to the declared user beside it. */
+  private def assigning(cfg:AuthConfig,assigned:(String,String)*):AuthConfig=cfg.copy(users=cfg.users.map(user=>
+    user.copy(identities=assigned.toVector.collect { case (person,declared) if declared==user.id=>UserIdentityConfig("people",None,s"subject-of-$person") })))
+  /** The event of an account that a reconciliation at an installation changed for an identity of `people`. */
+  private def superseded(account:String,outcome:String,declared:String):Map[String,String]=Map("event"->"account.sso.superseded","target"->account,
+    "outcome"->outcome,"clientAddress"->"installation","provider"->"people","declared"->declared)
+  /** Servers of `Main`'s wiring over one store, one after the other as a server is started again, with the registry of
+    * provider sign-in in their account runtime. `written` holds what the sink of a server's account events was given. */
+  private def restarting(body:((Auth,ConcurrentLinkedQueue[Map[String,String]])=>IO[Seam],AuthConfig=>Auth)=>IO[Unit]):Unit=
+    run((adapter.store,ProviderSignInFixtures.registry).tupled.use { (store,providers)=>
+      ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),UnitsOpen.hasher(FastHasher),providers).use { runtime=>
+        def started(initial:Auth,written:ConcurrentLinkedQueue[Map[String,String]]):IO[Seam]=for{
+          reference<-IO(new AtomicReference[Either[Throwable,Auth]](Right(initial)))
+          server<-ServerUnderTest.start(store,initial,()=>reference.get().fold(throw _,identity),runtime,IndexingPolicy.defaults,None,event=>IO(written.add(event.fields.toMap)).void)
+          ws<-WebSocketBuilder2[IO]
+        }yield new Seam(server,reference,ws)
+        body(started,Auth.withDigests(_,DigestReader.Bounded,providers))
+      }
+    })
+
+  check("a start on a store that holds an application and an approved account nobody signed in to, of identities that the configuration now assigns, and an account in use of a third: "+
+      "before anything is asked of the server, the session and the token of the account in use authenticate nobody and the sink has the three events; the users list has neither of the first two, and the third superseded") { directory { dir=>
+    val cfg=signInConfig(dir)
+    restarting { (started,loaded)=>for{
+      first<-started(loaded(cfg),new ConcurrentLinkedQueue)
+      applied<-first.providerSignIn("gail")
+      _=assertEquals(applied,("/#account-sso=pending&provider=people&user=gail",None))
+      _<-first.providerSignIn("hugo")
+      (admin,_)<-first.login("alice",AlicePassword)
+      (approved,_)<-first.send(Method.POST,"/api/account/v1/admin/users/hugo/approve",Some("{}"),Some(cookie(admin)),Some("alice"))
+      _=assertEquals(approved.status,Status.Ok)
+      (_,signedIn)<-first.providerSignIn("stan")
+      session=signedIn.getOrElse(fail("the person a rule admits got no session"))
+      (_,issued)<-first.send(Method.POST,"/api/account/v1/tokens",Some("""{"name":"cli","scopes":["api"]}"""),Some(session),Some("stan"))
+      token=io.circe.parser.parse(issued).flatMap(_.hcursor.get[String]("secret")).fold(throw _,identity)
+      before<-(first.whoami(session=Some(session)),first.whoami(token=Some(token))).tupled
+      _=assertEquals(before,((Status.Ok,Some("stan")),(Status.Ok,Some("stan"))))
+
+      written=new ConcurrentLinkedQueue[Map[String,String]]
+      second<-started(loaded(assigning(cfg,"gail"->"bob","hugo"->"bob","stan"->"alice")),written)
+      after<-(second.whoami(session=Some(session)),second.whoami(token=Some(token))).tupled
+      _=assertEquals(after,((Status.Unauthorized,None),(Status.Unauthorized,None)))
+      _=assertEquals(written.asScala.toVector,Vector(superseded("gail","deleted","bob"),superseded("hugo","deleted","bob"),superseded("stan","disabled","alice")))
+      (again,_)<-second.login("alice",AlicePassword)
+      (listed,users)<-second.send(Method.GET,"/api/account/v1/admin/users",None,Some(cookie(again)))
+      _=assertEquals(listed.status,Status.Ok)
+      rows=io.circe.parser.parse(users).flatMap(_.hcursor.get[Vector[io.circe.Json]]("users")).fold(throw _,identity).map(user=>
+        user.hcursor.get[String]("id").fold(throw _,identity)->(user.hcursor.get[String]("status").toOption,user.hcursor.downField("superseded").get[String]("by").toOption)).toMap
+      _=assertEquals((rows.get("gail"),rows.get("hugo"),rows.get("stan")),(None,None,Some((Some("disabled"),Some("alice")))))
+    }yield()}
+  }}
+
+  check("a reload that assigns an identity has ended the account of that identity when `reloaded` returns, before the configuration is published; "+
+      "a request of the core made in between is unavailable; once it is published the identity signs in the declared user") { directory { dir=>
+    val cfg=signInConfig(dir)
+    restarting { (started,loaded)=>
+      val written=new ConcurrentLinkedQueue[Map[String,String]]
+      for{
+        h<-started(loaded(cfg),written)
+        (_,signedIn)<-h.providerSignIn("stan")
+        session=signedIn.getOrElse(fail("the person a rule admits got no session"))
+        (admin,_)<-h.login("alice",AlicePassword)
+        _<-IO(written.clear())
+        // Main's reload: the next configuration through `reloaded`; its result is published as the reference requests read.
+        reloaded<-h.accounts.reloaded(IO(loaded(assigning(cfg,"stan"->"alice"))))
+        _=assert(reloaded.isRight,s"the reload: $reloaded")
+        ended<-h.whoami(session=Some(session))
+        _=assertEquals(ended,(Status.Unauthorized,None))
+        _=assertEquals(written.asScala.toVector,Vector(superseded("stan","disabled","alice")))
+        (between,_)<-h.providerSignIn("stan")
+        _=assertEquals(between,"/#account-sso=unavailable")
+        (list,listBody)<-h.send(Method.GET,"/api/account/v1/admin/users",None,Some(cookie(admin)))
+        _=assertEquals((list.status,code(listBody)),(Status.ServiceUnavailable,"unavailable"))
+        _<-IO(h.auth.set(reloaded))
+        (place,declared)<-h.providerSignIn("stan")
+        _=assertEquals(place,"/#account-sso=ok&provider=people&user=alice")
+        who<-h.whoami(session=declared)
+        _=assertEquals(who,(Status.Ok,Some("alice")))
       }yield()
     }
   }}

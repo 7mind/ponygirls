@@ -192,7 +192,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     * security events (exactly the shared field allowlist), live-socket ends, per-principal rate limit and log label. */
   private val accountPlane=new AccountPlane[Auth](accounts.shared,AccountPlaneSettings[Auth](
     current=getAuth,origins=_.config.originPolicy,cookies=Sessions.Cookies,cookieOrder=SecureAttribute.Last,respond=json,failureCode=accountCode,
-    status=status,audit=event=>IO.println(Json.obj(event.fields.map((name,value)=>name->Json.fromString(value))*).noSpaces),endSession=hub.endSession,
+    status=status,audit=accounts.audit,endSession=hub.endSession,
     clientAddress=clientAddress,admitted=a=>limiter.check(AccountService.principal(a.authority),getAuth().config.rateLimit),
     delivered=(response,a)=>response.withAttribute(authenticatedPrincipal,AccountService.principal(a.authority)),bodyTimeout=Http.BodyTimeout,
     retryAfterOn503=true))
