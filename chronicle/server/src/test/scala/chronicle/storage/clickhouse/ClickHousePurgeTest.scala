@@ -205,6 +205,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       classOf[SessionArchive] -> List(
         sig("ingest", stringType, classOf[IngestRequest]) -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
         sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(owner, id))),
+        sig("indexingProgress", stringType) -> (() => List(owner, reader).foreach(who => assertEquals(storage.indexingProgress(who), None))),
         sig("defer", claimType, intType) -> (() => assert(!storage.defer(running, 1))),
         sig("handoff", claimType, classOf[IndexLane]) -> (() => assert(!storage.handoff(running, IndexLane.Embedding))),
         sig("renew", claimType, intType) -> (() => assert(!storage.renew(running, 300))),
