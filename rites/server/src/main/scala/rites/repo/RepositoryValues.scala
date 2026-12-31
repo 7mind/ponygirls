@@ -90,11 +90,12 @@ object CommitMeta {
     case EmptyName, NameTooLong, InvalidNameCharacter, EmptyEmail, EmailTooLong, InvalidEmailCharacter
     case BlankMessage, NulInMessage, BeforeEpoch
   }
+  private val StrippedByGit = " ,:;\"'\\"
   private def invalid(c: Char): Boolean = c == '<' || c == '>' || Character.isISOControl(c)
   def build(message: String, authorName: String, authorEmail: String, at: Instant): Either[Refusal, CommitMeta] = {
     import Refusal.*
-    if (authorName.isEmpty) Left(EmptyName)
-    else if (authorName.codePointCount(0, authorName.length) > 200) Left(NameTooLong)
+    if (authorName.codePointCount(0, authorName.length) > 200) Left(NameTooLong)
+    else if (authorName.forall(StrippedByGit.contains(_))) Left(EmptyName)
     else if (authorName.exists(invalid)) Left(InvalidNameCharacter)
     else if (authorEmail.isEmpty) Left(EmptyEmail)
     else if (authorEmail.codePointCount(0, authorEmail.length) > 254) Left(EmailTooLong)

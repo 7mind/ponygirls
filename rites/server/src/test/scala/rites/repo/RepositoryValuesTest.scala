@@ -61,6 +61,10 @@ final class RepositoryValuesTest extends munit.FunSuite {
     }
     assertEquals(build("A B", "a b"), Left(InvalidEmailCharacter))
   }
+  test("author names cannot consist solely of characters Git strips") {
+    for (name <- List(" ", ",", ":", ";", "\"", "'", "\\", " ,:;\"'\\ "))
+      assertEquals(CommitMeta.build("msg", name, "a@example.org", Instant.EPOCH), Left(CommitMeta.Refusal.EmptyName))
+  }
   test("commit messages require text and dates start at the epoch") {
     import CommitMeta.Refusal.*
     def build(message: String, at: Instant) = CommitMeta.build(message, "A B", "a@b", at)

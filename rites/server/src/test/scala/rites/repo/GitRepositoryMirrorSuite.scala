@@ -76,6 +76,15 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
       NotTheDifference(Set("dir/�"), Set("dir/�")))
   }
 
+  check("Git accepts an author with one surviving character between stripped delimiters") { f =>
+    import f.*
+    val a = base(Map.empty)
+    ok(mirror.fetch(remote, a))
+    val identity = CommitMeta.build("msg", " ,:;\"'\\.\\'\";:, ", meta.authorEmail, meta.at).toOption.get
+    val b = ok(mirror.commit(repository, a, edits(put("file", "after")), identity))
+    assert(metadata(b.id).linesIterator.exists(_.startsWith(s"author . <${identity.authorEmail}> ")))
+  }
+
   check("only the new blobs are present through publication; reading a named file adds just that blob") { f =>
     import f.*
     val a = base(Map("keep" -> regular("keep"), "remove" -> regular("remove"), "write" -> regular("before")))
