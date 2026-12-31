@@ -264,13 +264,13 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     // Count admitted requests THROUGH response-stream finalization using the
     // standard http4s cancellation-safe middleware, not just response creation.
     // One additional transport slot is reserved for immediate bounded rejection.
-    org.http4s.server.middleware.MaxActiveRequests.httpApp[IO](config.maxConnections.toLong,services.http.overloaded).flatMap { admission =>
+    services.http.admitted.flatMap { app =>
     stage("bind",EmberServerBuilder.default[IO]
       .withHost(address._1).withPort(address._2)
       .withMaxConnections(math.min(Int.MaxValue.toLong,config.maxConnections.toLong+1).toInt).withMaxHeaderSize(16384)
       .withRequestHeaderReceiveTimeout(config.requestTimeout).withIdleTimeout(config.requestTimeout)
       .withShutdownTimeout(config.requestTimeout+5.seconds)
-      .withHttpApp(admission(services.http.app)).build.use { server =>
+      .withHttpApp(app).build.use { server =>
         val port = server.address.getPort
         val effective = if config.port == 0 then
           val uri = java.net.URI.create(config.apiOrigin.value)

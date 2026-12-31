@@ -1,3 +1,15 @@
+> **Coordinated UEBA transport amendment:** This supersedes historical JSON HTTP representations below, not
+> stored formats. First-party structured requests and replies use one compact Baboon UEBA value. Require exactly
+> one `Accept: application/x-baboon-ueba` for commands, probes and raw chunk PUTs. A command also requires one
+> `Content-Type: application/x-baboon-ueba`, without parameters. Reject incompatible `Accept` with 406 and a wrong
+> or missing command media type with 415, empty and `no-store`, before reading the body or performing the operation.
+> There is no JSON fallback. `POST /api/current` takes `ClientEnvelope`; `POST /__manure/current` under the
+> artifact root takes `ContentEnvelope`. Both answer `ServerEnvelope`. A raw chunk still carries file bytes:
+> success answers `ChunkReceipt`, failure `ServerEnvelope`, as for errors on downloads. Echo the request id of a
+> decoded command, including an unsupported version; use the nil UUID when none was decoded. Normal forms,
+> navigation, range reads and downloads keep their own request formats. JSON text in editable values, CLI output,
+> MCP, stored hashes, receipts, pending uploads and their replay semantics are unchanged.
+
 > **2026-11-03 unified-port amendment (implementation/acceptance in progress):**
 > The sole coordinated application API is Baboon `manure.api` 1.0.0 in
 > [`docs/current-api.md`](docs/current-api.md). The Scala/distage/cats-effect/http4s

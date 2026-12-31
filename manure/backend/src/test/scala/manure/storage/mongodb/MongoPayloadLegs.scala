@@ -55,13 +55,12 @@ final class MongoPayloadHttpSuite extends PayloadHttpContract(MongoPayloadHttpLe
         _ <- (0 until limit by chunk).foldLeft(IO.unit) { (prior,offset) =>
           val bytes = file.slice(offset,offset+chunk)
           val req = Request[IO](Method.PUT,Uri.unsafeFromString(s"/api/current/artifacts/${a.id}/chunks?path=$path&offset=$offset"))
-            .withBodyStream(fs2.Stream.chunk(fs2.Chunk.array(bytes)).covary[IO]).putHeaders(host,
+            .withBodyStream(fs2.Stream.chunk(fs2.Chunk.array(bytes)).covary[IO]).putHeaders(host,TestWire.accept,
               Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Type"),"application/octet-stream"),
               Header.Raw(CIString("Content-Length"),bytes.length.toString),Header.Raw(CIString("X-Chunk-SHA256"),SecretCodec.sha256(bytes)))
-          prior *> r.http.app.run(req).flatMap { response => response.as[String].map { text =>
-            assertEquals(response.status,Status.Ok,clue(text))
-            val received = CurrentWire.decode(manure.api.ChunkReceipt.codecJson,CurrentWire.parse(text)).receivedBytes
-            assertEquals(received,(offset+chunk).toLong)
+          prior *> r.http.app.run(req).flatMap { response => TestWire.receipt(response).map { receipt =>
+            assertEquals(response.status,Status.Ok)
+            assertEquals(receipt.receivedBytes,(offset+chunk).toLong)
           }}
         }
       yield a }.flatMap { a =>

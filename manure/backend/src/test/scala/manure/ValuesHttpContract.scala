@@ -27,21 +27,19 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
       f.metadata,gate,FastPasswordHasher,BackendFixture.unmeasured)
   private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = leg.resource.use(f => body(f,app(f))).unsafeRunSync()
   private val requestId = UUID.fromString("01234567-89ab-4def-8123-456789abcdef")
-  private def post(path: String,host: String,body: io.circe.Json,headers: (String,String)*): Request[IO] =
-    Request[IO](Method.POST,Uri.unsafeFromString(path)).withEntity(body.noSpaces)
-      .putHeaders(Header.Raw(CIString("Host"),host),Header.Raw(CIString("Content-Type"),"application/json"))
+  private def post(path: String,host: String,body: Array[Byte],headers: (String,String)*): Request[IO] =
+    TestWire.post(Request[IO](Method.POST,Uri.unsafeFromString(path)),body)
+      .putHeaders(Header.Raw(CIString("Host"),host))
       .putHeaders(headers.map((name,value) => Header.Raw(CIString(name),value))*)
   private def management(command: wire.Command,token: String,headers: (String,String)*): Request[IO] =
-    post("/api/current",authority,CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(requestId,"1.0.0",command)),
+    post("/api/current",authority,TestWire.command(requestId,command),
       (("Authorization","Bearer " + token) +: headers)*)
-  private def envelope(command: wire.ContentCommand): io.circe.Json =
-    CurrentWire.encode(wire.ContentEnvelope.codecJson,wire.ContentEnvelope(requestId,"1.0.0",command))
+  private def envelope(command: wire.ContentCommand): Array[Byte] = TestWire.content(requestId,command)
   /** A content command in path mode, where the content of every artifact has the origin of the API. */
   private def content(id: String,command: wire.ContentCommand,headers: (String,String)*): Request[IO] =
     post(s"/view/$id/__manure/current",authority,envelope(command),headers*)
   private def send(h: Http,request: Request[IO]): IO[(Int,wire.Result)] = h.app.run(request).flatMap { response =>
-    response.as[String].map { text =>
-      val answer = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text))
+    TestWire.answer(response).map { answer =>
       assertEquals(answer.requestId,requestId)
       (response.status.code,answer.result)
     }
@@ -104,7 +102,7 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
       writes <- Vector(wire.Command.PutValues(id,change("k" -> "2")),wire.Command.SetEditable(id,false)).traverse(c => refusal(h,management(c,f.token,foreign)))
       reads <- Vector(wire.Command.GetValues(id),wire.Command.ListEdits(id,None,10)).traverse(c => refusal(h,management(c,f.token,foreign)))
       anonymous <- Vector[wire.Command](wire.Command.GetValues(id),wire.Command.PutValues(id,change("k" -> "2")),wire.Command.SetEditable(id,false),wire.Command.ListEdits(id,None,10))
-        .traverse(c => refusal(h,post("/api/current",authority,CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(requestId,"1.0.0",c)))))
+        .traverse(c => refusal(h,post("/api/current",authority,TestWire.command(requestId,c))))
       after <- values(h,management(wire.Command.GetValues(id),f.token))
       _ <- IO {
         assertEquals(writes,Vector(refusedOrigin,refusedOrigin))
@@ -232,8 +230,8 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
     val large = change("k" -> ("\"" + "x"*4096 + "\""))
     /** The status and the error code of an answer whose request was refused before its envelope was read. */
     def refused(request: Request[IO]): IO[(Int,Option[wire.ErrorCode])] = h.app.run(request).flatMap { response =>
-      response.as[String].map { text =>
-        val result = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result
+      TestWire.answer(response).map { answer =>
+        val result = answer.result
         (response.status.code,Some(result).collect { case wire.Result.Error(failure) => failure.code })
       }
     }

@@ -4,11 +4,13 @@ import io.circe.Json
 import baboon.runtime.shared.{BaboonCodecContext, BaboonJsonCodec}
 import manure.{api => wire}
 import ponygirls.retrieval.UnavailableReason
-import java.util.UUID
 
 object CurrentWire:
-  val version = "1.0.0"
-  val context = BaboonCodecContext.Default
+  val version = wire.ClientEnvelope.baboonDomainVersion
+  def requireVersion(offered: String): Unit = Require(offered == version, "unsupported-version")
+
+  // Local JSON only: stored search snapshots, receipts, configuration and editable values.
+  private val context = BaboonCodecContext.Default
   private val jsonParser = new io.circe.jawn.JawnParser(None, false)
   def parse(value: String): Json = jsonParser.parse(value).getOrElse(throw DomainError("bad-envelope"))
   def encode[A](codec: BaboonJsonCodec[A],value: A): Json = codec.encode(context,value)
@@ -19,13 +21,6 @@ object CurrentWire:
     // extras, omitted fields, numeric i64s and alternate ADT envelopes.
     Require(codec.encode(context,decoded) == value, "bad-envelope")
     decoded
-  def command(value: Json): wire.ClientEnvelope =
-    Require(value.hcursor.get[String]("apiVersion").toOption.contains(version), "unsupported-version")
-    decode(wire.ClientEnvelope.codecJson,value)
-  def content(value: Json): wire.ContentEnvelope =
-    Require(value.hcursor.get[String]("apiVersion").toOption.contains(version), "unsupported-version")
-    decode(wire.ContentEnvelope.codecJson,value)
-  def requestId(value: Json): UUID = value.hcursor.get[UUID]("requestId").getOrElse(new UUID(0L,0L))
   def error(code: String,reason: Option[UnavailableReason] = None): wire.Result =
     val name = code.split("-").map(p => p.headOption.map(_.toUpper).getOrElse(' ').toString + p.drop(1)).mkString
     val (enumValue,message) = code match
