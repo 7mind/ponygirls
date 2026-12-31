@@ -4,8 +4,8 @@ import java.security.SecureRandom
 import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.auth.sso.{Admission, ExternalIdentity, ExternalSignIn, Judgement, ProviderFingerprint, ProviderName, ProviderSignIn, ProviderUsername, RuleOutcome,
-  SignInRefusal, StoredIdentity}
+import ponygirls.auth.sso.{Admission, ExternalIdentity, ExternalSignIn, IdentityKey, Judgement, ProviderFingerprint, ProviderName, ProviderSignIn, ProviderUsername,
+  RuleOutcome, SignInRefusal, StoredIdentity}
 
 /** Accounts created at runtime: signup with approval, enrollment and reset, login with optional TOTP,
   * recovery, self-service and administration. No SQL and no HTTP: the caller owns the transaction, the
@@ -35,6 +35,12 @@ import ponygirls.auth.sso.{Admission, ExternalIdentity, ExternalSignIn, Judgemen
   * account's own password or code judges by that, whatever the row's hash: the password sign-in answers it as a name
   * without an account, a reset is neither issued nor redeemed for it, and its own proofs end `proof-rejected`. Its only
   * way in is `providerSignIn`, whose sessions have an end.
+  *
+  * Nobody can sign in to such an account once it is ''superseded'' (an identity row binds it whose key the settings of
+  * this core assign to a declared user: that identity signs in the declared user and nothing else) or ''stranded'' (no
+  * identity row binds it). The ''reconciliation'' leaves none of them able to act (`reconcile`), and notes what it
+  * did in `reconciled`: all of them, in units, in `reconcileIdentities` and `listUsers`; the one account concerned in
+  * `providerSignIn` and `approve`. `setEnabled` enables none of them.
   */
 final class ImperativeAccounts private[auth] (repository: ImperativeUserRepository, settings: Option[ImperativeSettings],
   declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock) {
@@ -66,9 +72,10 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   // ---- locks, proofs ----
 
   /** The lock acquisition of an operation (design D22): the directory lock, then the complete owner
-    * set — actor, owner of the session being replaced, targets — through one `lockOwners` call.
+    * set — actor, owner of the session being replaced, targets — through one `lockOwners` call. `targets` is asked
+    * for after the directory lock: an operation may learn them from a read under it.
     */
-  private def acquire(directory: Boolean, actor: Option[String], previous: Option[String], targets: Vector[String]): Unit = {
+  private def acquire(directory: Boolean, actor: Option[String], previous: Option[String], targets: => Vector[String]): Unit = {
     if (directory) repository.lockDirectory()
     acquireOwners(actor, previous, targets)
   }
@@ -152,6 +159,129 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     requireTotp: Boolean, status: AccountStatus, via: CreatedVia, by: Option[String], at: Instant): StoredImperativeUser =
     StoredImperativeUser(id, status, email, hash, active.vault.seal(id, secret), step, requireTotp, false,
       FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, at, via, by, None, None, at, at)
+
+  // ---- the accounts without credentials of their own that nobody can sign in to ----
+
+  /** Why nobody can sign in to an account without credentials of its own. `by`: the identity whose row binds it and
+    * the declared user that configuration assigns that identity to; none for an account that no identity row binds. */
+  private final case class Superseded(by: Option[(IdentityKey, String)])
+  private var changed = Vector.empty[Reconciled]
+  /** The accounts that reconciliations changed in this unit of work, in their order. The caller reads it with the
+    * result of its operation, a refusal too, and tells of them once the unit committed. */
+  def reconciled: Vector[Reconciled] = changed
+
+  /** What one operation reads to judge accounts without credentials of their own, under the directory's exclusion
+    * and each when it is first asked: the identity rows, the imperative rows by id, the enrollments. */
+  private final class Rows(active: ImperativeSettings) {
+    lazy val identities: Vector[StoredIdentity] = repository.identities
+    lazy val users: Vector[StoredImperativeUser] = repository.users.sortBy(_.id)
+    lazy val enrollments: Vector[StoredEnrollment] = repository.enrollments
+    def binding(row: StoredImperativeUser): Vector[StoredIdentity] = identities.filter(ImperativeAccounts.binds(_, row))
+    /** Of the rows and the configuration, in every unit: no store records it. */
+    def superseded(row: StoredImperativeUser): Option[Superseded] = if (row.ownCredentials) None else binding(row) match {
+      case Vector() => Some(Superseded(None))
+      case bound => bound.flatMap(identity => active.sso.flatMap(_.declared.get(identity.key)).map(identity.key -> _)).headOption.map(by => Superseded(Some(by)))
+    }
+    /** Made as an application, and its identity vouched for here once only: every sign-in that reaches the rows
+      * writes `checkedAt`, and only such a sign-in gives the account a session. */
+    private def neverSignedIn(row: StoredImperativeUser): Boolean = binding(row) match {
+      case Vector(only) => only.outcome == RuleOutcome.Review && only.checkedAt == only.createdAt
+      case _ => false
+    }
+    /** Whether deleting the account loses its row alone: the store holds no session and no token of it; no account
+      * names it as approver or creator and no enrollment as creator; and either the rows show that nobody ever
+      * signed in to it, or the service retains nothing under its name. */
+    def unused(row: StoredImperativeUser): Boolean =
+      !sessions.holds(row.id) && !users.exists(other => other.approvedBy.contains(row.id) || other.createdBy.contains(row.id)) &&
+        !enrollments.exists(_.createdBy == row.id) && (neverSignedIn(row) || !history.retained(row.id))
+    /** What a whole reconciliation has to change, in the order of the names: the superseded and the stranded
+      * accounts that are not at rest, which is disabled and without the administrator flag. */
+    def targets: Vector[(StoredImperativeUser, Superseded)] =
+      users.filter(row => row.status != AccountStatus.Disabled || row.admin).flatMap(row => superseded(row).map(row -> _))
+  }
+
+  /** The reconciliation of one superseded or stranded account, under the directory's exclusion and its owner's, which
+    * the caller took in the one call of its operation. The row is read again under them and judged on that reading:
+    * a unit that holds the owner's exclusion alone may have written it since. An application is deleted. An active
+    * account is deleted when it is superseded and unused; otherwise it is disabled, without the administrator flag,
+    * its sessions and its tokens. A stranded one is never deleted: it is known by a row that is not there. A disabled
+    * account loses the administrator flag and nothing else, and is not deleted either: whether an account is deleted
+    * is decided once, when it could still act. The answer is the row as it is left, none for one that was deleted. */
+  private def reconcile(id: String, why: Superseded, rows: Rows, at: Instant): Option[StoredImperativeUser] = {
+    val row = repository.user(id).getOrElse(throw AccountFailure("unavailable"))
+    def noted(action: ReconciledAction): Unit = changed :+= Reconciled(row.id, action, why.by.map(_._1.provider), why.by.map(_._2))
+    row.status match {
+      case AccountStatus.Disabled if !row.admin => Some(row)
+      case AccountStatus.Disabled =>
+        val plain = store(row.copy(admin = false), at)
+        sessions.adminChanged(row.id)
+        noted(ReconciledAction.AdminRevoked)
+        Some(plain)
+      case AccountStatus.Active if why.by.isEmpty || !rows.unused(row) =>
+        val disabled = disable(row.copy(admin = false), rows.enrollments, at)
+        if (row.admin) sessions.adminChanged(row.id)
+        noted(ReconciledAction.Disabled)
+        Some(disabled)
+      case _ =>
+        remove(row, rows)
+        noted(ReconciledAction.Deleted)
+        None
+    }
+  }
+  /** One unit of a whole reconciliation over accounts whose owners' exclusion the caller holds: what it changed. */
+  private def reconcile(found: Vector[(StoredImperativeUser, Superseded)], rows: Rows, at: Instant): Vector[Reconciled] = {
+    val before = changed.size
+    found.foreach((row, why) => reconcile(row.id, why, rows, at))
+    changed.drop(before)
+  }
+  /** The whole reconciliation for a caller that is nobody: at a start and at a reload, in units of its own. Under the
+    * directory's exclusion it finds the accounts to change (`Rows.targets`), takes the exclusion of their owners in
+    * one call and reconciles at most `ReconciledPerUnit` of them. The answer is whether more are left, for another
+    * unit. A store with none costs the two reads that find them: no owner's exclusion and no write. With the master
+    * switch off it does nothing. It derives nothing and calls nothing outside the store. */
+  def reconcileIdentities(): Boolean = settings.exists { active =>
+    repository.lockDirectory()
+    val rows = new Rows(active)
+    val (found, left) = rows.targets.splitAt(ImperativeAccounts.ReconciledPerUnit)
+    if (found.nonEmpty) {
+      acquireOwners(None, None, found.map(_._1.id))
+      reconcile(found, rows, now)
+    }
+    left.nonEmpty
+  }
+  /** A disabling, under the owner's exclusion: the row; the owner's sessions and tokens; the enrollments of the
+    * name; then the service is told. */
+  private def disable(row: StoredImperativeUser, enrollments: => Vector[StoredEnrollment], at: Instant): StoredImperativeUser = {
+    val disabled = store(row.copy(status = AccountStatus.Disabled), at)
+    sessions.revokeSessions(row.id, None)
+    sessions.revokeTokens(row.id)
+    enrollments.filter(_.username == row.id).foreach(pending => repository.deleteEnrollment(pending.id))
+    sessions.updated(accountUser(disabled))
+    disabled
+  }
+  /** Removes an account, under the directory's exclusion and its owner's. Of an account that was active the service
+    * is told first, as of a disabling, so that what mirrors the account ends before the row is gone; an application
+    * was never told to it. Then the enrollments of the name, every identity row that names the account, and the row,
+    * which is not written before. */
+  private def remove(row: StoredImperativeUser, rows: Rows): Unit = {
+    val application = row.status == AccountStatus.Pending
+    if (!application) {
+      sessions.revokeSessions(row.id, None)
+      sessions.revokeTokens(row.id)
+      sessions.updated(accountUser(row.copy(status = AccountStatus.Disabled)))
+    }
+    rows.enrollments.filter(_.username == row.id).foreach(pending => repository.deleteEnrollment(pending.id))
+    rows.identities.filter(_.account.contains(row.id)).foreach(identity => repository.deleteIdentity(identity.key))
+    if (application) repository.deleteUser(row.id) else repository.removeUser(row.id)
+  }
+  /** The declared user whose id or login the derived name of an account without credentials of its own had to avoid:
+    * the first, in the order of the declared directory, with an id or a login of which, lower-cased in ASCII and of
+    * the form of a username, the account's name is a candidate with a suffix (`ProviderUsername.candidates`). It is
+    * said of the account's name, which never changes, and not of what a provider reports. */
+  private def namesake(row: StoredImperativeUser): Option[String] = if (row.ownCredentials) None else declared.users.find { user =>
+    (user.id +: user.login.toVector).map(fold).filter(validUsername)
+      .exists(name => ProviderUsername.candidates(name).exists(candidate => candidate != name && candidate == row.id))
+  }.map(_.id)
 
   // ---- unauthenticated operations ----
 
@@ -348,8 +478,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     * nothing of an earlier judgement is used, and no judgement reads or sets the administrator flag. Then the owners'
     * exclusion is taken in the one call of the operation, and:
     *
-    *  - a declared user that can hold a session is signed in, and a waiting application that the identity's row bound
-    *    is deleted; one that cannot is `Refused(Disabled)`, and nothing is written;
+    *  - a declared user that can hold a session is signed in, after the account that the identity's row binds was
+    *    reconciled (`reconcile`); one that cannot is `Refused(Disabled)`, and nothing is written;
     *  - a disabled account is `Refused(Disabled)`; an account that the rules deny is `Refused(Denied)`;
     *  - an active account is signed in when the rules admit it, or send it to review and an administrator's approval
     *    is stored on it; sent to review without one it is `Waiting`;
@@ -364,7 +494,9 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     * An account made here has no credentials of its own. Every session made here ends `sessionLifetime` after it was
     * made, by the store's clock. The identity row is written, with what the provider reported, the judgement and the
     * instant of this unit, in every case that leaves the identity with an owner; a sign-in that leaves it with nobody
-    * writes none. The three failure counters are neither read nor written, and no lock schedule is judged. */
+    * writes none. The row of a declared user's sign-in keeps binding an account that the reconciliation kept, and
+    * names no account otherwise: no other write leaves a row without an account. The three failure counters are
+    * neither read nor written, and no lock schedule is judged. */
   def providerSignIn(identity: ExternalIdentity, builtFrom: ProviderFingerprint, previous: Option[String], applications: Boolean): AccountOutcome[ProviderSignIn] = whenOn { active =>
     active.sso.filter(_.providers.find(_.name == identity.key.provider).exists(provider => provider.enabled && provider.fingerprint == builtFrom)) match {
       case None => refuse(NotFound)
@@ -372,7 +504,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
         repository.lockDirectory()
         val row = repository.identity(identity.key)
         Completed(sso.declared.get(identity.key) match {
-          case Some(userId) => declaredSignIn(sso, identity, row, userId, previous)
+          case Some(userId) => declaredSignIn(active, sso, identity, row, userId, previous)
           case None =>
             val judgement = Admission.judge(sso.rules, sso.otherwise, identity)
             row.flatMap(bound) match {
@@ -382,19 +514,24 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
         })
     }
   }
-  /** Configuration decides over a row: the sign-in is the declared user's, and the row names no account afterwards.
-    * The rules are not judged: the declaration is the admission. */
-  private def declaredSignIn(sso: ExternalSignIn, identity: ExternalIdentity, row: Option[StoredIdentity], userId: String, previous: Option[String]): ProviderSignIn = {
-    val application = row.flatMap(bound).filter(_.status == AccountStatus.Pending).map(_.id)
-    acquireOwners(None, previous, Vector(userId) ++ application)
+  /** Configuration decides over a row: the sign-in is the declared user's, and the account that the row binds is
+    * superseded by that user and reconciled first. The rules are not judged: the declaration is the admission. */
+  private def declaredSignIn(active: ImperativeSettings, sso: ExternalSignIn, identity: ExternalIdentity, row: Option[StoredIdentity], userId: String,
+    previous: Option[String]): ProviderSignIn = {
+    val account = row.flatMap(bound).map(_.id)
+    acquireOwners(None, previous, Vector(userId) ++ account)
     val at = now
     declared.user(userId).filter(user => user.enabled && user.userType == "human" && user.login.nonEmpty && user.passwordHash.nonEmpty) match {
       case None => ProviderSignIn.Refused(SignInRefusal.Disabled, Some(userId))
       case Some(user) =>
-        application.flatMap(repository.user).filter(_.status == AccountStatus.Pending).foreach(discard)
+        val kept = account.flatMap(reconcile(_, Superseded(Some(identity.key -> userId)), new Rows(active), at))
         val signedIn = establishEnding(user, previous, sso)
-        // The instant of a row without an account is kept while the row stays one without an account.
-        vouched(identity, None, Judgement(RuleOutcome.Admit, None), row.filter(_.account.isEmpty).fold(at)(_.createdAt), at)
+        kept match {
+          // The row keeps binding an account that was kept: it is what says which declared user superseded it.
+          case Some(left) => vouched(identity, Some(left.id), Judgement(RuleOutcome.Admit, None), left.createdAt, at)
+          // The instant of a row without an account is kept while the row stays one without an account.
+          case None => vouched(identity, None, Judgement(RuleOutcome.Admit, None), row.filter(_.account.isEmpty).fold(at)(_.createdAt), at)
+        }
         ProviderSignIn.Established(signedIn, created = false)
     }
   }
@@ -546,7 +683,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   // ---- authenticated operations: a live browser session, revalidated under its owner's lock ----
 
-  private def withLiveActor[A](session: AccountCredential, directory: Boolean, targets: Vector[String])(
+  private def withLiveActor[A](session: AccountCredential, directory: Boolean, targets: => Vector[String])(
     body: (Actor, Instant) => AccountOutcome[A]): AccountOutcome[A] = {
     if (!session.browser) refuse(Forbidden)
     else {
@@ -565,7 +702,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     * enabled declared user, or the flag of an active imperative user while the master switch is on; false for anyone
     * else. A read in the caller's transaction, without locks; whether a session of the account is live is the caller's. */
   def administrator(userId: String): Boolean = enabledActor(userId).exists(_.admin)
-  private def authenticated[A](session: AccountCredential, directory: Boolean, targets: Vector[String])(
+  private def authenticated[A](session: AccountCredential, directory: Boolean, targets: => Vector[String])(
     body: (ImperativeSettings, Actor, Instant) => AccountOutcome[A]): AccountOutcome[A] = whenOn { active =>
     withLiveActor(session, directory, targets)((actor, at) => body(active, actor, at))
   }
@@ -573,7 +710,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   private def selfService[A](session: AccountCredential)(body: (ImperativeSettings, StoredImperativeUser, Instant) => AccountOutcome[A]): AccountOutcome[A] =
     authenticated(session, directory = false, Vector.empty)((active, actor, at) => actor.row.fold[AccountOutcome[A]](refuse(Forbidden))(row => body(active, row, at)))
   /** Effective admin = declarative flag or the flag of an active imperative row, read inside this transaction. */
-  private def administered[A](session: AccountCredential, directory: Boolean, targets: Vector[String])(
+  private def administered[A](session: AccountCredential, directory: Boolean, targets: => Vector[String])(
     body: (ImperativeSettings, Actor, Instant) => AccountOutcome[A]): AccountOutcome[A] =
     authenticated(session, directory, targets) { (active, actor, at) =>
       if (!actor.admin) refuse(Forbidden)
@@ -717,47 +854,76 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   private def managed(actor: Actor, id: String): Checked[StoredImperativeUser] =
     target(id).filterOrElse(row => row.id != actor.user.id && row.status != AccountStatus.Pending, refuse(Forbidden))
 
-  def listUsers(session: AccountCredential): AccountOutcome[Vector[ListedAccount]] = administered(session, directory = true, Vector.empty) { (active, _, at) =>
-    val pending = repository.enrollments.map(row => row.username -> row.kind).toMap
-    val identities = repository.identities
+  /** The list, after one unit of the whole reconciliation: its accounts are found under the directory's exclusion
+    * and their owners taken with the actor in the one call; it runs once the actor is found to be a live
+    * administrator. A caller whose own account it ended is `unauthorized`, and the unit keeps what it did. What the
+    * unit did not reach is listed as superseded with the status it has. */
+  def listUsers(session: AccountCredential): AccountOutcome[Vector[ListedAccount]] = whenOn { active =>
+    lazy val rows = new Rows(active)
+    lazy val found = rows.targets.take(ImperativeAccounts.ReconciledPerUnit)
+    administered(session, directory = true, found.map(_._1.id)) { (_, actor, at) =>
+      if (reconcile(found, rows, at).exists(_.account == actor.user.id)) refuse(Unauthorized)
+      else Completed(listed(active, if (found.isEmpty) rows else new Rows(active), at))
+    }
+  }
+  private def listed(active: ImperativeSettings, rows: Rows, at: Instant): Vector[ListedAccount] = {
+    val pending = rows.enrollments.map(row => row.username -> row.kind).toMap
+    val identities = rows.identities
     /** The part of provider sign-in: of every account while it is configured or a row of it is stored, of none otherwise. */
     def signIn(listed: => ListedSignIn): Option[ListedSignIn] = Option.when(active.sso.nonEmpty || identities.nonEmpty)(listed)
     val configured = declared.users.map(user => ListedAccount(user.id, user.login, user.displayName, user.userType, user.origin,
       if (user.enabled) AccountStatus.Active else AccountStatus.Disabled, declared.admins(user.id), None, signIn {
-        // A declared user's standing is by the rows written for it: those of its identities that name no account.
-        val own = identities.filter(row => row.account.isEmpty && active.sso.exists(_.declared.get(row.key).contains(user.id)))
-        ListedSignIn(assigned(active, user.id, identities), standing(own, approved = false))
+        // A declared user stands admitted by a stored row of one of its identities, whatever account that row names.
+        val admitted = identities.exists(row => active.sso.exists(_.declared.get(row.key).contains(user.id)))
+        ListedSignIn(assigned(active, user.id, identities), Option.when(admitted)(SignInStanding.Admitted), None, None, None)
       }))
-    val stored = repository.users.sortBy(_.id).map { row =>
+    val stored = rows.users.map { row =>
       val own = row.ownCredentials
       val locked = own && FailurePath.values.exists(path => LockSchedule.of(path).lockedUntil(row.counter(path), at).nonEmpty)
       ListedAccount(row.id, Some(row.id), row.id, "human", AccountOrigin.Imperative, row.status, row.admin, Some(ListedDetails(row.email,
         row.createdAt, row.createdVia, row.createdBy, row.approvedBy, own && row.totpRequired, if (own) totpState(active, row) else TotpState.Absent, locked,
         pending.get(row.id), own)), signIn {
-        val binding = identities.filter(ImperativeAccounts.binds(_, row))
-        ListedSignIn(binding.map(listedIdentity(active, _)), standing(binding, row.approvedBy.nonEmpty))
+        val binding = rows.binding(row)
+        val superseded = rows.superseded(row)
+        ListedSignIn(binding.map(listedIdentity(active, _)), if (superseded.isEmpty) standing(binding, row.approvedBy.nonEmpty) else None,
+          superseded.map(why => ListedSuperseded(why.by.map(_._2))), if (superseded.isEmpty) namesake(row) else None,
+          Option.when(!own && row.status == AccountStatus.Disabled)(rows.unused(row)))
       })
     }
-    Completed(configured ++ stored)
+    configured ++ stored
   }
 
   /** Re-checks the namespace: configuration or data may have claimed the name since the signup. It also takes an
     * active account without credentials of its own that no administrator has approved, which the rules of provider
     * sign-in send to review: the approval is stored on it and nothing else of it changes. */
-  def approve(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (_, actor, at) =>
-    target(id).toOption.filter(row => row.status == AccountStatus.Active && !row.ownCredentials && row.approvedBy.isEmpty) match {
-      case Some(row) =>
-        store(row.copy(approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)
-        Completed(())
-      case None => applicant(id) match {
+  def approve(session: AccountCredential, id: String): AccountOutcome[Unit] = approve(session, id, None)
+  /** `approve` with the administrator's confirmation that the applicant is another person than a declared user.
+    * `distinctFrom` must be the id of the target's namesake (`namesake`) when it has one and absent when it has none:
+    * otherwise `invalid`, and nothing is written. A superseded or stranded target is reconciled and not approved:
+    * `not-found` when that deleted it or it was disabled before, `forbidden` when that disabled it; the unit keeps
+    * what was done. */
+  def approve(session: AccountCredential, id: String, distinctFrom: Option[String]): AccountOutcome[Unit] =
+    administered(session, directory = true, Vector(id)) { (active, actor, at) =>
+      val rows = new Rows(active)
+      target(id) match {
         case Left(rejected) => rejected
-        case Right(row) if claimed(row.id) => refuse(UsernameUnavailable)
-        case Right(row) =>
-          sessions.activated(accountUser(store(row.copy(status = AccountStatus.Active, approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)))
-          Completed(())
+        case Right(row) => rows.superseded(row) match {
+          case Some(why) => refuse(if (reconcile(row.id, why, rows, at).nonEmpty && row.status == AccountStatus.Active) Forbidden else NotFound)
+          case None if row.status == AccountStatus.Active && !row.ownCredentials && row.approvedBy.isEmpty =>
+            if (namesake(row) != distinctFrom) refuse(Invalid)
+            else {
+              store(row.copy(approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)
+              Completed(())
+            }
+          case None if row.status != AccountStatus.Pending => refuse(NotFound)
+          case None if namesake(row) != distinctFrom => refuse(Invalid)
+          case None if claimed(row.id) => refuse(UsernameUnavailable)
+          case None =>
+            sessions.activated(accountUser(store(row.copy(status = AccountStatus.Active, approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)))
+            Completed(())
+        }
       }
     }
-  }
 
   /** Deletes the application: it never held authority, so its name is free again. */
   def reject(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (_, _, _) =>
@@ -770,22 +936,30 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     repository.deleteUser(application.id)
   }
 
-  /** Disabling deletes the sessions, revokes the tokens and deletes the pending reset; name and data stay. */
-  def setEnabled(session: AccountCredential, id: String, enabled: Boolean): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (_, actor, at) =>
+  /** Disabling deletes the sessions, revokes the tokens and deletes the pending reset; name and data stay. Enabling a
+    * superseded or a stranded account is `forbidden`, and nothing is written. */
+  def setEnabled(session: AccountCredential, id: String, enabled: Boolean): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (active, actor, at) =>
     managed(actor, id) match {
       case Left(rejected) => rejected
+      case Right(row) if enabled && new Rows(active).superseded(row).nonEmpty => refuse(Forbidden)
       case Right(row) if (row.status == AccountStatus.Active) == enabled => Completed(())
       case Right(row) if enabled =>
         sessions.updated(accountUser(store(row.copy(status = AccountStatus.Active), at)))
         Completed(())
       case Right(row) =>
-        val disabled = store(row.copy(status = AccountStatus.Disabled), at)
-        sessions.revokeSessions(row.id, None)
-        sessions.revokeTokens(row.id)
-        repository.enrollments.filter(_.username == row.id).foreach(pending => repository.deleteEnrollment(pending.id))
-        sessions.updated(accountUser(disabled))
+        disable(row, repository.enrollments, at)
         Completed(())
     }
+  }
+
+  /** Removes a disabled account without credentials of its own, other than the actor's, that is unused
+    * (`Rows.unused`), with its enrollments and every identity row that names it; its name is free again where the
+    * service retains nothing under it. Any other account is `forbidden`, a declared user too; no row, `not-found`.
+    * The actor's password is not asked: the account cannot act and holds nothing. */
+  def delete(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (active, actor, _) =>
+    val rows = new Rows(active)
+    outcome(target(id).filterOrElse(row => row.id != actor.user.id && !row.ownCredentials && row.status == AccountStatus.Disabled && rows.unused(row), refuse(Forbidden))
+      .map(remove(_, rows)))
   }
 
   def setAdmin(session: AccountCredential, id: String, admin: Boolean, currentPassword: String): AccountOutcome[Unit] =
@@ -832,6 +1006,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   }
 }
 private[auth] object ImperativeAccounts {
+  /** The accounts one unit of a whole reconciliation changes at most: a store may bound what a unit writes. */
+  val ReconciledPerUnit = 64
   /** `totp_last_step` of a secret that has accepted no step yet. */
   val NoStep: Long = -1L
   /** `totp_last_step` of an account without credentials of its own: every step counts as spent, so no code is ever

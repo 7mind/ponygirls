@@ -1,7 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Duration, Instant}
-import ponygirls.auth.sso.{IdentityKey, RuleOutcome, StoredIdentity}
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 
 trait PasswordHasher {
   def hash(chars: Array[Char]): String
@@ -171,10 +171,30 @@ enum SignInStanding(val text: String) {
   case Waiting extends SignInStanding("waiting")
   case Denied extends SignInStanding("denied")
 }
+/** That nobody can sign in to an account without credentials of its own. `by`: the declared user that configuration
+  * assigns the identity to whose row binds the account; none for an account that no identity row binds. */
+final case class ListedSuperseded(by: Option[String])
 /** What the users list says of an account's provider sign-in. `identities`: of an imperative account the identity
-  * rows that bind it, of a declared user the identities configuration assigns to it. `standing`: by the identity row
-  * of the latest check; none for an account without one. */
-final case class ListedSignIn(identities: Vector[ListedIdentity], standing: Option[SignInStanding])
+  * rows that bind it, of a declared user the identities configuration assigns to it. `standing`: of an imperative
+  * account by the identity row of the latest check, none for an account without one and for a superseded one; of a
+  * declared user `Admitted` while a row of one of its identities is stored. `superseded`: of an account without
+  * credentials of its own whose identity configuration assigns to a declared user, or that no identity row binds.
+  * `namesake`: of an account without credentials of its own that is not superseded, the declared user whose id or
+  * login its derived name had to avoid. `deletable`: of a disabled account without credentials of its own, whether
+  * `ImperativeAccounts.delete` removes it. */
+final case class ListedSignIn(identities: Vector[ListedIdentity], standing: Option[SignInStanding], superseded: Option[ListedSuperseded],
+  namesake: Option[String], deletable: Option[Boolean])
+/** What a reconciliation did to an account: deleted it; disabled it, without the administrator flag, its sessions
+  * and its tokens; or took the administrator flag from an account that was disabled. `text`: the word of each. */
+enum ReconciledAction(val text: String) {
+  case Deleted extends ReconciledAction("deleted")
+  case Disabled extends ReconciledAction("disabled")
+  case AdminRevoked extends ReconciledAction("admin-revoked")
+}
+/** An account that a reconciliation changed (`ImperativeAccounts.reconciled`). `provider`, `declared`: the provider
+  * of the identity whose row binds the account and the declared user that configuration assigns that identity to;
+  * neither for an account that no identity row binds. */
+final case class Reconciled(account: String, action: ReconciledAction, provider: Option[ProviderName], declared: Option[String])
 /** `ownCredentials`: whether the account has a password and an authenticator of its own; for one that has none,
   * `totpRequired` is false and `totp` is `Absent`. */
 final case class ProfileDetails(email: String, totpRequired: Boolean, totp: TotpState, ownCredentials: Boolean)
