@@ -4,19 +4,24 @@ seeding and for reading the whole store back.
 
 Must run under the repository's `with-service-postgres` wrapper: the cluster is the wrapper's, and so is the
 helper that creates and drops a database (HAYSTACK_TEST_PROVISION_COMMAND). Nothing here contacts another
-Haystack server: the base URL is always the loopback port this module chose.
+Haystack server: the base URL is always the loopback port this module chose. The wrapper supplies Node 24
+for the checked-in Baboon codecs.
 """
 import hashlib
+import http.client
 import json
 import os
 import secrets
 import socket
 import subprocess
+import sys
 import time
-import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 ACTIVITY_PROJECT = 'agent-activity'
 SUBJECT_USER = 'agent'
@@ -28,6 +33,7 @@ READY_SECONDS = 60
 INDEX_SECONDS = 60
 EMBEDDING_DIMENSIONS = 256
 PAGE = 100
+MAX_REPLY_BYTES = 16 * 1024 * 1024  # The pilot reads summaries one page at a time and documents one at a time.
 
 
 def uuid7():
@@ -55,6 +61,7 @@ class Haystack:
         self.runtime, self.repository, self.embedding_url = runtime, Path(repository), embedding_url
         self.process = None
         self.database = None
+        self.wire = None
         self.tokens = {SUBJECT_USER: secrets.token_urlsafe(32), AUDIT_USER: secrets.token_urlsafe(32)}
         self.port = None
 
@@ -69,6 +76,13 @@ class Haystack:
 
     def start(self):
         if os.environ.get('HAYSTACK_OWNED_TEST_DB') != '1': raise RuntimeError('run under with-service-postgres')
+        try:
+            return self._start()
+        except BaseException:
+            self.stop()  # The caller only gets a handle after a successful readiness probe.
+            raise
+
+    def _start(self):
         self.directory.mkdir(parents=True, exist_ok=True)
         os.chmod(self.directory, 0o700)
         name = 'haystack_p' + secrets.token_hex(8)
@@ -106,10 +120,13 @@ class Haystack:
             if self.process.poll() is not None: raise RuntimeError(f'server exited: {(self.directory / "server.log").read_text()[-2000:]}')
             if b'haystack: ready' in (self.directory / 'server.log').read_bytes():
                 try:
-                    with urllib.request.urlopen(self.base + '/api/v1/health', timeout=5) as response:
-                        if response.status == 200: return self
+                    status, _ = self._request('/api/v1/health', timeout=5)
                 except OSError:
                     pass
+                else:
+                    if status == 200:
+                        self.wire = UebaFixture()
+                        return self
             time.sleep(0.1)
         raise RuntimeError('server readiness deadline')
 
@@ -119,19 +136,45 @@ class Haystack:
             try: self.process.wait(timeout=15)
             except subprocess.TimeoutExpired: self.process.kill(); self.process.wait()
         if self.process is not None: self.log.close()
+        if self.wire is not None:
+            self.wire.close()
+            self.wire = None
         if self.database is not None:
             self._helper('--drop', self.database)
             self.database = None
 
-    def call(self, route, body, user=AUDIT_USER, method='POST'):
-        data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + route, data=data, method=method, headers={
-            'Content-Type': 'application/json', 'X-Haystack-Version': API_VERSION, 'Authorization': 'Bearer ' + self.tokens[user]})
+    def _request(self, route, timeout, data=None, user=None):
+        # Direct loopback only; do not follow redirects with the pilot's bearer.
+        headers = {'Accept': MEDIA_TYPE, 'Connection': 'close'}
+        if data is not None:
+            headers.update({'Content-Type': MEDIA_TYPE, 'X-Haystack-Version': API_VERSION, 'Authorization': 'Bearer ' + self.tokens[user]})
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            raise Fault(error.code, error.read().decode('utf-8', 'replace')) from None
+            connection.request('GET' if data is None else 'POST', route, body=data, headers=headers)
+            with connection.getresponse() as response:
+                if response.getheader('Content-Type', '').strip().lower() != MEDIA_TYPE:
+                    raise RuntimeError(f'{route}: HTTP {response.status}, expected a UEBA response')
+                if data is None: return response.status, None  # Readiness needs only the status.
+                reply = response.read(MAX_REPLY_BYTES + 1)
+                if len(reply) > MAX_REPLY_BYTES or response.length:
+                    raise RuntimeError(f'{route}: HTTP {response.status}, oversized or incomplete response')
+                return response.status, reply
+        finally:
+            connection.close()
+
+    def call(self, route, body, user=AUDIT_USER):
+        request, result = {
+            '/api/v1/put': ('PutRequest', 'PutResult'),
+            '/api/v1/retrieve': ('RetrieveRequest', 'RetrieveResult'),
+            '/api/v1/search': ('SearchRequest', 'SearchResult'),
+            '/api/v1/get': ('GetRequest', 'Item'),
+            '/api/v1/history': ('HistoryRequest', 'HistoryResult'),
+        }[route]
+        status, reply = self._request(route, timeout=60, data=self.wire.encode('haystack', request, body), user=user)
+        if status != 200:
+            failure = self.wire.decode('haystack', 'Failure', reply)
+            raise Fault(status, json.dumps(failure, ensure_ascii=False))
+        return self.wire.decode('haystack', result, reply)
 
     def instructions(self):
         """The `instructions` the server's MCP endpoint sends at initialisation."""
