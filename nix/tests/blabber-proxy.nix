@@ -37,13 +37,18 @@ let
     pullMaxWaitMs = rendered.limits.pullMaxWaitMs;
     pullMaxWaitMsBound = 50000;
   };
+  fixture = pkgs.lib.fileset.toSource {
+    root = ../..;
+    fileset = pkgs.lib.fileset.unions [ ../../scripts/ueba_fixture.py ../../scripts/ueba_fixture.mjs ../../blabber/generated/typescript ];
+  };
   cases = pkgs.writeText "blabber-proxy-cases.json" (builtins.toJSON [
     (case "page" true (evaluate { } { }) [ ])
     (case "headless" false (evaluate { } { webRoot = null; }) [ ])
     (case "edge" true (evaluate { urls.blabber = "https://chat.example"; } { }) [ "chat.example" "chat.example:443" ])
   ]);
 in pkgs.runCommand "blabber-proxy" {
-  nativeBuildInputs = [ pkgs.python3 ];
+  nativeBuildInputs = [ pkgs.python3 pkgs.nodejs_24 ];
+  PYTHONPATH = "${fixture}/scripts";
   # Not NGINX: nginx reads that variable as inherited sockets.
   NGINX_EXECUTABLE = "${pkgs.nginx}/bin/nginx";
 } ''

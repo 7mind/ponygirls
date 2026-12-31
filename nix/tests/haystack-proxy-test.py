@@ -6,6 +6,7 @@ import json
 import re
 import os
 from pathlib import Path
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 import secrets
 import socket
 import subprocess
@@ -50,8 +51,12 @@ with tempfile.TemporaryDirectory(prefix='haystack-proxy-test-') as temporary:
             content=fetch(reference)
             assert content==(asset_root/reference.lstrip('/')).read_bytes()
         canary=secrets.token_hex(24)
-        for route in ['/api/v1/get','/mcp']:
-            request=urllib.request.Request(f'http://127.0.0.1:{ports[8445]}{route}?private='+canary,data=b'{}',headers={'Host':f'services.example.test:{ports[8445]}','Content-Type':'application/json','Authorization':'Bearer '+canary},method='POST')
+        wire=UebaFixture()
+        lookup=wire.encode('haystack','GetRequest',dict(key='probe:outage',revision=None))
+        wire.close()
+        for route,media,request_body in [('/api/v1/get',MEDIA_TYPE,lookup),('/mcp','application/json',b'{}')]:
+            headers={'Host':f'services.example.test:{ports[8445]}','Accept':media,'Content-Type':media,'Authorization':'Bearer '+canary}
+            request=urllib.request.Request(f'http://127.0.0.1:{ports[8445]}{route}?private='+canary,data=request_body,headers=headers,method='POST')
             try:urllib.request.urlopen(request,timeout=5);raise AssertionError('missing backend did not fail')
             except urllib.error.HTTPError as response:
                 assert response.code==503

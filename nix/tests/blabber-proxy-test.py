@@ -17,10 +17,21 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 cases = json.loads(Path(sys.argv[1]).read_text())
 output = Path(sys.argv[2])
 passed = []
+with_wire = UebaFixture()
+ack = with_wire.encode('blabber', 'Ack', {'ok': True})
+pull = with_wire.encode('blabber', 'PullRequest', dict(room='deploy-sync', sessionKey='sample', after=0, limit=1, waitMs=0, activity='Idle'))
+answer = with_wire.encode('blabber', 'PullResult', dict(messages=[], omitted=0, next=0))
+post = with_wire.encode('blabber', 'PostRequest', dict(room='deploy-sync', sessionKey='sample', to=[], body='message', replyTo=None, requestId='unique'))
+missing = with_wire.encode('blabber', 'Failure', dict(code='not-found', message='no such file', reason=None))
+invalid = with_wire.encode('blabber', 'Failure', dict(code='invalid', message='invalid websocket handshake', reason=None))
+hello = with_wire.encode('blabber', 'LiveFrame', dict(kind='hello', nonce=None, clientTs=None, serverTs=1, room=None, head=None))
+ping = with_wire.encode('blabber', 'LiveFrame', dict(kind='ping', nonce=secrets.token_hex(16), clientTs=1, serverTs=None, room=None, head=None))
+with_wire.close()
 # How long one step may take before the check fails; a deadline, never a wait.
 DEADLINE = 10
 PING_INTERVAL = 30  # LiveTiming.Production: the server pings an open live socket every 30 s
@@ -68,19 +79,19 @@ def values(headers, name):
 
 
 def frame(payload, masked):
-    """One final text frame of fewer than 126 bytes."""
+    """One final binary frame of fewer than 126 bytes."""
     assert len(payload) < 126
     if not masked:
-        return bytes([0x81, len(payload)]) + payload
+        return bytes([0x82, len(payload)]) + payload
     mask = secrets.token_bytes(4)
-    return bytes([0x81, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes([0x82, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
 
 
 def read_frame(sock, already=b''):
     head = read_exactly(sock, 2, already)
     rest = head[2:]
     first, second = head[0], head[1]
-    assert first == 0x81, 'not a final text frame: %x' % first
+    assert first == 0x82, 'not a final binary frame: %x' % first
     length = second & 0x7f
     assert length < 126
     if second & 0x80:
@@ -144,7 +155,7 @@ class Backend:
             with self.lock:
                 self.received.append((method, target, headers))
             length = int((values(headers, 'Content-Length') or ['0'])[0])
-            read_exactly(connection, length, rest)
+            payload = read_exactly(connection, length, rest)
             path = target.split('?')[0]
             if path in ('/', '/index.html'):
                 body = b'<!doctype html><title>Blabber</title>'
@@ -161,31 +172,33 @@ class Backend:
                 if (line.split(' ')[2] != 'HTTP/1.1' or values(headers, 'Sec-WebSocket-Version') != ['13'] or len(keys) != 1
                         or [v.lower() for v in values(headers, 'Upgrade')] != ['websocket']
                         or 'upgrade' not in [part.strip().lower() for v in values(headers, 'Connection') for part in v.split(',')]):
-                    body = b'{"code":"invalid","message":"invalid websocket handshake","reason":null}'
-                    self.answer(connection, path, '400 Bad Request', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                    body = invalid
+                    self.answer(connection, path, '400 Bad Request', [('Content-Length', str(len(body))), ('Content-Type', MEDIA_TYPE),
                                 ('Cache-Control', 'no-store')], body)
                     return
                 key = keys[0]
                 accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
                 self.answer(connection, path, '101 Switching Protocols',
                             [('Upgrade', 'websocket'), ('Connection', 'Upgrade'), ('Sec-WebSocket-Accept', accept)], b'')
-                connection.sendall(frame(b'hello from the backend', masked=False))
+                connection.sendall(frame(hello, masked=False))
                 connection.sendall(frame(read_frame(connection), masked=False))
                 self.hang_up.wait(DEADLINE * 3)
             elif path == '/api/v1/pull':
-                body = b'{"messages":[],"next":0}'
-                self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                assert payload == pull and values(headers, 'Content-Type') == [MEDIA_TYPE]
+                assert values(headers, 'Accept') == [MEDIA_TYPE]
+                body = answer
+                self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', MEDIA_TYPE),
                             ('Cache-Control', 'no-store')], body[:10])
                 self.release.wait(DEADLINE * 3)
                 connection.sendall(body[10:])
             elif path == '/api/v1/health':
-                body = b'{"ok":true}'
-                self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                body = ack
+                self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', MEDIA_TYPE),
                             ('Cache-Control', 'no-store')], body)
             else:
                 # As the server answers a missing file (WebRootSuite asserts the same list): the Failure's headers, then the page's.
-                body = b'{"code":"not-found","message":"no such file","reason":null}'
-                self.answer(connection, path, '404 Not Found', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                body = missing
+                self.answer(connection, path, '404 Not Found', [('Content-Length', str(len(body))), ('Content-Type', MEDIA_TYPE),
                             ('Cache-Control', 'no-store')] + PAGE_HEADERS, body)
 
 
@@ -313,8 +326,9 @@ def run(case):
 
             def admitted(host, path='/api/v1/health'):
                 before = len(backend.received)
-                status, _, body = request(public, 'GET', path, [('Host', host)])
-                assert (status, body) == (200, b'{"ok":true}'), (host, status, body)
+                status, reply, body = request(public, 'GET', path, [('Host', host), ('Accept', MEDIA_TYPE)])
+                assert (status, body) == (200, ack), (host, status, body)
+                assert values(reply, 'Content-Type') == [MEDIA_TYPE]
                 assert values(backend.received[before][2], 'Host') == [host], backend.received[before]
 
             # The listener's own authority, with and without its port, and the public one behind an edge: passed with the
@@ -375,25 +389,23 @@ def run(case):
                 assert upgrade[:2] == ('GET', '/api/v1/live'), upgrade
                 assert values(upgrade[2], 'Upgrade') == ['websocket'] and values(upgrade[2], 'Connection') == ['upgrade'], upgrade
                 assert values(upgrade[2], 'Sec-WebSocket-Key') == [key] and values(upgrade[2], 'Origin') == ['http://' + own], upgrade
-                assert read_frame(sock, rest) == b'hello from the backend'
-                payload = secrets.token_hex(16).encode()
-                sock.sendall(frame(payload, masked=True))
-                assert read_frame(sock) == payload
+                assert read_frame(sock, rest) == hello
+                sock.sendall(frame(ping, masked=True))
+                assert read_frame(sock) == ping
                 backend.hang_up.set()
             passed.append(name + '-live-upgrade-and-frames-pass')
 
             # The long poll: the backend's first bytes reach the client while the backend still holds the answer.
             with socket.create_connection(('127.0.0.1', public), timeout=DEADLINE) as sock:
-                body = b'{"room":"deploy-sync"}'
-                sock.sendall(('POST /api/v1/pull HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n'
-                              % (own, len(body))).encode() + body)
+                sock.sendall(('POST /api/v1/pull HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n'
+                              % (own, MEDIA_TYPE, MEDIA_TYPE, len(pull))).encode() + pull)
                 line, received, rest = read_head(sock)
                 assert line.startswith('HTTP/1.1 200 '), line
                 first = read_exactly(sock, 10, rest)
                 assert not backend.release.is_set()
-                assert first == b'{"messages', first
+                assert first == answer[:10] and len(first) < len(answer), first
                 backend.release.set()
-                assert first + read_exactly(sock, 14) == b'{"messages":[],"next":0}'
+                assert first + read_exactly(sock, len(answer) - len(first)) == answer
             passed.append(name + '-long-poll-unbuffered')
 
             # An absent backend: a bodyless 503 with Retry-After for the API and (with a web root) the page; nothing of
@@ -405,7 +417,7 @@ def run(case):
                 routes.append(('GET', '/index.html?private=' + canary))
             for method, target in routes:
                 status, received, body = request(public, method, target, [('Host', own), ('Authorization', 'Bearer ' + canary),
-                                                                          ('Content-Type', 'application/json')], b'{}' if method == 'POST' else b'')
+                                                                          ('Accept', MEDIA_TYPE), ('Content-Type', MEDIA_TYPE)], post if method == 'POST' else b'')
                 assert status == 503, (target, status)
                 assert body == b'' and values(received, 'Content-Length') == ['0'], (target, received)
                 assert values(received, 'Retry-After') == ['5'] and values(received, 'Cache-Control') == ['no-store'], received
