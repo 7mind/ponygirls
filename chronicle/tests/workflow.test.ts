@@ -14,7 +14,8 @@ import { chromium, type Browser } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import * as A from '../generated/typescript/chronicle/api/index.js';
-import { BaboonCodecContext, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, decodeUeba, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
+import { rpcRequest, rpcResponse, loginBody, checkLogin } from './wire.js';
 
 const context = BaboonCodecContext.Default;
 const fixtureDatabasePassword = 'chronicle-test-password';
@@ -67,8 +68,8 @@ async function eventually<T>(read: () => Promise<T>, accept: (value: T) => boole
 class Rpc {
   private readonly pending = new Map<string, { resolve: (result: A.Result) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   constructor(readonly socket: WebSocket) {
-    socket.on('message', data => {
-      const envelope = A.ServerEnvelope_JsonCodec.instance.decode(context, JSON.parse(data.toString()));
+    socket.on('message', (data, binary) => {
+      const envelope = rpcResponse(data, binary);
       if (envelope.result instanceof A.Result_Ping) {
         this.send(envelope.requestId, new A.Operation_Pong(envelope.result.nonce));
         return;
@@ -84,7 +85,7 @@ class Rpc {
     });
   }
   private send(id: string, operation: A.Operation): void {
-    this.socket.send(JSON.stringify(A.ClientEnvelope_JsonCodec.instance.encode(context, new A.ClientEnvelope(id, operation))));
+    this.socket.send(rpcRequest(id, operation));
   }
   call(operation: A.Operation, id: string): Promise<A.Result> {
     return new Promise((resolveResult, reject) => {
@@ -194,14 +195,13 @@ test('collector → durable archive → annotation/pgvector → generated WS and
     child.stdout!.on('data', value => { serverLog += value.toString(); }); child.stderr!.on('data', value => { serverLog += value.toString(); });
     await eventually(async () => {
       if (child!.exitCode !== null) throw new Error(`server exited ${child!.exitCode}: ${serverLog}`);
-      try { return (await fetch(base + '/api/versions')).status; } catch { return 0; }
+      try { return (await fetch(base + '/api/versions', { headers: { Accept: UEBA_MEDIA_TYPE } })).status; } catch { return 0; }
     }, status => status === 200);
   };
   await start();
   async function login(user: string): Promise<{ cookie: string; rpc: Rpc }> {
-    const response = await fetch(base + '/api/login', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(A.LoginRequest_JsonCodec.instance.encode(context, new A.LoginRequest(user, password))) });
-    assert.equal(response.status, 200);
-    A.LoginResponse_JsonCodec.instance.decode(context, await response.json());
+    const response = await fetch(base + '/api/login', loginBody(base, user, password));
+    await checkLogin(response);
     const header = response.headers.get('set-cookie'); assert.ok(header !== null); const cookie = header.split(';')[0];
     const rpc = await Rpc.connect(base, cookie); sockets.push(rpc); return { cookie, rpc };
   }
@@ -298,15 +298,19 @@ test('collector → durable archive → annotation/pgvector → generated WS and
   let withholdNextServerPong = false, withheldServerPongs = 0;
   await page.routeWebSocket('**/api/ws', socket => {
     const upstream = socket.connectToServer();
+    let first = true;
     socket.onMessage(message => {
-      const envelope = A.ClientEnvelope_JsonCodec.instance.decode(context, JSON.parse(message.toString()));
+      assert.ok(Buffer.isBuffer(message));
+      const envelope = first ? decodeUeba(A.ArchiveHelpOffer.binCodec(), message) : decodeUeba(A.ClientEnvelope.binCodec(), message);
+      first = false;
       if (withholdNextServerPong && envelope.operation instanceof A.Operation_Pong) {
         withholdNextServerPong = false; withheldServerPongs++; return;
       }
       upstream.send(message);
     });
     upstream.onMessage(message => {
-      const envelope = A.ServerEnvelope_JsonCodec.instance.decode(context, JSON.parse(message.toString()));
+      assert.ok(Buffer.isBuffer(message));
+      const envelope = decodeUeba(A.ServerEnvelope.binCodec(), message);
       if (dropMintResponse && envelope.result instanceof A.Result_Token && envelope.result.result.secret !== undefined) {
         dropMintResponse = false; lostMintId = envelope.result.result.token.id;
         socket.close({ code: 1012, reason: 'Synthetic lost committed mint response' }); return;
@@ -429,7 +433,7 @@ test('collector → durable archive → annotation/pgvector → generated WS and
   assert.ok(latestRaw.result.files.every(file => !file.content.includes('你好 🦄')));
   assert.deepEqual(browserErrors, []);
   assert.equal((await fetch(base + '/api/ingest', { method: 'POST', headers: { Cookie: alice.cookie, Origin: base, Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE }, body: Uint8Array.of(0) })).status, 403);
-  assert.equal((await fetch(base + '/api/login', { method: 'POST', headers: { Origin: 'https://untrusted.example', 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(base + '/api/login', loginBody('https://untrusted.example', 'alice', password))).status, 403);
   const urlCredential = await fetch(base + '/mcp?token=' + encodeURIComponent(token), { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) });
   assert.ok([400, 401, 403].includes(urlCredential.status), 'a valid token in a URL must never authenticate a protected endpoint');
   for (const client of mcp) await client.close(); mcp.length = 0;

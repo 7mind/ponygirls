@@ -12,6 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import * as A from '../../generated/typescript/chronicle/api/index.js';
 import { BaboonCodecContext, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { rpcRequest, rpcResponse, loginBody } from '../wire.js';
 import { parseTranscript } from '../../collector/src/parsers.ts';
 import { privacyPolicy } from '../../collector/src/privacy.ts';
 import { encodeIngest, encodeSnapshot } from '../../collector/src/ingest.ts';
@@ -41,23 +42,23 @@ async function freePort(): Promise<number> {
 }
 class Rpc {
   constructor(readonly socket: WebSocket) {
-    socket.on('message', data => {
-      const envelope = A.ServerEnvelope_JsonCodec.instance.decode(context, JSON.parse(data.toString()));
-      if (envelope.result instanceof A.Result_Ping) socket.send(JSON.stringify(A.ClientEnvelope_JsonCodec.instance.encode(context, new A.ClientEnvelope(envelope.requestId, new A.Operation_Pong(envelope.result.nonce)))));
+    socket.on('message', (data, binary) => {
+      const envelope = rpcResponse(data, binary);
+      if (envelope.result instanceof A.Result_Ping) socket.send(rpcRequest(envelope.requestId, new A.Operation_Pong(envelope.result.nonce)));
     });
   }
   async call(operation: A.Operation): Promise<A.Result> {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.socket.off('message', receive); reject(new Error('CUDA workflow RPC timeout')); }, rpcMs);
-      const receive = (data: WebSocket.RawData) => {
-        const envelope = A.ServerEnvelope_JsonCodec.instance.decode(context, JSON.parse(data.toString()));
+      const receive = (data: WebSocket.RawData, binary: boolean) => {
+        const envelope = rpcResponse(data, binary);
         if (envelope.result instanceof A.Result_Ping) return;
         if (envelope.requestId !== id) return;
         clearTimeout(timer); this.socket.off('message', receive); resolve(envelope.result);
       };
       this.socket.on('message', receive);
-      this.socket.send(JSON.stringify(A.ClientEnvelope_JsonCodec.instance.encode(context, new A.ClientEnvelope(id, operation))));
+      this.socket.send(rpcRequest(id, operation));
     });
   }
 }
@@ -160,11 +161,11 @@ test('Chronicle ingestion → real annotation/embedding → PostgreSQL → seman
   let ready = false;
   while (Date.now() < startupDeadline) {
     assert.equal(child.exitCode, null, log);
-    try { ready = (await fetch(base + '/api/versions', { signal: AbortSignal.timeout(2000) })).status === 200; } catch { ready = false; }
+    try { ready = (await fetch(base + '/api/versions', { headers: { Accept: UEBA_MEDIA_TYPE }, signal: AbortSignal.timeout(2000) })).status === 200; } catch { ready = false; }
     if (ready) break; await pause(100);
   }
   assert.ok(ready, log);
-  const login = await fetch(base + '/api/login', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(A.LoginRequest_JsonCodec.instance.encode(context, new A.LoginRequest('cuda', password))), signal: AbortSignal.timeout(10_000) });
+  const login = await fetch(base + '/api/login', { ...loginBody(base, 'cuda', password), signal: AbortSignal.timeout(10_000) });
   assert.equal(login.status, 200); const cookie = login.headers.get('set-cookie'); assert.ok(cookie !== null);
   socket = new WebSocket(base.replace('http:', 'ws:') + '/api/ws', { headers: { Origin: base, Cookie: cookie.split(';')[0] } });
   await new Promise<void>((done, fail) => { socket!.once('open', done); socket!.once('error', fail); });

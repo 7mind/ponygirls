@@ -11,6 +11,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import * as A from '../generated/typescript/chronicle/api/index.js';
 import { BaboonCodecContext, encodeUeba, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
+import { rpcRequest, rpcResponse, loginBody, checkLogin } from './wire.js';
 import { readReply } from '../collector/src/requests.js';
 
 const context = BaboonCodecContext.Default;
@@ -90,8 +91,8 @@ async function stop(child: ChildProcess): Promise<void> {
 class Rpc {
   private readonly pending = new Map<string, { resolve: (value: A.Result) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   constructor(readonly socket: WebSocket) {
-    socket.on('message', data => {
-      const envelope = A.ServerEnvelope_JsonCodec.instance.decode(context, JSON.parse(data.toString()));
+    socket.on('message', (data, binary) => {
+      const envelope = rpcResponse(data, binary);
       if (envelope.result instanceof A.Result_Ping) { this.send(envelope.requestId, new A.Operation_Pong(envelope.result.nonce)); return; }
       const pending = this.pending.get(envelope.requestId);
       if (pending !== undefined) { clearTimeout(pending.timer); this.pending.delete(envelope.requestId); pending.resolve(envelope.result); }
@@ -102,7 +103,7 @@ class Rpc {
     });
   }
   private send(id: string, operation: A.Operation): void {
-    this.socket.send(JSON.stringify(A.ClientEnvelope_JsonCodec.instance.encode(context, new A.ClientEnvelope(id, operation))));
+    this.socket.send(rpcRequest(id, operation));
   }
   call(operation: A.Operation): Promise<A.Result> {
     const id = randomUUID();
@@ -220,10 +221,10 @@ test('native annotation budgets survive claims/restart and owner retry retains c
     await eventually(async () => {
       if (spawnFailure !== undefined) throw spawnFailure;
       assert.equal(child!.exitCode, null, `native exited during startup; see ${directory}/native.log`);
-      try { return (await fetch(base + '/api/versions', { signal: AbortSignal.timeout(2_000) })).status; } catch { return 0; }
+      try { return (await fetch(base + '/api/versions', { headers: { Accept: UEBA_MEDIA_TYPE }, signal: AbortSignal.timeout(2_000) })).status; } catch { return 0; }
     }, status => status === 200);
-    const login = await fetch(base + '/api/login', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(A.LoginRequest_JsonCodec.instance.encode(context, new A.LoginRequest('owner', password))), signal: AbortSignal.timeout(15_000) });
-    assert.equal(login.status, 200); A.LoginResponse_JsonCodec.instance.decode(context, await login.json());
+    const login = await fetch(base + '/api/login', { ...loginBody(base, 'owner', password), signal: AbortSignal.timeout(15_000) });
+    await checkLogin(login);
     const cookie = login.headers.get('set-cookie'); assert.ok(cookie !== null); return Rpc.connect(base, cookie.split(';')[0]);
   };
   const ingest = async (request: A.IngestRequest): Promise<A.IngestReceipt> => {
