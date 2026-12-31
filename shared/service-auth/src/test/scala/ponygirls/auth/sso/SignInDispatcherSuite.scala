@@ -74,7 +74,9 @@ final class SignInDispatcherSuite extends munit.FunSuite {
       ProviderConfig("off", "dummy", false, "Off", Json.obj("people" -> Json.arr(person("nobody"))))),
       Vector(rule("leavers", "people", "team", "leavers", "deny"), rule("staff", "people", "team", "staff", "admit"), rule("guests", "people", "team", "guests", "review"),
         rule("acme-leavers", "acme", "groups", "leavers", "deny"), rule("acme-staff", "acme", "groups", "staff", "admit"), rule("acme-guests", "acme", "groups", "guests", "review")))
-    def loaded(people: Vector[Json]): Option[ImperativeSettings] = SignInSettings.load(Some(base), Some(config(people)), Vector.empty, declared, Vector(Origin),
+    /** `assigned`: the people of the provider `people` whose identity configuration assigns to the declared user. */
+    def loaded(people: Vector[Json], assigned: Vector[String] = Vector.empty): Option[ImperativeSettings] = SignInSettings.load(Some(base), Some(config(people)),
+      assigned.map(id => DeclaredIdentityConfig("operator", "people", IdentityConfig(None, s"subject-of-$id"))), declared, Vector(Origin),
       KeyFilePolicy.LiteralStorePrefix, ProviderWorld.files(SecretFile -> Secret), mock.providers).fold(fault => fail(s"refused: $fault"), identity)
     /** The configuration of the units and, unless a case gives another, of the requests. */
     @volatile var settings: Option[ImperativeSettings] = scripted.fold(loaded(People))(double => Some(base.copy(sso = Some(ExternalSignIn(URI.create(Origin),
@@ -94,6 +96,17 @@ final class SignInDispatcherSuite extends munit.FunSuite {
     private val (runtime, release) = ImperativeRuntime.resource(clock, new PasswordDerivations(FastPasswordHasher), gate,
       Some(scripted.getOrElse(mock.providers))).allocated.unsafeRunSync()
     val dispatcher: SignInDispatch[CheckedIO] = runtime.signIn.getOrElse(fail("the runtime has no sign-in dispatcher"))
+    /** A request of the account plane's dispatcher by the session `secret`, with its owner's actor binding. */
+    def administering(secret: String, path: String, body: Json): AccountReply = {
+      val credential = storage.read(store => store.browser(store.directory(settings, declared), secret)).unsafeRunSync()
+      runtime.api.program.api.handle(settings, declared, transactions, AccountRequest("POST", path, Some(body), credential.map(found => AccountJson.actor(found.userId)).toVector,
+        credential, Some(secret), Client)).rethrow.unsafeRunSync()
+    }
+    /** `GET /admin/sign-in` by the session `secret`, from the client `client`. */
+    def methods(secret: String, client: String): AccountReply = {
+      val credential = storage.read(store => store.browser(store.directory(settings, declared), secret)).unsafeRunSync()
+      dispatcher.methods(settings, transactions, AccountRequest("GET", "/admin/sign-in", None, Vector.empty, credential, Some(secret), client)).rethrow.unsafeRunSync()
+    }
     def close(): Unit = { release.unsafeRunSync(); mock.close() }
 
     def starting(provider: String, client: String, returnTo: Json): IO[SignInStarted] =
@@ -298,6 +311,40 @@ final class SignInDispatcherSuite extends munit.FunSuite {
     assert(w.issuer.issued.size == 2)
     secrets.foreach(secret => assert(!written.exists(_.contains(secret)), "an event or an address holds what it must not"))
     assert(Vector(signedIn, failed).flatMap(_.events).forall(_.fields.forall(field => AccountEvent.Allowlist.contains(field._1))))
+  }}
+
+  test("a declared user's sign-in that ended the account its identity signed in to before answers ok and writes that event first and the sign-in's after it; " +
+      "the read of the sign-in methods writes what the unit that proved its administrator ended, also where that unit ended the caller's own account and the read is refused") { world() { w =>
+    def secretOf(answer: SignInAnswer): String = answer.session match {
+      case CookieEffect.Set(secret) => secret
+      case CookieEffect.Keep => fail(s"no session in $answer")
+    }
+    def superseded(account: String, outcome: String, client: String): Map[String, String] =
+      Map("event" -> "account.sso.superseded", "target" -> account, "outcome" -> outcome, "clientAddress" -> client, "provider" -> "people", "declared" -> "operator")
+    // Stan and Sam have accounts in use, Gail has an application.
+    val people = People :+ person("sam", "staff")
+    w.settings = w.loaded(people)
+    val sam = secretOf(w.people("sam"))
+    assertEquals((returned(w.people("stan")).word, returned(w.people("gail")).word), ("ok", "pending"))
+    w.clock.advance(Duration.ofSeconds(1))
+    w.settings = w.loaded(people, assigned = Vector("stan"))
+    val signedIn = w.people("stan", client = "192.0.2.7")
+    assertEquals(returned(signedIn), Returned("/", "ok", Map("provider" -> "people", "user" -> "operator")))
+    assertEquals(fields(signedIn), Vector(superseded("stan", "disabled", "192.0.2.7"),
+      Map("event" -> "account.sso.signed-in", "target" -> "operator", "clientAddress" -> "192.0.2.7", "provider" -> "people")))
+    val operator = secretOf(signedIn)
+    assertEquals(w.administering(operator, "/admin/users/sam/admin", Json.obj("admin" -> Json.True, "currentPassword" -> text("synthetic-password"))).status, 200)
+
+    w.settings = w.loaded(people, assigned = Vector("stan", "gail"))
+    val read = w.methods(operator, "192.0.2.8")
+    assertEquals((read.status, read.events.map(_.fields.toMap)), (200, Vector(superseded("gail", "deleted", "192.0.2.8"))))
+    val again = w.methods(operator, "192.0.2.8")
+    assertEquals((again.status, again.events), (200, Vector.empty))
+    // Sam, an administrator, reads them once his own identity is assigned: the unit ends his account, and he is refused.
+    w.settings = w.loaded(people, assigned = Vector("stan", "gail", "sam"))
+    val refused = w.methods(sam, "192.0.2.9")
+    assertEquals((refused.status, refused.events.map(_.fields.toMap)), (401, Vector(superseded("sam", "disabled", "192.0.2.9"))))
+    assert((signedIn.events ++ read.events ++ refused.events).forall(_.fields.forall(field => AccountEvent.Allowlist.contains(field._1))))
   }}
 
   test("with the window of new applications full an admitted identity signs in, an application that a rule names is made, and an application that no rule names writes nothing and is rate-limited") { world(otherwise = "review") { w =>

@@ -3,12 +3,14 @@ package ponygirls.auth
 import cats.effect.{Deferred, IO}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
+import java.net.URI
 import java.nio.file.Files
 import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
 import cats.effect.std.CountDownLatch
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicInteger
-import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
+import ponygirls.auth.sso.{Asserted, ConfiguredProvider, ExternalIdentity, ExternalSignIn, IdentityDisplay, IdentityKey, PasswordForm, ProviderFingerprint, ProviderKindName,
+  ProviderName, ProviderSignIn, RuleOutcome, StoredIdentity}
 
 /** The dispatcher over the in-memory imperative store and the shared session store, with an injected clock. */
 final class ImperativeAccountApiSuite extends munit.FunSuite {
@@ -49,10 +51,13 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     def live(session: AccountCredential): Boolean = shared.live(directory(), session.userId, session.tokenId, session.digest)
     def establish(user: AccountUser, replaced: Option[String]): AccountSession =
       shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced).session
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession =
+      shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced, Some(lifetime)).session
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = shared.revokeSessions(userId, keep)
     def revokeTokens(userId: String): Unit = shared.revokeTokens(userId)
     def activated(user: AccountUser): Unit = ()
     def updated(user: AccountUser): Unit = ()
+    override def holds(userId: String): Boolean = rows.ownerSessions(userId).nonEmpty || rows.tokens(userId).nonEmpty
   }
 
   private final class Fixture(gate: CredentialGate) {
@@ -90,6 +95,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
         Fixture.this.users.updateUser(row)
       }
       def deleteUser(id: String): Unit = Fixture.this.users.deleteUser(id)
+      override def removeUser(id: String): Unit = Fixture.this.users.removeUser(id)
       def enrollments: Vector[StoredEnrollment] = Fixture.this.users.enrollments
       def enrollmentByDigest(digest: String): Option[StoredEnrollment] = Fixture.this.users.enrollmentByDigest(digest)
       def putEnrollment(row: StoredEnrollment): Unit = Fixture.this.users.putEnrollment(row)
@@ -176,6 +182,40 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       reply
     }
     def rootSession: String = transaction((core, shared) => shared.establish(core.directory, "root", None).session.secret)
+
+    // ---- provider sign-in: one provider and no rule, so that an identity's first sign-in leaves an application ----
+
+    private val provider = ConfiguredProvider(ProviderName.parse("acme").get, ProviderKindName.parse("dummy").get, true, "Acme",
+      ProviderFingerprint.of(ProviderKindName.parse("dummy").get, Json.obj(), Vector.empty), Some("tenant-one"))
+    def identity(login: String): IdentityKey = IdentityKey(provider.name, "tenant-one", s"subject-of-$login")
+    /** Provider sign-in is configured, and configuration assigns these identities to these declared users. */
+    def assign(assigned: (String, String)*): Unit = settings = settings.map(_.copy(sso = Some(ExternalSignIn(URI.create("https://tool.example.org"),
+      Vector(provider), Vector.empty, RuleOutcome.Review, Duration.ofDays(7), PasswordForm.Shown, assigned.map((login, user) => identity(login) -> user).toMap))))
+    /** One sign-in of the person the provider reports as `login`, in a unit of its own and at an instant of its own. */
+    def provided(login: String): ProviderSignIn = {
+      clock.advance(Duration.ofSeconds(1))
+      val vouched = ExternalIdentity(identity(login), IdentityDisplay(Some(login), None, None), Asserted(Map.empty))
+      transaction((core, _) => core.providerSignIn(vouched, provider.fingerprint, None, applications = true)) match {
+        case AccountOutcome.Completed(decided) => decided
+        case refused => fail(s"the provider sign-in of $login was rejected: $refused")
+      }
+    }
+    /** The session of a provider sign-in that gives one. */
+    def signedIn(login: String): String = provided(login) match {
+      case ProviderSignIn.Established(established, _) => established.session.secret
+      case other => fail(s"the provider sign-in of $login gave no session: $other")
+    }
+    /** The account loses the identity rows that name it, as a release before left an account. */
+    def strand(name: String): Unit = users.transaction(users.identities.filter(_.account.contains(name)).foreach(row => users.deleteIdentity(row.key)))
+    /** A second identity row that binds the account: no operation of the core writes one. */
+    def bindAlso(name: String, login: String): Unit = users.transaction {
+      val bound = row(name)
+      users.putIdentity(StoredIdentity(identity(login), Some(name), Some(login), None, None, RuleOutcome.Admit, None, bound.createdAt, clock.instant()))
+    }
+    def issueToken(secret: String): Unit = transaction { (core, shared) =>
+      shared.issue(core.directory, shared.browser(core.directory, secret).getOrElse(fail("no session")), "Api client")
+      ()
+    }
   }
 
   private def json(text: String): Option[Json] = Some(AccountJson.parse(text))
@@ -188,6 +228,14 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     case CookieEffect.Keep => fail(s"expected a new session in $reply")
   }
   private def kinds(reply: AccountReply): Vector[String] = reply.events.map(_.kind.text)
+  /** A request of the session `secret` and its reply, with the reply's events as their fields. Every event has the
+    * client address of the request, which is then left out. */
+  private def exchanged(fixture: Fixture, secret: String, method: String, path: String, body: Option[Json]): (AccountReply, Vector[Map[String, String]]) = {
+    val request = fixture.requestAs(secret, method, path, body)
+    val reply = fixture.send(request)
+    assertEquals(reply.events.map(_.clientAddress).distinct, Vector(request.clientAddress).filter(_ => reply.events.nonEmpty), "the client of an event")
+    (reply, reply.events.map(_.fields.toMap - AccountEvent.ClientAddress))
+  }
   /** What a client receives of a reply: everything but the audit events. */
   private def answer(reply: AccountReply): (Int, Json, CookieEffect, Option[Long]) = (reply.status, reply.body, reply.cookie, reply.retryAfterSeconds)
   /** The parts in which two answers differ, by name and status only: never a body or a cookie. */
@@ -224,7 +272,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     }
     assertEquals(AccountEndpoint.values.map(endpoint => (endpoint.method, endpoint.label)).distinct.length, AccountEndpoint.values.length)
     for ((method, path) <- Vector(E.Get -> "/signup", E.Post -> "/policy", E.Post -> "/login", E.Get -> "", E.Get -> "/", E.Post -> "/tokens",
-        E.Get -> "/policy/", E.Post -> "/admin/users//approve", E.Post -> "/admin/users/a b/approve", E.Post -> "/admin/users/alice/delete", E.Post -> "/admin/users/Alice/approve",
+        E.Get -> "/policy/", E.Post -> "/admin/users//approve", E.Post -> "/admin/users/a b/approve", E.Get -> "/admin/users/alice/delete", E.Post -> "/admin/users/Alice/approve",
         E.Post -> "/admin/users/alice@example.test/admin", E.Post -> s"/admin/users/$enrollmentId/approve", E.Post -> "/admin/enrollments/alice/revoke",
         E.Post -> s"/admin/enrollments/${enrollmentId.toUpperCase}/revoke",
         E.Get -> "policy", "PUT" -> "/profile/email", E.Get -> "/admin/users/alice"))
@@ -769,5 +817,148 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       assert((1 to AttemptLimiter.SignupsPerAddress).forall(_ => fixture.limiter.reserveSignup(address).isRight))
       assert((AttemptLimiter.SignupsPerAddress + 1 to AttemptLimiter.SignupsGlobal).forall(n => fixture.limiter.reserveSignup(s"203.0.113.$n").isRight))
     } finally close.unsafeRunSync()
+  }
+
+  // ---- one account per person when configuration assigns an identity to a declared user: the route of a deletion,
+  // the confirmation of an approval, the members of the list, and the events of what a unit reconciled ----
+
+  private val disabling = json("""{"enabled":false}""")
+  /** An application of the person `login`, approved by the administrator `root`: active, and nobody signed in to it. */
+  private def approved(fixture: Fixture, root: String, login: String): Unit = {
+    assertEquals(fixture.provided(login), ProviderSignIn.Waiting(login, created = true, byRule = false))
+    assertEquals(fixture.as(root, E.Post, s"/admin/users/$login/approve", empty).status, 200)
+  }
+  private def stored(fixture: Fixture): Vector[(String, AccountStatus, Boolean, Option[String])] = fixture.accounts.map(row => (row.id, row.status, row.admin, row.approvedBy))
+
+  test("a deletion has its route: a disabled account without credentials of its own that holds nothing is removed, and the event names the administrator " +
+      "and the account; a body with a member and a request without a body are invalid; an account that is not disabled is forbidden, and one that is gone not found") {
+    withFixture { fixture =>
+      fixture.assign()
+      val root = fixture.rootSession
+      Vector("fay", "gina").foreach(approved(fixture, root, _))
+      assertError(fixture.as(root, E.Post, "/admin/users/fay/delete", empty), 403, "forbidden")
+      assertEquals(fixture.as(root, E.Post, "/admin/users/fay/enabled", disabling).status, 200)
+      val before = stored(fixture)
+      assertError(fixture.as(root, E.Post, "/admin/users/fay/delete", json(s"""{"currentPassword":"$password"}""")), 400, "invalid")
+      assertError(fixture.as(root, E.Post, "/admin/users/fay/delete", None), 400, "invalid")
+      assertEquals(stored(fixture), before)
+      val (deleted, told) = exchanged(fixture, root, E.Post, "/admin/users/fay/delete", empty)
+      assertEquals((deleted.status, deleted.body.noSpaces, told), (200, """{"ok":true}""", Vector(Map("event" -> "account.deleted", "actor" -> "root", "target" -> "fay"))))
+      assertEquals(stored(fixture).map(_._1), Vector("gina"))
+      val (gone, untold) = exchanged(fixture, root, E.Post, "/admin/users/fay/delete", empty)
+      assertError(gone, 404, "not-found")
+      assertEquals(untold, Vector.empty)
+    }
+  }
+
+  test("an approval's body is empty, or names the declared user that the applicant is another person than: for a target whose name had to avoid a declared " +
+      "name the member is required and the event says so; for any other target it is refused; another member, another user and a value that is no text are " +
+      "invalid, and nothing is written or told") {
+    withFixture { fixture =>
+      fixture.assign()
+      val root = fixture.rootSession
+      // The provider reports the login of the declared user `dora`: the name of the application had to avoid it.
+      assertEquals(fixture.provided("dora"), ProviderSignIn.Waiting("dora-2", created = true, byRule = false))
+      assertEquals(fixture.provided("fay"), ProviderSignIn.Waiting("fay", created = true, byRule = false))
+      val before = stored(fixture)
+      val refused = Vector("{}", """{"distinctFrom":"root"}""", """{"distinctFrom":7}""", """{"distinctFrom":""}""", """{"distinctFrom":"dora","confirmed":true}""")
+        .map(body => exchanged(fixture, root, E.Post, "/admin/users/dora-2/approve", json(body))) :+
+        exchanged(fixture, root, E.Post, "/admin/users/fay/approve", json("""{"distinctFrom":"dora"}"""))
+      refused.foreach { (reply, told) =>
+        assertError(reply, 400, "invalid")
+        assertEquals(told, Vector.empty)
+      }
+      assertEquals(stored(fixture), before)
+      val (confirmed, told) = exchanged(fixture, root, E.Post, "/admin/users/dora-2/approve", json("""{"distinctFrom":"dora"}"""))
+      assertEquals((confirmed.status, told), (200, Vector(Map("event" -> "account.approved", "actor" -> "root", "target" -> "dora-2", "outcome" -> "distinct"))))
+      val (plain, toldPlain) = exchanged(fixture, root, E.Post, "/admin/users/fay/approve", empty)
+      assertEquals((plain.status, toldPlain), (200, Vector(Map("event" -> "account.approved", "actor" -> "root", "target" -> "fay"))))
+      assertEquals(stored(fixture), Vector(("dora-2", AccountStatus.Active, false, Some("root")), ("fay", AccountStatus.Active, false, Some("root"))))
+    }
+  }
+
+  test("what a unit reconciled is in the events of the reply that committed it: of an approval that is refused, not found where the account went and forbidden " +
+      "where it was kept; of the list that ends its own caller; and of no reply after it. The event of a superseded account has what was done, the provider and " +
+      "the declared user, that of an account that no identity signs in to neither; every field of every event is allowlisted") {
+    withFixture { fixture =>
+      fixture.assign()
+      val root = fixture.rootSession
+      // fay: an application. gina: in use. hana: approved, and nobody signed in to it. ines: in use, and its identity
+      // row is lost. vera: in use, and an administrator.
+      assertEquals(fixture.provided("fay"), ProviderSignIn.Waiting("fay", created = true, byRule = false))
+      Vector("gina", "hana", "ines", "vera").foreach(approved(fixture, root, _))
+      Vector("gina", "ines").foreach(fixture.signedIn)
+      val vera = fixture.signedIn("vera")
+      assertEquals(fixture.as(root, E.Post, "/admin/users/vera/admin", json(s"""{"admin":true,"currentPassword":"$password"}""")).status, 200)
+      fixture.strand("ines")
+      fixture.assign("fay" -> "dora", "gina" -> "dora", "hana" -> "dora", "vera" -> "dora")
+      def superseded(account: String, outcome: String): Map[String, String] =
+        Map("event" -> "account.sso.superseded", "target" -> account, "outcome" -> outcome, "provider" -> "acme", "declared" -> "dora")
+
+      val (application, toldOfIt) = exchanged(fixture, root, E.Post, "/admin/users/fay/approve", empty)
+      assertError(application, 404, "not-found")
+      assertEquals(toldOfIt, Vector(superseded("fay", "deleted")))
+      val (inUse, toldOfUse) = exchanged(fixture, root, E.Post, "/admin/users/gina/approve", empty)
+      assertError(inUse, 403, "forbidden")
+      assertEquals(toldOfUse, Vector(superseded("gina", "disabled")))
+      // Enabling it is refused, and a refusal that did nothing tells nothing.
+      val (enabling, toldOfEnabling) = exchanged(fixture, root, E.Post, "/admin/users/gina/enabled", json("""{"enabled":true}"""))
+      assertError(enabling, 403, "forbidden")
+      assertEquals(toldOfEnabling, Vector.empty)
+      assertEquals(stored(fixture), Vector(("gina", AccountStatus.Disabled, false, Some("root")), ("hana", AccountStatus.Active, false, Some("root")),
+        ("ines", AccountStatus.Active, false, Some("root")), ("vera", AccountStatus.Active, true, Some("root"))))
+
+      // The list reconciles what is left, in the order of the names, and the last of them is its own caller.
+      val (ended, toldOfList) = exchanged(fixture, vera, E.Get, "/admin/users", None)
+      assertError(ended, 401, "unauthorized")
+      assertEquals(toldOfList, Vector(superseded("hana", "deleted"), Map("event" -> "account.sso.superseded", "target" -> "ines", "outcome" -> "disabled"),
+        superseded("vera", "disabled")))
+      assertEquals(stored(fixture), Vector(("gina", AccountStatus.Disabled, false, Some("root")), ("ines", AccountStatus.Disabled, false, Some("root")),
+        ("vera", AccountStatus.Disabled, false, Some("root"))))
+      assert(!fixture.live(vera), "the session of the account that the list ended is live")
+      val (atRest, untold) = exchanged(fixture, root, E.Get, "/admin/users", None)
+      assertEquals((atRest.status, untold), (200, Vector.empty))
+      fixture.replies.flatMap(_.events).foreach(event => assert(event.fields.map(_._1).forall(AccountEvent.Allowlist.contains), event))
+    }
+  }
+
+  test("the users list says of an account without credentials of its own, each by a member that is absent where it does not apply: that it is superseded, " +
+      "by its declared user or by nobody; the declared user whose name its own had to avoid; whether a disabled one can be deleted. The assigned identity " +
+      "of a superseded account has no declaration, and its standing is none") {
+    withFixture { fixture =>
+      fixture.assign()
+      val root = fixture.rootSession
+      // gina: in use, with a token. ines: in use, and its identity row is lost. kim: in use. lena: disabled by hand,
+      // and nobody signed in to it. dora-2: an application whose name had to avoid the declared user `dora`.
+      Vector("gina", "ines", "kim", "lena").foreach(approved(fixture, root, _))
+      fixture.issueToken(fixture.signedIn("gina"))
+      Vector("ines", "kim").foreach(fixture.signedIn)
+      assertEquals(fixture.as(root, E.Post, "/admin/users/lena/enabled", disabling).status, 200)
+      assertEquals(fixture.provided("dora"), ProviderSignIn.Waiting("dora-2", created = true, byRule = false))
+      fixture.strand("ines")
+      fixture.bindAlso("gina", "gina-elsewhere")
+      fixture.assign("gina" -> "dora")
+      val listed = fixture.as(root, E.Get, "/admin/users", None).body.hcursor.get[Vector[io.circe.JsonObject]]("users").fold(throw _, identity)
+        .map(user => user("id").flatMap(_.asString).getOrElse(fail("a user without an id")) -> user).toMap
+      def text(value: String): Json = Json.fromString(value)
+      assertEquals(listed.view.mapValues(user => (user("superseded"), user("namesake"), user("deletable"))).toMap, Map(
+        "root" -> (None, None, None), "dora" -> (None, None, None), "Robot/%" -> (None, None, None),
+        "gina" -> (Some(Json.obj("by" -> text("dora"))), None, Some(Json.False)),
+        "ines" -> (Some(Json.obj("by" -> Json.Null)), None, Some(Json.True)),
+        "kim" -> (None, None, None),
+        "lena" -> (None, None, Some(Json.True)),
+        "dora-2" -> (None, Some(text("dora")), None)))
+      /** The identities of a listed user by their subject: whether each has the fragment that would assign it. */
+      def declarations(user: String): Map[String, Boolean] = listed(user)("identities").flatMap(_.asArray).getOrElse(fail(s"$user has no identities")).flatMap(_.asObject)
+        .map(identity => identity("subject").flatMap(_.asString).getOrElse(fail("an identity without a subject")) -> identity.contains("declaration")).toMap
+      // Of the two identities of the superseded account, the one that configuration assigns has none; under its declared
+      // user the same identity has it, as every identity of a configured provider had before.
+      assertEquals(Vector("gina", "ines", "kim", "dora").map(declarations), Vector(Map("subject-of-gina" -> false, "subject-of-gina-elsewhere" -> true), Map.empty,
+        Map("subject-of-kim" -> true), Map("subject-of-gina" -> true)))
+      assertEquals((listed("gina")("status"), listed("gina")("standing"), listed("ines")("standing")), (Some(text("disabled")), Some(Json.Null), Some(Json.Null)))
+      // The new members follow those of before.
+      assertEquals(listed("gina").keys.toVector.dropWhile(_ != "identities"), Vector("identities", "standing", "credentials", "superseded", "deletable"))
+      assertEquals(listed("dora-2").keys.toVector.dropWhile(_ != "identities"), Vector("identities", "standing", "credentials", "namesake"))
+    }
   }
 }

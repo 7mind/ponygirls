@@ -7,7 +7,7 @@ import java.time.Clock
 import java.util.Locale
 import ponygirls.auth.{AccountAbort, AccountEvent, AccountEventKind, AccountFailure, AccountOutcome, AccountProblem, AccountRejection, AccountReply,
   AccountRequest, AttemptHold, CookieEffect, CredentialEndpoint, CredentialLimits, DerivationRequired, Derived, ImperativeAccountApi, ImperativeAccountJson,
-  ImperativeSettings, ImperativeUnit, Secrets}
+  ImperativeSettings, ImperativeUnit, Reconciled, Secrets}
 
 /** `SignInDispatch` over the registry of providers and the limits of the credential runtime. Long-lived.
   *
@@ -101,19 +101,25 @@ final class SignInDispatcher[F[+_, +_]: Error2](limits: CredentialLimits[F], pro
 
   /** The deciding unit, with the window of new applications taken before it: the slot is kept only by an application
     * that no rule names. With the window full the unit runs all the same and is told so, and makes no such
-    * application. None: the unit failed, and nothing is known to be written. */
+    * application. The decision comes with what the unit reconciled (`ImperativeAccounts.reconciled`). None: the unit
+    * failed, and nothing is known to be written. */
   private def decided(transactions: ImperativeUnit[F], request: SignInReturn, configured: ConfiguredProvider,
-      identity: ExternalIdentity): F[Nothing, Option[AccountOutcome[ProviderSignIn]]] = {
-    def unit(hold: Option[AttemptHold]): F[Nothing, Option[AccountOutcome[ProviderSignIn]]] = transactions.run(Derived.none) { core =>
+      identity: ExternalIdentity): F[Nothing, Option[(AccountOutcome[ProviderSignIn], Vector[Reconciled])]] = {
+    def unit(hold: Option[AttemptHold]): F[Nothing, Option[(AccountOutcome[ProviderSignIn], Vector[Reconciled])]] = transactions.run(Derived.none) { core =>
       val decision = core.providerSignIn(identity, configured.fingerprint, request.previous.filter(Secrets.canonical), applications = hold.nonEmpty)
-      hold.fold(decision)(_.keepWhen(decision) {
+      (hold.fold(decision)(_.keepWhen(decision) {
         case Completed(ProviderSignIn.Waiting(_, true, false)) => true
         case _ => false
-      })
+      }), core.reconciled)
     }.map(Option(_)).catchAll((_: AccountAbort) => F.pure(None))
     limits.signup(request.clientAddress)(hold => unit(Some(hold))).flatMap(_.fold(_ => unit(None), F.pure(_)))
   }
-  private def outcome(request: SignInReturn, flow: Flow, provider: ProviderName, decision: Option[AccountOutcome[ProviderSignIn]]): SignInAnswer = {
+  /** The answer of a unit that decided, with the events of what it reconciled before the event of the sign-in. */
+  private def outcome(request: SignInReturn, flow: Flow, provider: ProviderName, decision: Option[(AccountOutcome[ProviderSignIn], Vector[Reconciled])]): SignInAnswer = {
+    val answered = signedIn(request, flow, provider, decision.map(_._1))
+    answered.copy(events = decision.toVector.flatMap(_._2).map(AccountEvent.superseded(_, request.clientAddress)) ++ answered.events)
+  }
+  private def signedIn(request: SignInReturn, flow: Flow, provider: ProviderName, decision: Option[AccountOutcome[ProviderSignIn]]): SignInAnswer = {
     def event(kind: AccountEventKind, target: Option[String], word: Option[String]): Vector[AccountEvent] =
       Vector(AccountEvent(kind, None, target, word, request.clientAddress, Some(provider.value)))
     def created(made: Boolean): Option[String] = Option.when(made)(Created)
@@ -137,10 +143,14 @@ final class SignInDispatcher[F[+_, +_]: Error2](limits: CredentialLimits[F], pro
       case (Some(_), None) => F.pure(failure(UnauthorizedCode, None, Vector.empty))
       case (Some(_), _) if request.body.nonEmpty => F.pure(failure(Invalid, None, Vector.empty))
       // An administrator is proven as the users list proves one: by its unit, under the configuration that unit reads.
-      case (Some(active), Some(session)) => transactions.run(Derived.none)(_.listUsers(session)).map {
-        case Completed(_) => ok(ImperativeAccountJson.signInMethods(active, provider => providers.held(provider.name, provider.fingerprint).map(_.descriptor)))
-        case Rejected(AccountRejection.RateLimited(wait), _) => rateLimited(wait)
-        case Rejected(reason, _) => failure(reason.code, None, Vector.empty)
+      // That unit reconciles as the list's does, and the reply carries its events, a refusal too.
+      case (Some(active), Some(session)) => transactions.run(Derived.none)(core => (core.listUsers(session), core.reconciled)).map { (proven, changed) =>
+        val reply = proven match {
+          case Completed(_) => ok(ImperativeAccountJson.signInMethods(active, provider => providers.held(provider.name, provider.fingerprint).map(_.descriptor)))
+          case Rejected(AccountRejection.RateLimited(wait), _) => rateLimited(wait)
+          case Rejected(reason, _) => failure(reason.code, None, Vector.empty)
+        }
+        reply.copy(events = changed.map(AccountEvent.superseded(_, request.clientAddress)))
       }.catchAll {
         case AccountFailure(code) => F.pure(failure(code, None, Vector.empty))
         case _: DerivationRequired => F.pure(unavailable)

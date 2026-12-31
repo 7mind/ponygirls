@@ -102,15 +102,24 @@ private[auth] object ImperativeAccountJson {
     settings.sso.flatMap(_.providers.find(_.name == identity.key.provider)).map(provider => Json.fromFields(
       Vector("provider" -> text(identity.key.provider.value)) ++ Option.when(provider.scope.isEmpty)("scope" -> text(identity.key.scope)) :+
         ("subject" -> text(identity.key.subject))))
-  /** What the users list says of an account's provider sign-in, where the list has it (`ListedAccount.signIn`). */
-  private def signIn(value: ListedAccount, settings: ImperativeSettings): Vector[(String, Json)] = value.signIn.toVector.flatMap(listed => Vector(
-    "identities" -> Json.fromValues(listed.identities.map(identity => Json.fromFields(Vector(
-      "provider" -> text(identity.key.provider.value), "scope" -> text(identity.key.scope), "subject" -> text(identity.key.subject),
-      "login" -> nullable(identity.login), "name" -> nullable(identity.name), "email" -> nullable(identity.email),
-      "checkedAt" -> identity.checkedAt.fold(Json.Null)(time), "outcome" -> nullable(identity.outcome.map(_.text)), "rule" -> nullable(identity.rule)) ++
-      declaration(identity, settings).map("declaration" -> _)))),
-    "standing" -> nullable(listed.standing.map(_.text)),
-    "credentials" -> nullable(value.imperative.map(details => if (details.ownCredentials) OwnCredentials else NoCredentials))))
+  /** What the users list says of an account's provider sign-in, where the list has it (`ListedAccount.signIn`). An
+    * identity of a superseded account has no `declaration` when configuration assigns it already. `superseded`
+    * (`by`: the declared user, `null` for an account that no identity signs in to), `namesake` and `deletable` are
+    * members exactly where they apply (`ListedSignIn`), and never `null`: the page refuses one that is. */
+  private def signIn(value: ListedAccount, settings: ImperativeSettings): Vector[(String, Json)] = value.signIn.toVector.flatMap { listed =>
+    def assigned(identity: ListedIdentity): Boolean = listed.superseded.nonEmpty && settings.sso.exists(_.declared.contains(identity.key))
+    Vector(
+      "identities" -> Json.fromValues(listed.identities.map(identity => Json.fromFields(Vector(
+        "provider" -> text(identity.key.provider.value), "scope" -> text(identity.key.scope), "subject" -> text(identity.key.subject),
+        "login" -> nullable(identity.login), "name" -> nullable(identity.name), "email" -> nullable(identity.email),
+        "checkedAt" -> identity.checkedAt.fold(Json.Null)(time), "outcome" -> nullable(identity.outcome.map(_.text)), "rule" -> nullable(identity.rule)) ++
+        declaration(identity, settings).filterNot(_ => assigned(identity)).map("declaration" -> _)))),
+      "standing" -> nullable(listed.standing.map(_.text)),
+      "credentials" -> nullable(value.imperative.map(details => if (details.ownCredentials) OwnCredentials else NoCredentials))) ++
+      listed.superseded.map(why => "superseded" -> Json.obj("by" -> nullable(why.by))) ++
+      listed.namesake.map(user => "namesake" -> text(user)) ++
+      listed.deletable.map(unused => "deletable" -> Json.fromBoolean(unused))
+  }
 
   def users(values: Vector[ListedAccount], settings: ImperativeSettings): Json = Json.obj("users" -> Json.arr(values.map { value =>
     val details = value.imperative

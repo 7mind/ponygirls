@@ -62,17 +62,26 @@ enum AccountEventKind(val text: String) {
   case SsoRefused extends AccountEventKind("account.sso.refused")
   /** A provider took the code and what it answered failed a check; `outcome`: the check, in lower case. */
   case SsoFailed extends AccountEventKind("account.sso.failed")
+  /** A reconciliation changed an account that nobody can sign in to: one whose identity configuration assigns to a
+    * declared user, or one that no identity signs in to. `outcome`: `deleted`, `disabled`, or `admin-revoked` for a
+    * disabled account that lost the administrator flag. Nobody acted: there is no `actor`. */
+  case SsoSuperseded extends AccountEventKind("account.sso.superseded")
+  /** An administrator deleted an account. */
+  case Deleted extends AccountEventKind("account.deleted")
 }
 /** An audit event; by construction it holds only the allowlisted fields, never a secret, e-mail, code or body.
   * `actor` and `target` are account ids, usernames or enrollment ids; `outcome` is a fixed word; `provider` is the
-  * configured name of the identity provider of a provider sign-in, and nothing a provider reported.
+  * configured name of the identity provider of a provider sign-in, and nothing a provider reported; `declared` is the
+  * id of the declared user that configuration assigns an identity to, in `account.sso.superseded` alone: a deleted
+  * account leaves no other record of the user it was superseded by. `clientAddress` is the client of the request in
+  * whose unit of work the event's action was taken, and `AccountEvent.Installation` for a unit that no request made.
   */
 final case class AccountEvent(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String],
-  clientAddress: String, provider: Option[String]) {
+  clientAddress: String, provider: Option[String], declared: Option[String]) {
   /** The fields to log, named as in the allowlist; absent ones are omitted. */
   def fields: Vector[(String, String)] = (Vector(AccountEvent.Event -> kind.text) ++ actor.map(AccountEvent.Actor -> _) ++
     target.map(AccountEvent.Target -> _) ++ outcome.map(AccountEvent.Outcome -> _) :+ (AccountEvent.ClientAddress -> clientAddress)) ++
-    provider.map(AccountEvent.Provider -> _)
+    provider.map(AccountEvent.Provider -> _) ++ declared.map(AccountEvent.Declared -> _)
 }
 object AccountEvent {
   val Event = "event"
@@ -81,10 +90,20 @@ object AccountEvent {
   val Outcome = "outcome"
   val ClientAddress = "clientAddress"
   val Provider = "provider"
-  val Allowlist: Vector[String] = Vector(Event, Actor, Target, Outcome, ClientAddress, Provider)
+  val Declared = "declared"
+  val Allowlist: Vector[String] = Vector(Event, Actor, Target, Outcome, ClientAddress, Provider, Declared)
+  /** The client of an event of a unit of work that no request made: a unit of an installation, at a start and at a
+    * reload. */
+  val Installation = "installation"
   /** An event that is not of a provider sign-in: the construction of before it. */
   def apply(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String], clientAddress: String): AccountEvent =
-    AccountEvent(kind, actor, target, outcome, clientAddress, None)
+    AccountEvent(kind, actor, target, outcome, clientAddress, None, None)
+  /** An event that names no declared user: the construction of before that field. */
+  def apply(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String], clientAddress: String,
+      provider: Option[String]): AccountEvent = AccountEvent(kind, actor, target, outcome, clientAddress, provider, None)
+  /** `account.sso.superseded` of an account that a reconciliation changed in a unit of work of `clientAddress`. */
+  private[auth] def superseded(changed: Reconciled, clientAddress: String): AccountEvent =
+    AccountEvent(AccountEventKind.SsoSuperseded, None, Some(changed.account), Some(changed.action.text), clientAddress, changed.provider.map(_.value), changed.declared)
 }
 
 /** The adapter writes `status`, `body` (with `Cache-Control: no-store`), the cookie effect and `Retry-After`,
@@ -135,6 +154,7 @@ enum AccountEndpoint(val method: String, val segments: Vector[String]) {
   case SetEnabled extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "users", AccountEndpoint.Username, "enabled"))
   case SetAdmin extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "users", AccountEndpoint.Username, "admin"))
   case IssueReset extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "users", AccountEndpoint.Username, "reset"))
+  case DeleteUser extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "users", AccountEndpoint.Username, "delete"))
   case ListEnrollments extends AccountEndpoint(AccountEndpoint.Get, Vector("admin", "enrollments"))
   case IssueInvitation extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "enrollments"))
   case RevokeEnrollment extends AccountEndpoint(AccountEndpoint.Post, Vector("admin", "enrollments", AccountEndpoint.Enrollment, "revoke"))
@@ -380,22 +400,29 @@ private[auth] final class ImperativeDispatcher[F[+_, +_]: Error2](limits: Creden
       }
       case E.ListUsers => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        signedInUnit(transactions, session)(_.listUsers(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.users(listed, active))))
+        signedInUnit(transactions, session)(core => (core.listUsers(session), core.reconciled)).map((listed, changed) =>
+          reconciling(request, changed, reply(request, listed, None, None, None)(users => ok(ImperativeAccountJson.users(users, active)))))
       }
-      case E.Approve => administered(request, transactions)(_.approve(_, id), AccountEventKind.Approved, Some(id))
+      case E.Approve => authenticated(request, mutation = true) { session =>
+        // The id of a declared user is no imperative username: bounded by the already bounded JSON body.
+        val distinctFrom = body(request.body, Set.empty, Set("distinctFrom")).optionalText("distinctFrom", AccountJson.maxBodyBytes)
+        signedInUnit(transactions, session)(core => (core.approve(session, id, distinctFrom), core.reconciled)).map((approved, changed) =>
+          reconciling(request, changed, administration(request, session, AccountEventKind.Approved, Some(id), distinctFrom.map(_ => Distinct))(approved)))
+      }
       case E.Reject => administered(request, transactions)(_.reject(_, id), AccountEventKind.ApplicationRejected, Some(id))
       case E.SetEnabled => authenticated(request, mutation = true) { session =>
         val enabled = body(request.body, Set("enabled"), Set.empty).flag("enabled")
         val kind = if (enabled) AccountEventKind.Enabled else AccountEventKind.Disabled
-        signedInUnit(transactions, session)(_.setEnabled(session, id, enabled)).map(administration(request, session, kind, Some(id)))
+        signedInUnit(transactions, session)(_.setEnabled(session, id, enabled)).map(administration(request, session, kind, Some(id), None))
       }
       case E.SetAdmin => authenticated(request, mutation = true) { session =>
         val fields = body(request.body, Set("admin", "currentPassword"), Set.empty)
         val (admin, current) = (fields.flag("admin"), fields.text("currentPassword", PasswordMaximumLength))
         val kind = if (admin) AccountEventKind.AdminGranted else AccountEventKind.AdminRevoked
         proven(declared, session)(hold => signedInUnit(transactions, session)(core => hold.keepWhen(core.setAdmin(session, id, admin, current))(proofFailed))
-          .map(administration(request, session, kind, Some(id))))
+          .map(administration(request, session, kind, Some(id), None)))
       }
+      case E.DeleteUser => administered(request, transactions)(_.delete(_, id), AccountEventKind.Deleted, Some(id))
       case E.IssueReset => authenticated(request, mutation = true) { session =>
         val current = body(request.body, Set("currentPassword"), Set.empty).text("currentPassword", PasswordMaximumLength)
         val actor = Some(session.userId)
@@ -467,14 +494,19 @@ private[auth] final class ImperativeDispatcher[F[+_, +_]: Error2](limits: Creden
     work: (ImperativeAccounts, AccountCredential) => AccountOutcome[Unit], kind: AccountEventKind, target: Option[String]): F[AccountProblem, AccountReply] =
     authenticated(request, mutation = true) { session =>
       body(request.body, Set.empty, Set.empty)
-      signedInUnit(transactions, session)(work(_, session)).map(administration(request, session, kind, target))
+      signedInUnit(transactions, session)(work(_, session)).map(administration(request, session, kind, target, None))
     }
-  private def administration(request: AccountRequest, session: AccountCredential, kind: AccountEventKind, target: Option[String])(
+  /** `word`: the outcome of the event of an action that was taken. */
+  private def administration(request: AccountRequest, session: AccountCredential, kind: AccountEventKind, target: Option[String], word: Option[String])(
     outcome: AccountOutcome[Unit]): AccountReply = {
     val actor = Some(session.userId)
     reply(request, outcome, actor, actor, target)(_ =>
-      AccountReply(Ok, ImperativeAccountJson.ok, CookieEffect.Keep, None, Vector(AccountEvent(kind, actor, target, None, request.clientAddress))))
+      AccountReply(Ok, ImperativeAccountJson.ok, CookieEffect.Keep, None, Vector(AccountEvent(kind, actor, target, word, request.clientAddress))))
   }
+  /** `reply` with the events of what its unit of work reconciled (`ImperativeAccounts.reconciled`), before its own: a
+    * refusal carries them as an answer does, since the unit committed either way. */
+  private def reconciling(request: AccountRequest, changed: Vector[Reconciled], reply: AccountReply): AccountReply =
+    reply.copy(events = changed.map(AccountEvent.superseded(_, request.clientAddress)) ++ reply.events)
   /** Fresh-proof operations: a declarative actor has no persistent password counter, so its proofs take a slot
     * of the in-memory window before the password is checked and keep it only when the proof failed (design
     * §4.6.3); an imperative actor's proofs count on its row.
@@ -516,6 +548,9 @@ object ImperativeAccountApi {
   private val RateLimitedCode = "rate-limited"
   private[auth] val RequiredOn = "on"
   private[auth] val RequiredOff = "off"
+  /** The outcome of `account.approved` for an approval that carried the administrator's confirmation that the
+    * applicant is another person than the declared user of the same name. */
+  private[auth] val Distinct = "distinct"
   /** `Retry-After` of a `503`, whose cause (saturation, a fault) gives no better estimate. */
   val UnavailableRetryAfterSeconds = 5L
   private val PathSeparator = "/"
