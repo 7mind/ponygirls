@@ -11,6 +11,24 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '@ponygirls/blabber-api/BaboonSharedRuntime.js';
+import { Ack } from '@ponygirls/blabber-api/blabber/api/Ack.js';
+import { AttachRequest } from '@ponygirls/blabber-api/blabber/api/AttachRequest.js';
+import { AttachResult } from '@ponygirls/blabber-api/blabber/api/AttachResult.js';
+import { Failure } from '@ponygirls/blabber-api/blabber/api/Failure.js';
+import { Identity } from '@ponygirls/blabber-api/blabber/api/Identity.js';
+import { PostRequest } from '@ponygirls/blabber-api/blabber/api/PostRequest.js';
+import { PostResult } from '@ponygirls/blabber-api/blabber/api/PostResult.js';
+import { PullRequest } from '@ponygirls/blabber-api/blabber/api/PullRequest.js';
+import { PullResult } from '@ponygirls/blabber-api/blabber/api/PullResult.js';
+import { RoomsResult } from '@ponygirls/blabber-api/blabber/api/RoomsResult.js';
+import { RosterRequest } from '@ponygirls/blabber-api/blabber/api/RosterRequest.js';
+import { RosterResult } from '@ponygirls/blabber-api/blabber/api/RosterResult.js';
+import { SearchCapabilities } from '@ponygirls/blabber-api/blabber/api/SearchCapabilities.js';
+import { SearchRequest } from '@ponygirls/blabber-api/blabber/api/SearchRequest.js';
+import { SearchResult } from '@ponygirls/blabber-api/blabber/api/SearchResult.js';
+import { decodeAccountResponse, encodeAccountRequest } from '../../../shared/account-web/account-ueba.js';
+import { decodeModelsResponse } from '../../../shared/models-web/models-ueba.js';
 
 const command = process.env.BLABBER_SERVER_COMMAND;
 const database = JSON.parse(process.env.BLABBER_NATIVE_DATABASE);
@@ -71,11 +89,41 @@ async function until(what, deadline, check) {
   }
 }
 const url = route => `http://127.0.0.1:${port}/api/${route}`;
+// Use generated projections for the fixture's plain records, never as the HTTP representation.
+const operations = {
+  'v1/health': [null, Ack], 'v1/whoami': [null, Identity], 'v1/rooms': [null, RoomsResult],
+  'v1/attach': [AttachRequest, AttachResult], 'v1/roster': [RosterRequest, RosterResult],
+  'v1/post': [PostRequest, PostResult], 'v1/pull': [PullRequest, PullResult],
+  'v1/capabilities': [null, SearchCapabilities], 'v1/search': [SearchRequest, SearchResult],
+};
+const encode = (type, record) => encodeUeba(type.binCodec(), type.jsonCodec().decode(BaboonCodecContext.Default, record));
+const decode = (type, bytes) => type.jsonCodec().encode(BaboonCodecContext.Default, decodeUeba(type.binCodec(), bytes));
+async function frame(contentType, stream) {
+  assert.equal(contentType, UEBA_MEDIA_TYPE);
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of stream) {
+    length += chunk.length;
+    assert.ok(length <= 1024 * 1024, 'oversize fixture response');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
+const bytesOf = response => frame(response.headers.get('content-type'), response.body);
 async function call(route, user, body) {
-  const headers = { 'x-blabber-version': Version, ...(user ? { authorization: `Bearer ${tokens[user]}` } : {}) };
-  const response = body === undefined ? await fetch(url(route), { headers })
-    : await fetch(url(route), { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { status: response.status, body: await response.json() };
+  const [input, output] = operations[route];
+  const headers = { accept: UEBA_MEDIA_TYPE, 'x-blabber-version': Version, ...(user ? { authorization: `Bearer ${tokens[user]}` } : {}) };
+  const response = input === null ? await fetch(url(route), { headers })
+    : await fetch(url(route), { method: 'POST', headers: { ...headers, 'content-type': UEBA_MEDIA_TYPE }, body: encode(input, body) });
+  return { status: response.status, body: decode(response.ok ? output : Failure, await bytesOf(response)) };
+}
+async function login(passwordText) {
+  const path = '/api/account/v1/login';
+  const response = await fetch(origin() + path, { method: 'POST', headers: { accept: UEBA_MEDIA_TYPE, 'content-type': UEBA_MEDIA_TYPE, origin: origin() },
+    body: encodeAccountRequest('POST', path, { login: 'alice', password: passwordText }) });
+  const body = await bytesOf(response);
+  decodeAccountResponse('POST', path, response.status, body);
+  return { status: response.status, body, cookie: response.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev=')) };
 }
 async function ok(route, user, body) {
   const response = await call(route, user, body);
@@ -185,21 +233,32 @@ describe('the native server', () => {
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
 
+  it('refuses old discovery and JSON attach before writing a room', async () => {
+    const old = await fetch(url('versions'), { headers: { accept: 'application/json' } });
+    const body = JSON.stringify(attach('legacy', 'old'));
+    const headers = { accept: UEBA_MEDIA_TYPE, authorization: `Bearer ${tokens.alice}` };
+    const legacy = await fetch(url('v1/attach'), { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body });
+    for (const [response, expected] of [[old, 406], [legacy, 415]]) {
+      assert.deepEqual([response.status, response.headers.get('cache-control'), (await response.arrayBuffer()).byteLength], [expected, 'no-store', 0]);
+    }
+    const disguised = await fetch(url('v1/attach'), { method: 'POST', headers: { ...headers, 'content-type': UEBA_MEDIA_TYPE }, body });
+    assert.deepEqual([disguised.status, decode(Failure, await bytesOf(disguised)).code], [400, 'invalid']);
+    assert.deepEqual((await ok('v1/rooms', 'alice')).rooms, []);
+  });
+
   // The live socket is for browser sessions: a bearer caller is refused before the upgrade.
   it('refuses the live socket to a bearer caller before the upgrade', async () => {
-    const answer = await new Promise((resolve, reject) => {
+    const response = await new Promise((resolve, reject) => {
       const request = http.request({ host: '127.0.0.1', port, path: '/api/v1/live', headers: {
         'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: origin(),
         connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } });
       request.once('upgrade', (_, socket) => { socket.destroy(); reject(new Error('the server switched protocols')); });
-      request.once('response', response => {
-        let text = '';
-        response.setEncoding('utf8').on('data', chunk => { text += chunk; }).once('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
-      });
+      request.once('response', resolve);
       request.once('error', reject);
       request.end();
     });
-    assert.deepEqual([answer.status, answer.body.code, answer.body.reason, answer.body.message === 'this operation needs a browser session'], [403, 'forbidden', null, true]);
+    const refusal = decode(Failure, await frame(response.headers['content-type'], response));
+    assert.deepEqual([response.statusCode, refusal.code, refusal.reason, refusal.message === 'this operation needs a browser session'], [403, 'forbidden', null, true]);
     const [event] = await logged('the refused upgrade is logged', 'live', 1);
     assert.deepEqual([event.status, event.userId ?? null], [403, null]);
   });
@@ -208,24 +267,20 @@ describe('the native server', () => {
   // the session is the administrator's; the person's token offered as the password is refused as a wrong password is;
   // a bearer token on the account plane is unauthorized.
   it('signs a person in with a password; the token as a password is refused like a wrong one; a bearer token is no account credential', async () => {
-    const login = async passwordText => {
-      const response = await fetch(`${origin()}/api/account/v1/login`, { method: 'POST',
-        headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify({ login: 'alice', password: passwordText }) });
-      return { status: response.status, body: await response.text(), cookie: response.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev=')) };
-    };
     const signed = await login(alicePassword);
     assert.equal(signed.status, 200);
     assert.ok(signed.cookie !== undefined && signed.cookie !== 'blabber-dev=', 'a session cookie');
-    const who = await fetch(url('v1/whoami'), { headers: { 'x-blabber-version': Version, cookie: signed.cookie, origin: origin() } });
-    const identity = await who.json();
+    const who = await fetch(url('v1/whoami'), { headers: { accept: UEBA_MEDIA_TYPE, 'x-blabber-version': Version, cookie: signed.cookie, origin: origin() } });
+    const identity = decode(Identity, await bytesOf(who));
     assert.deepEqual([who.status, identity.userId, identity.browser, identity.admin, identity.tokenId.startsWith('session-')], [200, 'alice', true, true, true]);
     const asToken = await login(tokens.alice);
     const wrong = await login(randomBytes(32).toString('hex'));
     // Compared without printing them: the bodies are equal, and the token as a password sets no cookie.
-    assert.deepEqual([asToken.status, asToken.body === wrong.body, asToken.cookie === undefined], [wrong.status, true, true]);
+    assert.deepEqual([asToken.status, asToken.body.equals(wrong.body), asToken.cookie === undefined], [wrong.status, true, true]);
     assert.equal(wrong.status, 401);
-    const bearer = await fetch(`${origin()}/api/account/v1`, { headers: { authorization: `Bearer ${tokens.alice}`, origin: origin() } });
+    const bearer = await fetch(`${origin()}/api/account/v1`, { headers: { accept: UEBA_MEDIA_TYPE, authorization: `Bearer ${tokens.alice}`, origin: origin() } });
     assert.equal(bearer.status, 401);
+    decodeAccountResponse('GET', '/api/account/v1', bearer.status, await bytesOf(bearer));
   });
 
   // The dashboard's Models view under native image: the shared plane behind the server's own admission, on a server
@@ -233,13 +288,13 @@ describe('the native server', () => {
   // and nothing else: no actor, no origin, no version. What a server with an endpoint records is the JVM suites'
   // subject (PostgresModelsMountSuite, PostgresMainSuite) and the integration driver's.
   it('under native image, answers the Models view to a browser session that sends no actor: no embedding configured, no index, an hour in which nothing was recorded, and nothing stored; a bearer token is forbidden and nobody unauthorized', async () => {
-    const signed = await fetch(`${origin()}/api/account/v1/login`, { method: 'POST',
-      headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify({ login: 'alice', password: alicePassword }) });
-    const cookie = signed.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev='));
+    const signed = await login(alicePassword);
+    const cookie = signed.cookie;
     assert.ok(signed.status === 200 && cookie !== undefined && cookie !== 'blabber-dev=', 'a session cookie');
     const view = async (resource, credential) => {
-      const response = await fetch(`${origin()}/api/models/v1${resource}`, { headers: { accept: 'application/json', ...credential } });
-      return { status: response.status, body: await response.json(), caching: response.headers.get('cache-control'),
+      const path = `/api/models/v1${resource}`;
+      const response = await fetch(origin() + path, { headers: { accept: UEBA_MEDIA_TYPE, ...credential } });
+      return { status: response.status, body: decodeModelsResponse(path, response.status, await bytesOf(response)), caching: response.headers.get('cache-control'),
         renewed: response.headers.getSetCookie().some(line => line.startsWith(`${cookie};`)) };
     };
     const summary = await view('', { cookie });
@@ -267,14 +322,14 @@ describe('the native server', () => {
     const attached = await ok('v1/attach', 'bob', attach('b1', 'reviewer'));
     const handle = attached.participant.handle;
     assert.equal(attached.participant.activity, 'Unknown');
-    const body = Buffer.from(JSON.stringify(pull('b1', attached.cursor, PullWaitMs)));
+    const body = encode(PullRequest, pull('b1', attached.cursor, PullWaitMs));
     const socket = net.connect(port, '127.0.0.1');
     await new Promise((resolve, reject) => socket.once('connect', resolve).once('error', reject));
     let answered = '';
     socket.on('data', chunk => { answered += chunk; });
     const sent = performance.now();
     socket.write(Buffer.concat([Buffer.from(`POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Blabber-Version: ${Version}\r\n`
-      + `Authorization: Bearer ${tokens.bob}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+      + `Authorization: Bearer ${tokens.bob}\r\nAccept: ${UEBA_MEDIA_TYPE}\r\nContent-Type: ${UEBA_MEDIA_TYPE}\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
     // The pull's first read records the activity it reports (Busy) and the time: the pull has read and found nothing.
     const read = await until('the pull has read', sent + PullWaitMs, async () => {
       const seen = await participant(handle);
@@ -367,7 +422,7 @@ describe('the native server', () => {
         [200, asset, 'application/javascript', 'public, max-age=31536000, immutable', tag]);
       assert.deepEqual(pageHeaders(bundle.headers), [csp, 'nosniff', 'DENY', 'no-referrer']);
       const missing = await fetch(`http://127.0.0.1:${pagePort}/missing.js`);
-      assert.deepEqual([missing.status, (await missing.json()).message], [404, 'no such file']);
+      assert.deepEqual([missing.status, decode(Failure, await bytesOf(missing)).message], [404, 'no such file']);
       assert.deepEqual(pageHeaders(missing.headers), [csp, 'nosniff', 'DENY', 'no-referrer']);
     } finally {
       if (pageServer.exitCode === null && pageServer.signalCode === null) pageServer.kill('SIGTERM');

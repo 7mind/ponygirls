@@ -10,6 +10,7 @@ import cats.syntax.all.*
 import org.http4s.websocket.WebSocketFrame
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.StorageFailureClass
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 
 /** The live hub and its sockets on the service, without a listener: the test is the socket's writer, taking one frame
@@ -56,17 +57,16 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
       gate.getAndSet(None).flatMap(_.traverse_(held => held.entered.complete(()) *> held.release.get)) *> world.chat.readableRooms(caller)
   }
 
-  private def text(frame: WebSocketFrame): String = frame match {
-    case WebSocketFrame.Text(value, true) => value
-    case other => fail("not a text frame: " + other)
+  import Routes.ping
+  private def decoded(frame: WebSocketFrame): api.LiveFrame = frame match {
+    case WebSocketFrame.Binary(data, true) => Ueba.decode(api.LiveFrame.codecUeba, data.toArray).fold(throw _, identity)
+    case other => fail("not a binary frame: " + other)
   }
-  /** The exact text of a `room` hint: no other member has a value. */
-  private def room(id: String, head: Int): String = s"""{"kind":"room","nonce":null,"clientTs":null,"serverTs":null,"room":"$id","head":$head}"""
-  private val rooms = """{"kind":"rooms","nonce":null,"clientTs":null,"serverTs":null,"room":null,"head":null}"""
-  private def texts(frames: Vector[WebSocketFrame]): Vector[String] = frames.map(text)
+  /** The exact shape of a `room` hint: no other member has a value. */
+  private def room(id: String, head: Int): api.LiveFrame = api.LiveFrame("room", None, None, None, Some(id), Some(head))
+  private val rooms = api.LiveFrame("rooms", None, None, None, None, None)
+  private def messages(frames: Vector[WebSocketFrame]): Vector[api.LiveFrame] = frames.map(decoded)
   private def closed(frames: Vector[WebSocketFrame]): Vector[Int] = frames.collect { case close: WebSocketFrame.Close => close.closeCode }
-  private def ping(room: Option[String]): WebSocketFrame =
-    WebSocketFrame.Text(Wire.encode(api.LiveFrame.codecJson, api.LiveFrame("ping", Some("n"), Some(1.0), None, room, None)).noSpaces)
 
   check("a commit reaches a member's socket as a room hint with the head; a socket of an account that was never a member gets nothing") { live => import live.*; for {
     _ <- world.join(AlicePerson)
@@ -75,7 +75,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     (alice, carol) <- (socket(AlicePerson), socket(CarolPerson)).tupled.allocated.map(_._1)
     _ <- world.post(Bob, "pi:b1", "for the room")
     first <- sent(alice)
-    _ = assertEquals(texts(first), Vector(room(MainRoom, 1)))
+    _ = assertEquals(messages(first), Vector(room(MainRoom, 1)))
     nothing <- sent(carol)
     _ = assertEquals(nothing, Vector.empty)
   } yield () }
@@ -87,10 +87,10 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     (alice, carol) <- (socket(AlicePerson), socket(CarolPerson)).tupled.allocated.map(_._1)
     _ <- world.post(Bob, "pi:b1", "between bob and carol", to = Vector("carol/worker"))
     direct <- (sent(alice), sent(carol)).tupled
-    _ = assertEquals((texts(direct._1), texts(direct._2)), (Vector(room(MainRoom, 1)), Vector(room(MainRoom, 1))))
+    _ = assertEquals((messages(direct._1), messages(direct._2)), (Vector(room(MainRoom, 1)), Vector(room(MainRoom, 1))))
     _ <- world.post(Bob, "pi:b1", "for the room")
     toRoom <- (sent(alice), sent(carol)).tupled
-    _ = assertEquals((texts(toRoom._1), texts(toRoom._2)), (Vector(room(MainRoom, 2)), Vector(room(MainRoom, 2))))
+    _ = assertEquals((messages(toRoom._1), messages(toRoom._2)), (Vector(room(MainRoom, 2)), Vector(room(MainRoom, 2))))
     read <- world.history(AlicePerson)
     _ = assertEquals(read.map(_.body), Vector("for the room"))
   } yield () }
@@ -103,10 +103,10 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.service.leave(AlicePerson, MainRoom)
     _ <- world.detachHandle(Root, "bob/reviewer")
     ended <- (sent(alice), sent(bob)).tupled
-    _ = assertEquals((texts(ended._1), texts(ended._2)), (Vector(room(MainRoom, 0)), Vector(room(MainRoom, 0))))
+    _ = assertEquals((messages(ended._1), messages(ended._2)), (Vector(room(MainRoom, 0)), Vector(room(MainRoom, 0))))
     _ <- world.post(Carol, "pi:c1", "after they left")
     after <- (sent(alice), sent(bob)).tupled
-    _ = assertEquals((texts(after._1), texts(after._2)), (Vector(room(MainRoom, 1)), Vector(room(MainRoom, 1))))
+    _ = assertEquals((messages(after._1), messages(after._2)), (Vector(room(MainRoom, 1)), Vector(room(MainRoom, 1))))
     reads <- (world.history(AlicePerson), world.history(BobPerson)).tupled
     _ = assertEquals((reads._1.map(_.body), reads._2.map(_.body)), (Vector("after they left"), Vector("after they left")))
   } yield () }
@@ -124,7 +124,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     expired <- world.service.sweep
     _ = assertEquals(expired.participants, 1)
     frames <- sent(alice)
-    _ = assertEquals(texts(frames), Vector(rooms))
+    _ = assertEquals(messages(frames), Vector(rooms))
     _ <- expectFault(world.history(AlicePerson), FaultCode.NotFound)
     _ <- world.post(Bob, "pi:b1", "after alice is gone")
     none <- sent(alice)
@@ -140,7 +140,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.pull(Bob, "pi:b1", after = 0)
     _ <- world.service.sweep
     frames <- sent(alice)
-    _ = assertEquals(texts(frames), Vector(rooms))
+    _ = assertEquals(messages(frames), Vector(rooms))
   } yield () }
 
   check("a room offered while readable and lost before the socket's first take yields rooms") { live => import live.*; for {
@@ -155,7 +155,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- offered
     _ <- world.service.sweep
     frames <- sent(alice)
-    _ = assertEquals(texts(frames), Vector(rooms))
+    _ = assertEquals(messages(frames), Vector(rooms))
   } yield () }
 
   check("access lost between two outgoing hints: the second is not sent, rooms is") { live => import live.*; for {
@@ -170,12 +170,12 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.post(Bob, "pi:b2", "in r2", room = "r2")
     _ <- offered
     first <- alice.take
-    _ = assertEquals(first.map(text), Some(room("r1", 1)))
+    _ = assertEquals(first.map(decoded), Some(room("r1", 1)))
     // The writer stalls; meanwhile retention removes Alice's participant in r2.
     _ <- world.service.sweep
     rest <- sent(alice)
-    _ = assertEquals(texts(rest).headOption, Some(rooms))
-    _ = assert(!texts(rest).exists(_.contains("\"r2\"")), texts(rest))
+    _ = assertEquals(messages(rest).headOption, Some(rooms))
+    _ = assert(!messages(rest).exists(_.room.contains("r2")), messages(rest))
   } yield () }
 
   check("a session ended between two outgoing hints: the close goes next, nothing after it") { live => import live.*; for {
@@ -188,7 +188,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.post(Bob, "pi:b2", "in r2", room = "r2")
     _ <- offered
     first <- alice.take
-    _ = assertEquals(first.map(text), Some(room("r1", 1)))
+    _ = assertEquals(first.map(decoded), Some(room("r1", 1)))
     _ <- hub.endSession(AlicePerson.credentialId)
     rest <- drain(alice)
     _ = assertEquals((closed(rest), rest.size), (Vector(LiveHub.SignedOut), 1))
@@ -207,10 +207,10 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
       _ = assertEquals(stalled._1, 2)
       taken <- (1 to many.size + 3).toVector.traverse(_ => (root.take, root.unsent).tupled)
       _ = taken.foreach { case (_, (frames, bytes)) => assert(frames <= 3 && bytes <= 400, (frames, bytes)) }
-      sentTexts = taken.flatMap(_._1).map(text)
-      _ = assertEquals(sentTexts.count(_.contains("\"kind\":\"pong\"")), 2)
-      _ = assertEquals(sentTexts.filter(_.contains("\"kind\":\"room\"")).toSet, many.map(room(_, 0)).toSet)
-      _ = assertEquals(sentTexts.count(_ == rooms), 1)
+      sent = taken.flatMap(_._1).map(decoded)
+      _ = assertEquals(sent.count(_.kind == "pong"), 2)
+      _ = assertEquals(sent.filter(_.kind == "room").toSet, many.map(room(_, 0)).toSet)
+      _ = assertEquals(sent.count(_ == rooms), 1)
       last <- root.take
       _ = assertEquals(last, None)
     } yield ()
@@ -221,22 +221,22 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     root <- socket(Root).allocated.map(_._1)
     _ <- world.post(Bob, "pi:b1", "seen by the administrator")
     first <- sent(root)
-    _ = assertEquals(texts(first), Vector(room(MainRoom, 1)))
+    _ = assertEquals(messages(first), Vector(room(MainRoom, 1)))
     _ <- world.post(Bob, "pi:b1", "pending while demoted")
     _ <- offered
     _ <- sessions.set(Root.credentialId, Some(Standing(administrator = false)))
     demoted <- sent(root)
-    _ = assertEquals(texts(demoted), Vector(rooms))
+    _ = assertEquals(messages(demoted), Vector(rooms))
     _ <- world.post(Bob, "pi:b1", "after the demotion")
     none <- sent(root)
     _ = assertEquals(none, Vector.empty)
     _ <- sessions.set(Root.credentialId, Some(Standing(administrator = true)))
     _ <- hub.accountChanged(Root.accountId)
     promoted <- sent(root)
-    _ = assertEquals(texts(promoted), Vector(rooms))
+    _ = assertEquals(messages(promoted), Vector(rooms))
     _ <- world.post(Bob, "pi:b1", "after the promotion")
     again <- sent(root)
-    _ = assertEquals(texts(again), Vector(room(MainRoom, 4)))
+    _ = assertEquals(messages(again), Vector(room(MainRoom, 4)))
   } yield () }
 
   check("a demotion while the room read is held: the read is discarded, rooms is sent and no hint for the room") { live => import live.*; for {
@@ -252,7 +252,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- sessions.set(Root.credentialId, Some(Standing(administrator = false)))
     _ <- held.release.complete(())
     frame <- taking.joinWithNever
-    _ = assertEquals(frame.map(text), Some(rooms))
+    _ = assertEquals(frame.map(decoded), Some(rooms))
     rest <- drain(root)
     _ = assertEquals(rest, Vector.empty)
   } yield () }
@@ -278,9 +278,9 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
           _ <- refuseNext.set(true)
           _ <- held.release.complete(())
           first <- taking.joinWithNever
-          _ = assertEquals(first, Some(LiveSocket.textFrame(api.LiveFrame("pong", Some("n"), Some(1.0), Some(Start.toEpochMilli.toDouble), None, None))))
+          _ = assertEquals(first.map(decoded), Some(api.LiveFrame("pong", Some("n"), Some(1.0), Some(Start.toEpochMilli.toDouble), None, None)))
           rest <- drain(alice)
-          _ = assertEquals(texts(rest), Vector(room(MainRoom, 1)))
+          _ = assertEquals(messages(rest), Vector(room(MainRoom, 1)))
         } yield ()
       }
     } yield ()
@@ -290,7 +290,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     root <- socket(Root).allocated.map(_._1)
     _ <- world.attach(Bob, "pi:b1", "reviewer", room = "fresh")
     frames <- sent(root)
-    _ = assertEquals(texts(frames), Vector(rooms, room("fresh", 0)))
+    _ = assertEquals(messages(frames), Vector(rooms, room("fresh", 0)))
   } yield () }
 
   check("an archived room: its members keep its hints as they keep its reads (R32); an account that is no member gets none") { live => import live.*; for {
@@ -300,7 +300,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     (alice, carol) <- (socket(AlicePerson), socket(CarolPerson)).tupled.allocated.map(_._1)
     _ <- world.archive(Root, archived = true)
     member <- sent(alice)
-    _ = assertEquals(texts(member), Vector(room(MainRoom, 1)))
+    _ = assertEquals(messages(member), Vector(room(MainRoom, 1)))
     none <- sent(carol)
     _ = assertEquals(none, Vector.empty)
     read <- world.history(AlicePerson)
@@ -312,10 +312,10 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     alice <- socket(AlicePerson).allocated.map(_._1)
     _ <- world.join(AlicePerson, room = "ops")
     frames <- sent(alice)
-    _ = assertEquals(texts(frames), Vector(rooms, room("ops", 0)))
+    _ = assertEquals(messages(frames), Vector(rooms, room("ops", 0)))
     _ <- world.attach(Alice, "pi:a1", "api", room = "builds")
     attached <- sent(alice)
-    _ = assertEquals(texts(attached), Vector(rooms, room("builds", 0)))
+    _ = assertEquals(messages(attached), Vector(rooms, room("builds", 0)))
   } yield () }
 
   check("a session that no longer authenticates while a hint is pending is closed with 4401 and sends no hint; so is an ended session") { live => import live.*; for {
@@ -339,7 +339,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     alice <- socket(AlicePerson).allocated.map(_._1)
     _ <- hub.accountChanged(AlicePerson.accountId)
     frames <- drain(alice)
-    _ = assertEquals(texts(frames), Vector(rooms))
+    _ = assertEquals(messages(frames), Vector(rooms))
   } yield () }
 
   check("sockets per session and per account are limited; a closed socket frees its place", limits = Fixtures.live.copy(socketsPerAccount = 3, socketsPerSession = 2)) { live =>
@@ -365,18 +365,29 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
 
   check("control frames beyond the bound of frames or of bytes close the socket with 1013", limits = Fixtures.live.copy(queuedFrames = 2, queuedBytes = 300)) { live =>
     import live.*
-    val big = WebSocketFrame.Text(Wire.encode(api.LiveFrame.codecJson, api.LiveFrame("ping", Some("n" * LiveSocket.MaxNonceChars), Some(1.0), None, None, None)).noSpaces)
+    val big = ping(None, "雪" * LiveSocket.MaxNonceChars)
     for {
       (byCount, byBytes) <- (socket(AlicePerson), socket(BobPerson)).tupled.allocated.map(_._1)
       _ <- List.fill(3)(byCount.receive(ping(None))).sequence
       counted <- drain(byCount)
       _ = assertEquals(closed(counted), Vector(LiveHub.TryLater))
-      // Two pongs of the longest nonce are within two frames and above 300 bytes.
+      // Two pongs of a three-byte-per-character nonce are within two frames and above 300 bytes.
       _ <- List.fill(2)(byBytes.receive(big)).sequence
       measured <- drain(byBytes)
       _ = assertEquals(closed(measured), Vector(LiveHub.TryLater))
     } yield ()
   }
+
+  check("a legacy text ping and a valid ping queued behind it never report presence") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    alice <- socket(AlicePerson).allocated.map(_._1)
+    _ <- alice.receive(WebSocketFrame.Text(s"""{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":"$MainRoom","head":null}"""))
+    _ <- alice.receive(ping(Some(MainRoom)))
+    seen <- presence("alice/human")
+    _ = assertEquals(seen, Presence.Away)
+    frames <- drain(alice)
+    _ = assertEquals((closed(frames), frames.size), (Vector(LiveHub.Unsupported), 1))
+  } yield () }
 
   check("without a socket a commit costs no database read") { live => import live.*; for {
     _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -399,10 +410,10 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     (alice, carol) <- (socket(AlicePerson), socket(CarolPerson)).tupled.allocated.map(_._1)
     _ <- world.post(Bob, "pi:b1", "offered to everybody")
     member <- sent(alice)
-    _ = assertEquals(texts(member), Vector(room(MainRoom, 1)))
+    _ = assertEquals(messages(member), Vector(room(MainRoom, 1)))
     // Carol was never a member: the room she was offered is refused, and her list is to be read again.
     refused <- sent(carol)
-    _ = assertEquals(texts(refused), Vector(rooms))
+    _ = assertEquals(messages(refused), Vector(rooms))
     logged <- lines.get
     _ = assert(logged.contains("blabber live dispatch failure error=IllegalStateException"), logged)
   } yield () }
@@ -440,7 +451,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
       _ = assertEquals(sight.participant.lastSeenAt, Some(Start))
       // The withdrawal is a change of the roster: the room's members are told.
       frames <- sent(alice)
-      _ = assert(texts(frames).contains(room(MainRoom, 2)), texts(frames))
+      _ = assert(messages(frames).contains(room(MainRoom, 2)), messages(frames))
       // A report after a withdrawal counts at once, whatever the refresh interval.
       _ <- alice.receive(ping(Some(MainRoom)))
       again <- presence("alice/human")

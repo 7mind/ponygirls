@@ -23,7 +23,7 @@ import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingChoice, IndexingPolicy, IndexingPreferenceSql, IndexingService, PasswordHasher, UnitsOpen}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{JdbcDatabase, JdbcPoolSizing, RuntimeFailure}
+import ponygirls.runtime.{JdbcDatabase, JdbcPoolSizing, RuntimeFailure, UebaHttp}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -145,7 +145,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
     index <- laid.opened
     clock = new TestClock(at)
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
-      AccountLayer.create(UnitsOpen.counted(index.storage.accounts), index.storage.declared, published, runtime, Policy, Http.json,
+      AccountLayer.create(UnitsOpen.counted(index.storage.accounts), index.storage.declared, published, runtime, Policy, UebaHttp.projected,
         Http.labelled, Http.BodyReadTimeout, log)
     }
     _ <- Resource.eval(accounts.install(Accounts.auth))

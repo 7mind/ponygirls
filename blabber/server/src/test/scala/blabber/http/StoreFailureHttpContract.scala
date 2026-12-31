@@ -62,7 +62,7 @@ abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite 
   private val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
   private val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
   private def history(routes: Routes): IO[Reply] =
-    routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, false))
+    routes.call("history", Accounts.Alice, api.HistoryRequest.codecUeba, api.HistoryRequest("deploy-sync", None, None, 10, false))
   /** What a refusal says: its status, code, message, reason and `Retry-After`. */
   private def refusal(reply: Reply): (Int, String, String, Option[String], Option[String]) =
     (reply.status, reply.failure.code, reply.failure.message, reply.failure.reason, reply.header("Retry-After"))
@@ -91,7 +91,7 @@ abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite 
       _ = assertEquals(again.status, 200, route)
     } yield () }
     // The refused post was not stored, and its request made again was: the room holds one message.
-    stored <- history(routes).map(_.as(api.HistoryResult.codecJson).messages.map(_.body))
+    stored <- history(routes).map(_.as(api.HistoryResult.codecUeba).messages.map(_.body))
     _ = assertEquals(stored, List("words"))
   } yield () }
 
@@ -117,14 +117,16 @@ abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite 
     failed <- routes.post(Accounts.Alice, "pi:a1", "words", requestId = "call-1")
     _ = assertEquals(refusal(failed), (503, "unavailable", "service unavailable", None, Some(Http.UnavailableRetryAfterSeconds.toString)))
     again <- routes.post(Accounts.Alice, "pi:a1", "words", requestId = "call-1")
-    posted = again.as(api.PostResult.codecJson)
+    posted = again.as(api.PostResult.codecUeba)
     _ = assertEquals((again.status, posted.seq, posted.replayed), (200, 1, true))
   } yield () }
 
-  private def ping(room: Option[String]): WebSocketFrame =
-    WebSocketFrame.Text(Wire.encode(api.LiveFrame.codecJson, api.LiveFrame("ping", Some("n"), Some(1.0), None, room, None)).noSpaces)
+  import Routes.ping
   private def drain(socket: LiveSocket): IO[Vector[WebSocketFrame]] = socket.take.flatMap(_.fold(IO.pure(Vector.empty[WebSocketFrame]))(frame => drain(socket).map(frame +: _)))
-  private def pongs(frames: Vector[WebSocketFrame]): Int = frames.count { case WebSocketFrame.Text(text, _) => text.contains("\"pong\""); case _ => false }
+  private def pongs(frames: Vector[WebSocketFrame]): Int = frames.count {
+    case WebSocketFrame.Binary(data, true) => ponygirls.wire.Ueba.decode(api.LiveFrame.codecUeba, data.toArray).exists(_.kind == "pong")
+    case _ => false
+  }
   private def closes(frames: Vector[WebSocketFrame]): Vector[Int] = frames.collect { case close: WebSocketFrame.Close => close.closeCode }
 
   test(s"a person's report that the store goes on refusing for another writer ends no socket and logs no failure: the ping is answered and the next ping records the report; another failure of the store closes the socket as an outage and logs its code [${world.label}]") {

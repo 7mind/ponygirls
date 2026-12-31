@@ -207,9 +207,9 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
         _ <- routes.attach(secret, "pi:i1", "issued", room = Room).map(ok("attach"))
         _ <- routes.post(secret, "pi:i1", "judged in the unit that stores it", room = Room).map(ok("post"))
         pulled <- routes.pull(secret, "pi:i1", after = 0, room = Room).map(ok("pull"))
-        _ = assertEquals(pulled.as(api.PullResult.codecJson).next, 1)
-        _ <- routes.browser("join", "bob", api.JoinRequest.codecJson, api.JoinRequest(Room, "", None)).map(ok("join"))
-        _ <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(Room, true)).map(ok("archive"))
+        _ = assertEquals(pulled.as(api.PullResult.codecUeba).next, 1)
+        _ <- routes.browser("join", "bob", api.JoinRequest.codecUeba, api.JoinRequest(Room, "", None)).map(ok("join"))
+        _ <- routes.browser("archive", "root", api.ArchiveRequest.codecUeba, api.ArchiveRequest(Room, true)).map(ok("archive"))
       } yield ()
     })
   }
@@ -232,7 +232,7 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
   // keep a release waiting too.
   test(s"sign-ups and chat requests at once, many times, wait for no unit of each other: every sign-up is answered by what chat data names, every chat request is served [${leg.label}]") {
     run(leg.backend.flatMap(Routes.create(Fixtures.limits, identity, Fixtures.live, _, told = true)).allocated.flatMap { (routes, release) =>
-      val history = routes.call("history", _: String, api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 10, false))
+      val history = routes.call("history", _: String, api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 10, false))
       /** Requests of one kind, one after the other, until the sign-ups are done: how many, and the statuses other than 200. */
       def requests(done: IO[Boolean], request: IO[Reply], count: Int, refused: Vector[Int]): IO[(Int, Vector[Int])] = done.flatMap {
         case true => IO.pure((count, refused))

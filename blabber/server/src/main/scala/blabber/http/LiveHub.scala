@@ -9,11 +9,10 @@ import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import distage.ModuleDef
 import fs2.Stream
-import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import org.http4s.websocket.WebSocketFrame
-import ponygirls.losslessjson.LosslessJson
 import ponygirls.runtime.{CheckedIO, CheckedModule}
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 import scodec.bits.ByteVector
 
@@ -277,11 +276,14 @@ final class LiveSocket private (
   }
 
   /** A frame from the browser, as it arrived (the listener joins no fragments). Its session is checked first; then only
-    * an unfragmented text frame of at most `frameBytes` holding a valid ping is accepted. A fragment closes the socket
-    * as too large at once, and anything else closes it too. */
+    * an unfragmented binary message of at most `frameBytes` holding a valid ping is accepted. Refuse a fragment
+    * immediately; once closing, no later ping may change presence. */
   def receive(frame: WebSocketFrame): IO[Unit] = checked("receive") {
     frame match {
-      case text: WebSocketFrame.Text => if (!text.last || text.length > limits.frameBytes) close(TooLarge) else ping(text.str)
+      case binary: WebSocketFrame.Binary =>
+        if (!binary.last || binary.length > limits.frameBytes) close(TooLarge)
+        else state.get.flatMap(s => IO.unlessA(ending(s))(ping(binary.data)))
+      case text: WebSocketFrame.Text if !text.last => close(TooLarge)
       case _: WebSocketFrame.Continuation => close(TooLarge)
       case WebSocketFrame.Pong(data) => update(s => if (s.awaiting.contains(data)) s.copy(awaiting = None) else s)
       // The listener answers a control ping, and answers a close itself; neither is the socket's to answer.
@@ -290,11 +292,11 @@ final class LiveSocket private (
       case _ => close(Unsupported)
     }
   }
-  private def ping(text: String): IO[Unit] = parsePing(text, limits.frameBytes) match {
+  private def ping(data: ByteVector): IO[Unit] = parsePing(data) match {
     case Some(ping) =>
       // A ping names the room a visible tab of the person shows, or none: the socket's report (ruling R31).
       report(this, ping.room) *>
-        time.now.flatMap(now => enqueue(textFrame(api.LiveFrame(Pong, Some(ping.nonce), Some(ping.clientTs), Some(now.toEpochMilli.toDouble), None, None))))
+        time.now.flatMap(now => enqueue(binaryFrame(api.LiveFrame(Pong, Some(ping.nonce), Some(ping.clientTs), Some(now.toEpochMilli.toDouble), None, None))))
     case None => close(Invalid)
   }
 
@@ -346,25 +348,14 @@ object LiveSocket {
   }
 
   private final case class Pinged(nonce: String, clientTs: Double, room: Option[String])
-  private val PingMembers = Vector("kind", "nonce", "clientTs", "serverTs", "room", "head")
-  /** A ping: exactly the members of [[api.LiveFrame]], each once; `clientTs` any JSON number whose value is finite. */
-  private def parsePing(text: String, maxBytes: Int): Option[Pinged] =
-    LosslessJson.parseUtf8(text.getBytes(StandardCharsets.UTF_8), LosslessJson.Limits(maxBytes, 1, maxBytes, LosslessJson.StandardLimits.maxExponentAbs))
-      .toOption.collect { case frame: LosslessJson.Obj if frame.fields.map(_._1).sorted == PingMembers.sorted => frame.fields.toMap }.flatMap { m =>
-        (m("kind"), m("nonce"), m("clientTs"), m("serverTs"), m("room"), m("head")) match {
-          case (kind: LosslessJson.Str, nonce: LosslessJson.Str, clientTs: LosslessJson.Number, LosslessJson.Null, room, LosslessJson.Null)
-              if kind.value == Ping && nonce.value.nonEmpty && Syntax.plainText(nonce.value, MaxNonceChars) && clientTs.lexeme.toDouble.isFinite =>
-            room match {
-              case LosslessJson.Null => Some(Pinged(nonce.value, clientTs.lexeme.toDouble, None))
-              case shown: LosslessJson.Str if shown.value.matches(Syntax.RoomId) => Some(Pinged(nonce.value, clientTs.lexeme.toDouble, Some(shown.value)))
-              case _ => None
-            }
-          case _ => None
-        }
-      }
-  def textFrame(frame: api.LiveFrame): WebSocketFrame = WebSocketFrame.Text(Wire.encode(api.LiveFrame.codecJson, frame).noSpaces)
-  private def roomFrame(room: String, head: Int): WebSocketFrame = textFrame(api.LiveFrame(Room, None, None, None, Some(room), Some(head)))
-  private val RoomsFrame: WebSocketFrame = textFrame(api.LiveFrame(Rooms, None, None, None, None, None))
+  private def parsePing(data: ByteVector): Option[Pinged] = Ueba.decode(api.LiveFrame.codecUeba, data.toArray).toOption.collect {
+    case api.LiveFrame(Ping, Some(nonce), Some(clientTs), None, room, None)
+        if nonce.nonEmpty && Syntax.plainText(nonce, MaxNonceChars) && clientTs.isFinite && room.forall(_.matches(Syntax.RoomId)) =>
+      Pinged(nonce, clientTs, room)
+  }
+  private def binaryFrame(frame: api.LiveFrame): WebSocketFrame = WebSocketFrame.Binary(ByteVector.view(Ueba.encode(api.LiveFrame.codecUeba, frame)))
+  private def roomFrame(room: String, head: Int): WebSocketFrame = binaryFrame(api.LiveFrame(Room, None, None, None, Some(room), Some(head)))
+  private val RoomsFrame: WebSocketFrame = binaryFrame(api.LiveFrame(Rooms, None, None, None, None, None))
 
   private[http] def create(id: Long, caller: Caller, access: LiveAccess[CheckedIO], standing: IO[Option[Standing]], report: (LiveSocket, Option[String]) => IO[Unit],
     limits: LiveLimits, timing: LiveTiming, time: TimeSource, log: String => IO[Unit]): IO[LiveSocket] = {

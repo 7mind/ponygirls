@@ -56,7 +56,7 @@ abstract class ProviderSignInContract(leg: StorageLeg) extends ChatSuite {
     .putHeaders(Header.Raw(CIString("Cookie"), cookie), Header.Raw(CIString("Origin"), Accounts.Origin)))
   private def session(routes: Routes, cookie: String): IO[Session] = whoami(routes, cookie).map { reply =>
     assertEquals(reply.status, 200, s"whoami: ${reply.code}")
-    val identity = reply.as(api.Identity.codecJson)
+    val identity = reply.as(api.Identity.codecUeba)
     Session(cookie, identity.actor, identity.tokenId)
   }
   /** The rooms of the account, asked as a tab of `session` asks: a read of the chat store, which judges its caller. */
@@ -68,15 +68,15 @@ abstract class ProviderSignInContract(leg: StorageLeg) extends ChatSuite {
       stan <- arrive(routes, "stan")
       _ = assertEquals(stan._1, Some("/#account-sso=ok&provider=people&user=stan"))
       held <- session(routes, stan._2.getOrElse(fail("an admitted sign-in set no session cookie")))
-      identity <- whoami(routes, held.cookie).map(_.as(api.Identity.codecJson))
+      identity <- whoami(routes, held.cookie).map(_.as(api.Identity.codecUeba))
       _ = assertEquals((identity.userId, identity.userType, identity.browser, identity.admin), ("stan", "human", true, false))
       _ <- routes.attach(Accounts.Ci, "pi:c1", "ci", room = Room).map(reply => assertEquals(reply.status, 200, s"attach: ${reply.code}"))
       // A write of the chat store, whose unit of work judges its caller again.
       joined <- routes.send(routes.asBrowser(routes.request(Method.POST, "/api/v1/join", None,
-        Some(Wire.encode(api.JoinRequest.codecJson, api.JoinRequest(Room, "", None)).noSpaces)), held))
+        Some(ponygirls.wire.Ueba.encode(api.JoinRequest.codecUeba, api.JoinRequest(Room, "", None)))), held))
       _ = assertEquals(joined.status, 200, s"join: ${joined.code}")
       listed <- rooms(routes, held)
-      _ = assertEquals(listed.as(api.RoomsResult.codecJson).rooms.map(entry => (entry.room.id, entry.joined)), List((Room, true)))
+      _ = assertEquals(listed.as(api.RoomsResult.codecUeba).rooms.map(entry => (entry.room.id, entry.joined)), List((Room, true)))
       gail <- arrive(routes, "gail")
       lee <- arrive(routes, "lee")
       _ = assertEquals((gail, lee), ((Some("/#account-sso=pending&provider=people&user=gail"), None), (Some("/#account-sso=refused&provider=people"), None)))

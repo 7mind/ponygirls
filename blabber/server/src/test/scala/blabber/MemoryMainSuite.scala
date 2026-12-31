@@ -1,6 +1,7 @@
 package blabber
 
-import blabber.http.Wire
+import blabber.support.ChatHttp
+import ponygirls.wire.Ueba
 import blabber.support.{ChatSuite, MainChild, ManifestServer}
 import io.circe.Json
 import java.net.URI
@@ -35,11 +36,9 @@ final class MemoryMainSuite extends munit.FunSuite {
     val memory = hosted.mapObject(_.remove("database").add("storage", Json.fromString("memory")).add("listenPort", Json.fromInt(port)))
     Files.writeString(dir.resolve("blabber.json"), change(memory).noSpaces).toString
   }
-  private def post(port: Int, operation: String, body: Json): (Int, Json) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(30))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+  private def post(port: Int, operation: String, body: Array[Byte]): (Int, Array[Byte]) = {
+    val answer = ChatHttp.post(client, port, token, operation, body, JavaDuration.ofSeconds(30))
+    answer.statusCode -> answer.body
   }
 
   test("a server on storage memory migrates and starts with no database, serves a posted message to a search by words, says it keeps no models' readings, and ends with exit 0 at SIGTERM") {
@@ -54,12 +53,12 @@ final class MemoryMainSuite extends munit.FunSuite {
     try {
       while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
       assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
-      assertEquals(post(port, "attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
+      assertEquals(post(port, "attach", Ueba.encode(api.AttachRequest.codecUeba, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
         "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
-      assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
-      val (status, answer) = post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", api.SearchMode.Lexical, Some(Room), None, None, false, false, 0, 10)))
+      assertEquals(post(port, "post", Ueba.encode(api.PostRequest.codecUeba, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
+      val (status, answer) = post(port, "search", Ueba.encode(api.SearchRequest.codecUeba, api.SearchRequest("harbour", api.SearchMode.Lexical, Some(Room), None, None, false, false, 0, 10)))
       assertEquals(status, 200)
-      assertEquals(Wire.decode(api.SearchResult.codecJson, answer).hits.map(_.message.body), List(Body))
+      assertEquals(ChatHttp.decode(api.SearchResult.codecUeba, answer).hits.map(_.message.body), List(Body))
       server.terminate()
       assertEquals(server.exited(left), Some(0))
       assertEquals(server.output.linesIterator.filterNot(_.startsWith("{")).toList, List("blabber: " + Main.ModelsViewAbsent, "blabber: ready"))
@@ -132,12 +131,12 @@ final class MemoryMainSuite extends munit.FunSuite {
       try {
         while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
         assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
-        assertEquals(post(port, "attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
+        assertEquals(post(port, "attach", Ueba.encode(api.AttachRequest.codecUeba, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
           "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
-        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
+        assertEquals(post(port, "post", Ueba.encode(api.PostRequest.codecUeba, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
         def found: (Int, List[String], Long) = {
-          val (status, answer) = post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", api.SearchMode.Semantic, Some(Room), None, None, false, false, 0, 10)))
-          if (status != 200) (status, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer); (200, result.hits.map(_.message.body), result.pending) }
+          val (status, answer) = post(port, "search", Ueba.encode(api.SearchRequest.codecUeba, api.SearchRequest("harbour", api.SearchMode.Semantic, Some(Room), None, None, false, false, 0, 10)))
+          if (status != 200) (status, Nil, 0L) else { val result = ChatHttp.decode(api.SearchResult.codecUeba, answer); (200, result.hits.map(_.message.body), result.pending) }
         }
         while (found != (200, List(Body), 0L) && System.nanoTime() < deadline) Thread.sleep(50)
         assertEquals(found, (200, List(Body), 0L))
