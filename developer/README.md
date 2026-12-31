@@ -15,11 +15,12 @@ Start a subset with `nix run .#ponygirls-dev -- :haystack :blabber`. For structu
 developer { haystack = 49110, manure = 49111, chronicle = 49112, blabber = 49113 }
 ```
 
-To check Haystack, set `credential` to the **path** reported for that service and send the token through standard input:
+To check Haystack, set `credential` to the **path** reported for that service. Request a binary reply, show the status and discard the body:
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$(<"$credential")" |
-  curl --fail --header @- http://127.0.0.1:48328/api/v1/whoami
+  curl --fail --header @- --header 'Accept: application/x-baboon-ueba' \
+    --output /dev/null --write-out '%{http_code}\n' http://127.0.0.1:48328/api/v1/whoami
 ```
 
 Use only synthetic data. The real API handlers use separate memory stores. Manure’s in-memory file, artifact and total limits are 64 MiB each. Embeddings use hashed word counts. Chronicle applies its 16 KiB per-input ceiling before dispatch, even if the simulator permits more. Its annotation and MCP test model return deterministic synthetic answers. This tests workflows, not model quality. Dashboards are not included. Production executables remain separate.

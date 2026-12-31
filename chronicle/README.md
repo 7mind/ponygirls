@@ -105,8 +105,9 @@ On demand, not part of full verification; run them when you change what they gua
   bound, and the tree's CLI reading every revision back:
   [`scripts/test-main-collector.sh`](scripts/test-main-collector.sh), whose header has the invocation; run it when
   the ingest path or its storage changes;
-- the rollback rehearsal against the release deployed before this one ("the previous release, this release, and
-  back"): on one owned database that release's server, then the tree's and, where the operator texts leave the way
+- the rollback rehearsal against the previous JSON release ("the previous release, this release, and
+  back"): use Node 24, pair each server with its matching CLI and check that cross-format calls fail. On one
+  owned database run that release's server, then the tree's and, where the operator texts leave the way
   back open, that release's again (refused first with the line that `docs/operations.md` gives, where a migration
   between the two says so, and started after the ways back that it gives for them), then the tree's once more. Two
   synthetic sessions are read back exactly; two tokens are accepted after the way back, and the one that the previous

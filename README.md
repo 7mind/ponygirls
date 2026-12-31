@@ -202,6 +202,11 @@ occupies around them (a start before PostgreSQL and during "starting up", restar
 fenced roles, an occupied port, connections per 1,000 transactions); its header has the invocation and the pass rules.
 Run it when service start-up, database connection handling or job recovery after database failures change.
 
+**Wire cutover.** Blabber, Chronicle, Haystack, Manure, Reins, Rites and Ontology now use
+compact Baboon UEBA for first-party structured traffic. Upgrade each service with its
+clients, workers and extensions. The domain version alone does not distinguish an old
+JSON peer. See [the transport and rollout guide](shared/baboon-runtime/README.md) before upgrading.
+
 Shared modules provide one compiled Baboon runtime, bounded JDBC transactions
 and credential reads, lossless JSON, model HTTP transport, and fenced
 PostgreSQL retrieval/publication. Domain authorization, document policies and
