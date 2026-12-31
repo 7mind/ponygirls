@@ -3,16 +3,18 @@
 Normative schema: [`../models/manure.baboon`](../models/manure.baboon).
 Pinned compiler: Baboon 0.0.202, SHA256
 `d0c1d10441d3e6d0adcf6967d720dfad8956ef627c26d4998b28d7c91f56830c`.
-One current contract only. No old REST dispatch, versioned codecs or cursor
-conversion. This is a coordinated server/owned-client replacement, **not** a
-production activation approval. The historical Python implementation remains
-source evidence until its replacement checks pass.
+One current contract only. All owned clients and the server must switch together:
+**UEBA replaces the previous JSON wire even though the domain version is unchanged.**
+There is no REST or JSON fallback and no cursor conversion. This transport change
+does not change stored artifacts, manifests, digests or client resume records.
+Pending uploads can continue with the new client. This is not deployment approval.
 
 ## Browser-account boundary
 
 [`account-auth.md`](account-auth.md) defines the independent `/api/account/v1`
-password/session/settings protocol; it is not another version of the Baboon
-artifact API. Browser sessions are durable, no-expiry and distinct from
+password/session/settings protocol. It uses its own [Baboon types](../../shared/account-wire/models/accounts.baboon)
+and compact UEBA messages, not the artifact command envelopes. Browser SSO callbacks
+remain navigations. Browser sessions are durable, no-expiry and distinct from
 configured/issued bearer API tokens. The generated `Login(token)` variant is
 retained in current codecs but rejected without a cookie; browser clients use
 account password login. New account mutations bind their displayed `user.actor`
@@ -24,14 +26,25 @@ revoking bearer tokens or requiring the account actor header.
 
 `GET /api/models/v1` and `GET /api/models/v1/history/<range>` are the shared answers of the dashboard's Models view
 (`shared/model-http/README.md`, "The answer"), for a browser session only; they are no part of this API. No command,
-result, error code or member of `Capabilities` was added for them. A refusal is the `ServerEnvelope` of this API with
-the nil request id, as for every management path that is no operation: `Unauthorized` for a bearer token and for no
+result, error code or member of `Capabilities` was added for them. These GETs return the shared
+[Models UEBA types](../../shared/models-wire/models/current.baboon). A refusal is the `Manure` branch of the shared
+`Failure` ADT; the browser projects it as a `ServerEnvelope` with the nil request id: `Unauthorized` for a bearer token and for no
 credential, `Forbidden` for an `Origin` that is not the management origin, `NotFound`, `BadEnvelope` for a query
 string, `Unavailable`. Details: [`../backend/README.md`](../backend/README.md), "The Models view".
 
 ## Transport
 
-* Management: `POST /api/current`, `Content-Type: application/json`.
+Send `Accept: application/x-baboon-ueba` for every structured reply, including
+Version, account and Models reads and raw chunk PUTs. For a structured body also
+send `Content-Type: application/x-baboon-ueba`. Use one media type, without
+parameters. A missing or wrong Accept gets **406**, a wrong or missing structured
+body type gets **415**. Both refusals have an empty body and `Cache-Control: no-store`
+and occur before command effects. Host, transport and security checks still apply.
+Successful structured replies and typed failures have that same UEBA Content-Type;
+clients must not interpret HTML, JSON or another media type as a service message.
+Byte downloads, HTML forms and native navigations are separate (see below).
+
+* Management: `POST /api/current`.
   Generated `ClientEnvelope {requestId: uid, apiVersion: "1.0.0", command: Command}`
   produces `ServerEnvelope {requestId: uid, result: Result}`. Echo the request ID;
   it is correlation, **not** write deduplication or an exactly-once guarantee.
@@ -47,16 +60,16 @@ string, `Unavailable`. Details: [`../backend/README.md`](../backend/README.md), 
   `ContentCommand` (Unlock, RedeemGrant, Logout, GetManifest, GetValues, PutValues). Return
   `ServerEnvelope`. Artifact identity comes exclusively from validated routing,
   never from a body field or an untrusted Host-derived absolute URL.
-* ADTs use the generator's one-key wrappers, e.g.
-  `{"Whoami":{}}`, `{"File":{"path":"a","size":"0","sha256":"..."}}`.
-  Enum values use generated case (`"Directory"`, `"External"`, `"Ready"`).
-  All `i64` values encode as decimal **strings**, including byte counts/ranges
-  and search totals. `i32` values are JSON integers. Options encode JSON null.
-  Never stringify generated TypeScript objects directly; use generated codecs.
-* Strict boundary validation precedes generated decoding: UTF-8, duplicate keys,
-  exact object keys, one ADT variant, enum membership, required fields, integer
-  bounds and canonical UUID correlation ID. Generated codecs alone are not a
-  hostile-input validator. Failure responses must not echo submitted fields.
+* Encode exactly one compact Baboon value. The route, direction and HTTP status
+  select the root type. Do not send outer type metadata, indexed records or an
+  extra length prefix. Use the generated codecs: field and ADT/enum declaration
+  order matter. In particular `i64` fields such as offsets and totals are signed
+  binary integers, not decimal strings. The JSON projections in the codec fixtures
+  are for local use only.
+* Enforce frame bounds and full consumption. Reject truncated or trailing bytes,
+  noncompact headers, malformed lengths, invalid UTF-8, flags or discriminators,
+  unexpected result types and mismatched request IDs. Domain limits and validation
+  still apply. Failure responses must not echo submitted fields.
 * Unknown/removed/future `apiVersion` returns `UnsupportedVersion` before a
   command can execute. Version/Capabilities are unauthenticated safe reads;
   Version returns current `1.0.0`, supported `["1.0.0"]`. There is no minimum
@@ -200,8 +213,9 @@ with search text; preserved retrieval phrase quotes count in the text budget.
 These are current routes, not retained legacy management APIs:
 
 * `PUT /api/current/artifacts/<id>/chunks?path=<urlencoded>&offset=<decimal>`:
-  raw `application/octet-stream`, `X-Chunk-Sha256`, bounded global chunk size;
-  success is the generated **ChunkReceipt** root JSON (not a Result variant).
+  raw `application/octet-stream` with `X-Chunk-Sha256`, the global chunk size bound
+  and UEBA Accept. Success is the generated **ChunkReceipt** UEBA root (not a
+  Result variant); a typed failure is a **ServerEnvelope** with the nil request ID.
 * `GET /api/current/artifacts/<id>/files/<encoded-segments>/content`:
   authorized/public eligible raw attachment download. `Range`/206/416,
   `Accept-Ranges`, `Content-Range` and streaming bounds unchanged.
@@ -228,8 +242,8 @@ These are current routes, not retained legacy management APIs:
   `/__manure/continue<next>`, and `GET /__manure/continue/<path>` answers
   303 to the path with a grant that holds and a 401 page without one
   (CONTRACT §7.3.2). These exist because cross-origin
-  browser navigation cannot submit application/json; they are not alternate
-  JSON management DTOs. Only `application/x-www-form-urlencoded` is admitted.
+  browser navigation cannot submit UEBA commands. They are not alternate
+  management DTOs. Only `application/x-www-form-urlencoded` is admitted.
 * No JSON `GET /__manure/manifest` alternate: use ContentCommand.GetManifest.
 * A request that has a header field named `Service-Worker`, whatever the field's
   value, is answered `403` with `Forbidden`: on every host, for every path and
@@ -336,28 +350,30 @@ place: an older strict client rejects the new field and must be upgraded.
 
 ## Build and rollout
 
-`BABOON=<pinned executable> manure/scripts/generate.sh` generates Scala 2.13
-and TypeScript, JSON only. Generated Scala root `Baboon*.scala` files are runtime
-source; the common build must compile one verified runtime and exclude these
-from per-domain modules. Never patch generated code. Python adapter is a strict
-current-contract bridge, not a Python server compatibility layer. CLI/MCP keep
-resume/cache/credential behavior and JSON-RPC 2025-11-25 framing; update transport
-together. Schema, data migration and projection-policy versions are independent.
-No activation, data deletion or credential rotation is authorized here.
+`BABOON=<pinned executable> manure/scripts/generate.sh` generates Scala and
+TypeScript codecs and the Python bridge. It applies the shared compact-only
+primitive guards; never hand-edit generated files. The common Scala build compiles
+one runtime rather than each domain's `Baboon*.scala` copies. Keep generated JSON
+codecs for local projections. CLI `--json`, MCP JSON-RPC 2025-11-25 framing,
+credentials and the on-disk cache retain their contracts. Schema, data migration
+and projection-policy versions are independent. No activation, data deletion or
+credential rotation is authorized here.
 
 ## Component verification (not release acceptance)
 
-The current Python bridge is generated by `scripts/generate-python.py` from the
-sole model; it emits closed dataclasses/enums/ADTs plus a strict stdlib codec.
-It has no HTTP server. The dashboard uses Baboon-generated TypeScript compiled
-to ES modules under `web/dashboard/current/` by `generate-web.sh` using the
-lockfile-pinned Chronicle dashboard compiler (7.0.2). The adjacent generated
-`current-schema.js` supplies hostile-input validation before codec decoding.
-`current-protocol.js` rejects duplicate JSON keys, mismatched correlation/result
-variants and unsafe numeric/enum/object shapes; no secret server message is
-shown. Existing DOM/race/access/password-clearing behavior is retained.
+`scripts/generate-python.py` emits the closed dataclasses, enums, ADTs and their
+binary layouts from the sole model. The stdlib runtime in `manure/_ueba.py` has no
+HTTP server. The dashboard uses Baboon-generated TypeScript compiled to ES modules
+under `web/dashboard/current/` by `scripts/generate-web.sh` with the lockfile-pinned
+Chronicle dashboard compiler. `tests/test_current_protocol.py` compares compact
+bytes and decoded values in both directions against those modules, using the
+shared model fixtures and additional boundary values. Run the target suite as
+described in the [README](../README.md); the native leg also exercises Python
+against the Scala service and checks that legacy requests cannot mutate uploads.
 
-Fresh component checks on 2026-11-03, base `e9fda183` plus this contract/client
+### Historical pre-UEBA checks
+
+Component checks on 2026-11-03, base `e9fda183` plus this contract/client
 slice: generator digest verified; regenerate Scala/TS/Python/schema + fixtures
 + compiled browser codecs and compare every generated file SHA256 unchanged;
 73 vectors (20 commands,48 results,4 content,1 raw chunk) round-trip in both

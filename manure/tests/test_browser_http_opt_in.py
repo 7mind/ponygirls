@@ -44,8 +44,8 @@ class HttpOptInBrowserCase(unittest.TestCase):
             {'op': 'waitForEval', 'fn': '() => document.title === "HTTP-PUBLIC"'},
             {'op': 'goto', 'url': fix.api_base + '/'},
             {'op': 'waitForText', 'selector': '#list-status', 'contains': 'loaded'},
-            {'op': 'eval', 'fn': 'async () => (await fetch("/api/current", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({requestId:"00000000-0000-4000-8000-000000000001",apiVersion:"1.0.0",command:{Logout:{}}})})).status'},
-            {'op': 'eval', 'fn': 'async () => (await fetch("/api/current", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({requestId:"00000000-0000-4000-8000-000000000001",apiVersion:"1.0.0",command:{Whoami:{}}})})).status'},
+            {'op': 'eval', 'fn': 'async () => (await fetch("/api/current", ' + bf.browser_post(bf.cp.Command_Logout()) + ')).status'},
+            {'op': 'eval', 'fn': 'async () => (await fetch("/api/current", ' + bf.browser_post(bf.cp.Command_Whoami()) + ')).status'},
         ], host_resolver_rules='MAP manure-http.test 127.0.0.1')
         self.assertTrue(all(x['ok'] for x in out), [x for x in out if not x['ok']])
         cookies = next(x['cookies'] for x in out if x['op'] == 'cookies')

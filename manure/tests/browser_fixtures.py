@@ -31,6 +31,7 @@ if REPO_MANURE_DIR not in sys.path:
     sys.path.insert(0, REPO_MANURE_DIR)
 
 from manure import current_protocol as cp
+from manure.client import MAX_TRANSPORT_BYTES
 from target_server import TargetServer
 
 BROWSER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser")
@@ -155,6 +156,33 @@ def run_steps(steps, *, timeout_s: int = 180, headed: bool = False,
 # can assert exact credential-routing behavior)
 # --------------------------------------------------------------------------
 
+def browser_post(command, *, credentials='same-origin'):
+    """JS RequestInit for a probe on a page that may not host the dashboard modules."""
+    envelope = cp.ContentEnvelope if isinstance(command, cp.ContentCommand) else cp.ClientEnvelope
+    body = cp.encode_ueba(envelope(uuid4(), cp.API_VERSION, command))
+    headers = {'Content-Type': cp.UEBA_MEDIA_TYPE, 'Accept': cp.UEBA_MEDIA_TYPE}
+    return ("{method:'POST',credentials:" + json.dumps(credentials) + ",headers:" + json.dumps(headers)
+            + ",body:new Uint8Array(" + json.dumps(list(body)) + ")}")
+
+
+def preflight_probes(artifact_id):
+    """The two otherwise-valid typed requests in the HTTP and TLS Origin tests."""
+    listing = cp.Command_ListArtifacts(cp.CatalogueQuery('', False, None, None, cp.CatalogueSort.CreatedAt,
+                                                        cp.SortDirection.Desc, 50, None, [], None, None))
+    grant = cp.Command_CreateGrant(artifact_id)
+    return ("await attempt('read', base + '/api/current', " + browser_post(listing, credentials='include') + ");"
+            "await attempt('grants', base + '/api/current', " + browser_post(grant, credentials='include') + ");")
+
+
+def shared_ueba(method, path, data, status=None):
+    """Use the shared generated account/models codecs without adding Node to the Python client."""
+    helper = os.path.join(REPO_MANURE_DIR, 'tests', 'shared-ueba.mjs')
+    args = ['node', helper, method, path]
+    if status is not None:
+        args.append(str(status))
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True, timeout=30).stdout
+
+
 class HttpResult:
     def __init__(self, status, headers, body):
         self.status = status
@@ -164,12 +192,15 @@ class HttpResult:
     def json(self):
         # Typed command helpers may expose an in-process fixture projection,
         # but body MUST remain the actual received bytes for leak assertions.
-        if hasattr(self, "current_local"):
-            return self.current_local
-        return json.loads(self.body.decode("utf-8"))
+        return self.current_local
+
+    def require_ueba(self):
+        if self.headers.get_all('Content-Type') != [cp.UEBA_MEDIA_TYPE] or len(self.body) > MAX_TRANSPORT_BYTES:
+            raise AssertionError('expected one bounded UEBA response')
+        return self.body
 
     def current_error_code(self):
-        envelope = cp.decode(cp.ServerEnvelope, cp.loads(self.body))
+        envelope = cp.decode_ueba(cp.ServerEnvelope, self.require_ueba())
         if not isinstance(envelope.result, cp.Result_Error):
             raise AssertionError("expected generated current failure envelope")
         return re.sub(r"(?<!^)(?=[A-Z])", "-", envelope.result.failure.code.value).lower()
@@ -206,9 +237,15 @@ class TestHttp:
                 headers=None, follow_redirects=False):
         data = None
         req_headers = dict(headers or {})
+        path = urllib.parse.urlsplit(url).path
+        account = (path == '/api/account/v1' or path.startswith('/api/account/v1/')) and not path.endswith('/callback')
+        if account or (method == 'PUT' and path.endswith('/chunks')):
+            req_headers.setdefault('Accept', cp.UEBA_MEDIA_TYPE)
         if isinstance(body, dict):
-            data = json.dumps(body).encode("utf-8")
-            req_headers.setdefault("Content-Type", "application/json")
+            if not account:
+                raise AssertionError('expected encoded request bytes')
+            data = shared_ueba(method, path, json.dumps(body).encode('utf-8'))
+            req_headers.setdefault('Content-Type', cp.UEBA_MEDIA_TYPE)
         elif isinstance(body, str):
             data = body.encode("utf-8")
         elif body is not None:
@@ -234,6 +271,8 @@ class TestHttp:
         except urllib.error.HTTPError as exc:
             raw = exc.read() if hasattr(exc, "read") else b""
             result = HttpResult(exc.code, exc.headers, raw)
+        if account:
+            result.current_local = json.loads(shared_ueba(method, path, result.require_ueba(), result.status))
         self._store_cookies(url, result.headers)
         return result
 
@@ -248,10 +287,12 @@ class TestHttp:
         if content and not any(k.lower()=="origin" for k in headers):
             parsed=urllib.parse.urlsplit(base)
             headers["Origin"]=parsed.scheme+"://"+parsed.netloc
-        response=self.request("POST",base+("/__manure/current" if content else "/api/current"),body=cp.dumps(envelope),
-            content_type="application/json",headers=headers)
-        parsed=cp.decode(cp.ServerEnvelope,cp.loads(response.body))
-        if parsed.requestId not in (request_id,UUID(int=0)):
+        headers['Accept'] = cp.UEBA_MEDIA_TYPE
+        response=self.request("POST",base+("/__manure/current" if content else "/api/current"),body=cp.encode_ueba(envelope),
+            content_type=cp.UEBA_MEDIA_TYPE,headers=headers)
+        parsed=cp.decode_ueba(cp.ServerEnvelope,response.require_ueba())
+        if parsed.requestId != request_id and not (
+                response.status >= 400 and isinstance(parsed.result, cp.Result_Error) and parsed.requestId == UUID(int=0)):
             raise AssertionError("current response correlation mismatch")
         result=parsed.result
         if isinstance(result,cp.Result_Error):
@@ -462,7 +503,7 @@ def upload_fixture(fix: ServerFixture, *, name: str, kind: str, visibility: str,
                 body=chunk,content_type="application/octet-stream",
                 headers={**auth,"X-Chunk-Sha256":hashlib.sha256(chunk).hexdigest()})
             assert put.status == 200, f"current chunk failed: {put.status}"
-            receipt=cp.decode(cp.ChunkReceipt,cp.loads(put.body))
+            receipt=cp.decode_ueba(cp.ChunkReceipt,put.require_ueba())
             assert receipt.path==path and receipt.offset==offset and receipt.length==len(chunk)
     pub=http.current(fix.api_base,cp.Command_FinishUpload(artifact_id),headers=auth)
     assert pub.status == 200, f"current finish failed: {pub.status}"

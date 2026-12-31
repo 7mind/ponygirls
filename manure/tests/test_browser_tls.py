@@ -195,7 +195,7 @@ class TlsSmokeCase(unittest.TestCase):
         (urlencoded, no preflight) then carry the cookie with the wrong Origin
         and the server must answer 403 with TARGETED state unchanged. Clean
         valid-login from the hostile origin is 403 with NO session in both.
-        JSON List/CreateGrant must fail preflight, not masquerade as a simple
+        UEBA List/CreateGrant must fail preflight, not masquerade as a simple
         mutator403 proof. Exact phase/Origin/CDP request+hop correlation retains
         legitimate bootstrap200 controls and rejects any attack200.
         Captures complete headers + statuses redacted; retains HTTP complements.
@@ -217,14 +217,7 @@ class TlsSmokeCase(unittest.TestCase):
             "}"
             "async function run() {"
             "  const base = '" + self.api + "';"
-            "  const vid = '" + vid + "';"
-            "  const envelope = command => JSON.stringify({requestId:crypto.randomUUID(),apiVersion:'1.0.0',command});"
-            "  await attempt('read', base + '/api/current',"
-            "    {method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},"
-            "     body:envelope({ListArtifacts:{query:{query:'',includeExpired:false,visibility:null,state:null,sort:'CreatedAt',direction:'Desc',limit:50,cursor:null}}})});"
-            "  await attempt('grants', base + '/api/current',"
-            "    {method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},"
-            "     body:envelope({CreateGrant:{artifactId:vid}})});"
+            + bf.preflight_probes(vid) +
             "  await attempt('logout', base + '/api/current/logout',"
             "    {method:'POST', credentials:'include',"
             "     headers:{'Content-Type':'application/x-www-form-urlencoded'},"
@@ -280,7 +273,7 @@ class TlsSmokeCase(unittest.TestCase):
             authenticated_posts = [q for q in current if q["method"] == "POST"
                                    and q.get("hasRequestExtraInfo")
                                    and set(q["cookieNames"]) & {SESSION}]
-            self.assertFalse(authenticated_posts, "authenticated JSON POST dispatched despite denied preflight")
+            self.assertFalse(authenticated_posts, "authenticated UEBA POST dispatched despite denied preflight")
             # Do NOT hide an unexpected attack200 because its Origin/command
             # metadata is absent. The phase was snapshotted at request start.
             attack_responses = [r for r in bf.responses_log(out)
@@ -391,7 +384,7 @@ class TlsSmokeCase(unittest.TestCase):
         self.assertEqual(atk["cookie"], "", atk)
         self.assertEqual(atk["storage"], "0,0", atk)
         bf.assert_no_secrets_in_request_urls(self, out, [token, val])
-        # JSON commands now preflight. They are blocked before credential
+        # UEBA commands require preflight. They are blocked before credential
         # dispatch; form Logout below still proves authenticated wrong-Origin
         # 403 in real Chromium with the planted None/Secure cookie.
         # The real public UI bootstrap shares /api/current with the attacks.

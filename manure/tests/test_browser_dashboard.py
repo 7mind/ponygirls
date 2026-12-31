@@ -163,7 +163,7 @@ class DashboardFlows:
 
     def test_b7_hostile_sibling_js_cannot_mutate_dashboard(self):
         """Uploaded sibling JS runs with the victim's cookies in the jar:
-        its JSON operations must fail preflight and stay unreadable. Simple
+        its UEBA operations must fail preflight and stay unreadable. Simple
         form POSTs dispatch; authenticated wrong-Origin forms must return403.
         Every response is joined to its exact request/phase, not a shared URL."""
         token = self.fix.identity.token
@@ -173,8 +173,8 @@ class DashboardFlows:
             visibility="internal", files={"note.txt": b"victim bytes"})
         vid = victim["artifact_id"]
         # R1: hostile JS uses OTHERWISE-VALID login credentials (stolen
-        # victim token, not random) and TARGETS the victim artifact via a
-        # JSON CreateGrant/List require preflight in the CURRENT protocol;
+        # victim token, not random) and TARGETS the victim artifact.
+        # UEBA CreateGrant/List require preflight in the CURRENT protocol;
         # they are NOT dispatched simple-form Origin proofs. Login/logout
         # forms still dispatch. Raw HTTP complements send otherwise-valid
         # typed mutations and cookie forms without CORS/SameSite shielding.
@@ -189,14 +189,7 @@ class DashboardFlows:
             "}"
             "async function run() {"
             "  const base = '" + self.api + "';"
-            "  const vid = '" + vid + "';"
-            "  const envelope = command => JSON.stringify({requestId:crypto.randomUUID(),apiVersion:'1.0.0',command});"
-            "  await attempt('read', base + '/api/current',"
-            "    {method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},"
-            "     body:envelope({ListArtifacts:{query:{query:'',includeExpired:false,visibility:null,state:null,sort:'CreatedAt',direction:'Desc',limit:50,cursor:null}}})});"
-            "  await attempt('grants', base + '/api/current',"
-            "    {method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},"
-            "     body:envelope({CreateGrant:{artifactId:vid}})});"
+            + bf.preflight_probes(vid) +
             "  await attempt('logout', base + '/api/current/logout',"
             "    {method:'POST', credentials:'include',"
             "     headers:{'Content-Type':'application/x-www-form-urlencoded'},"
@@ -252,7 +245,7 @@ class DashboardFlows:
             authenticated_posts = [q for q in current if q["method"] == "POST"
                                    and q.get("hasRequestExtraInfo")
                                    and set(q["cookieNames"]) & set(SESSION_NAMES)]
-            self.assertFalse(authenticated_posts, "authenticated JSON POST dispatched despite denied preflight")
+            self.assertFalse(authenticated_posts, "authenticated UEBA POST dispatched despite denied preflight")
             # Do NOT hide an unexpected attack200 because its Origin/command
             # metadata is absent. The phase was snapshotted at request start.
             attack_responses = [r for r in bf.responses_log(out)
@@ -373,7 +366,7 @@ class DashboardFlows:
                  and q["method"] == "POST" and "/api/current/" in q["url"]]
         self.assertTrue(any(q["url"].endswith("/api/current/logout") for q in posts),
                         posts)
-        # Typed application/json operations cannot be simple cross-origin
+        # Typed UEBA operations cannot be simple cross-origin
         # browser requests. Verify preflight rejection, not an invented 403
         # dispatch proof. Targeted authenticated CreateGrant/Delete 403 checks
         # below still execute over HTTP with the observed live cookie.
