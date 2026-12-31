@@ -219,7 +219,8 @@ object Main extends ProductionLauncher[Main]("chronicle",Set("serve","serve-stan
     * reported identity's binding watches its service (in production [[EmbeddingIdentity.Watch.production]]).
     *
     * The lines of the start, the ledger's decision among them, go to the service log once the server listens: a start
-    * that fails prints only its failure. The transitions of the binding (the service reports another manifest, cannot
+    * that fails prints only its failure, after the lines of the accounts that it had ended by then, which nothing else
+    * records ([[listen]]). The transitions of the binding (the service reports another manifest, cannot
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
     * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
@@ -347,9 +348,15 @@ object Main extends ProductionLauncher[Main]("chronicle",Set("serve","serve-stan
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] =
     listen(config,s,workersEnabled,startLines,IO.unit,_ => IO.unit)
 
-  /** The listener and its workers, without a process's failure reporter. Only the standalone process settles its
-    * pending diagnostics at bind; `listening` runs after the start has been logged, inside the listener's lifetime. */
+  /** The listener and its workers, without a process's failure reporter. Before anything is bound, in every mode
+    * that serves and on every store, the accounts that nobody can sign in to are ended (Http.reconcileAccounts): the
+    * archive's start has installed the declaration by then, and no request is accepted before. Each account so ended
+    * is a line of the service log at once, whatever becomes of the start afterwards; a reconciliation that fails
+    * fails the start in the stage `accounts`, and the next start ends what it left. Only the standalone process
+    * settles its pending diagnostics at bind; `listening` runs after the start has been logged, inside the listener's
+    * lifetime. */
   private[chronicle] def listen(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],settle: IO[Unit],listening: InetSocketAddress => IO[Unit]): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
+    _ <- s.http.reconcileAccounts(accounts)
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
     // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the

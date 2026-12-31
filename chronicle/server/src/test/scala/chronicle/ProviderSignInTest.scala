@@ -3,14 +3,22 @@ package chronicle
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
+import io.circe.Json
+import ponygirls.auth.{AccountEvent,AccountEventKind,ReconciledAction}
 import ponygirls.auth.boundary.{ProviderConfig,RuleConfig}
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** Provider sign-in over Chronicle's account units, on every store that has the accounts: what differs in Chronicle
   * from the shared account library's own cases (its contract suites hold the operation and the rows on the four
   * stores). The projection row of an account that a provider sign-in made, by which every route of the archive takes
   * its session; a projection row as a name that no new account takes; the projection row's gate on such an account's
-  * token. Through the sign-in dispatcher of a process's account plane (SignInFixtures.signIn), with the `dummy` kind
-  * of a mock world. The routes themselves, and a session's end, are ProviderSignInHttpTest's. */
+  * token; and a start under a configuration that assigns identities to declared users, which ends what those
+  * identities signed in to before (the accounts' part of a start, Auth.reconcile), and what it leaves of their
+  * projection rows. Through the sign-in dispatcher of a process's account plane (SignInFixtures.signIn), with the `dummy` kind
+  * of a mock world. The routes themselves, a session's end and the start as `Main` makes it are ProviderSignInHttpTest's. */
 abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import AccountFixtures.*
@@ -88,6 +96,104 @@ abstract class ProviderSignInContract(adapter: StoreAdapter) extends munit.FunSu
       assertEquals(SignInFixtures.outcome(SignInFixtures.signIn(auth,"acme","first")),"refused")
       dispatcher.setEnabled("a",administrator,"frank",true)
       assertEquals(auth.bearer(bearer).user,UserInfo("frank","frank",List(Scope.Read)))
+    }
+  }
+
+  // ---- a start under a configuration that assigns identities to declared users ----
+
+  /** The persons of these cases: each has an identity of the provider `corp` and a declared user of its name. */
+  private val persons=List("alice","bob","carol")
+  private def code(person: String): String = s"code-of-$person"
+  private def subject(person: String): String = s"subject-of-$person"
+  /** A process on a store, and the events that the writer of its start was given, in their order. */
+  private final class Started(val auth: Auth,val ended: Vector[AccountEvent])
+  /** A start of a process that declares `declared`, as `Main` makes one before it listens: the archive's start, then
+    * the accounts' part of it (Auth.reconcile) with a writer that keeps what it is given, where `Http` gives the
+    * writer of its line. The process's `Auth` is the one the routes judge by. */
+  private def started(s: ContractStore,declared: Config,registry: SignInProviders[CheckedIO],clock: java.time.Clock): Started = {
+    s.lifecycle.start(s.declaration(declared),_ => ())
+    val auth=Auth.over(s.accounts,s.mutations,declared,new JobBudget(JobLimits.production,clock),clock,PasswordHashes.Files,registry)
+    val written=new java.util.concurrent.ConcurrentLinkedQueue[AccountEvent]
+    AccountPlane.resource(auth).use(plane => auth.reconcile(plane.api,event => IO { written.add(event); () })).unsafeRunSync()
+    new Started(auth,written.asScala.toVector)
+  }
+  /** The event of an account that a start ended for the declared user `by`, whom configuration assigns its identity to. */
+  private def ended(account: String,action: ReconciledAction,by: String): AccountEvent =
+    AccountEvent(AccountEventKind.SsoSuperseded,None,Some(account),Some(action.text),AccountEvent.Installation,Some("corp"),Some(by))
+  /** A store as a process left it whose configuration declares the persons' users and assigns no identity, and sends
+    * everybody of `corp` to an administrator: alice applied, and `alice-2` waits; bob applied and was approved, and
+    * nobody signed in to `bob-2`; carol applied, was approved and signed in to `carol-2` at a later instant, and
+    * `used` is what she did with that session. `run` is given the store, the start of a process whose configuration
+    * assigns each identity to the declared user of its person's name, carol's session and what `used` answered. */
+  private def assigned[A](used: (ContractStore,Auth,String) => A)(run: (ContractStore,() => Started,String,A) => Unit): Unit =
+    adapter.store(Fixtures.config()) { s =>
+      SignInFixtures.providers.use { registry => IO.blocking {
+        val clock=new StoreClock(java.time.Instant.now())
+        val own=switchedOn(s.config)
+        def declaring(identities: String => Vector[UserIdentityConfig]): Config = SignInFixtures.withSignIn(
+          own.copy(users=own.users++persons.map(person => UserConfig(person,person,own.users.head.passwordHashFile,true,false,identities(person)))),
+          Vector(provider("corp",persons.map(person => SignInFixtures.person(code(person),subject(person),person))*)),Vector(everyone("corp","review")))
+        val before=started(s,declaring(_ => Vector.empty),registry,clock)
+        assertEquals(before.ended,Vector.empty,"a start without an assigned identity")
+        val applied=persons.map(person => SignInFixtures.signIn(before.auth,"corp",code(person)))
+        assertEquals(applied.map(answer => (SignInFixtures.outcome(answer),SignInFixtures.user(answer))),persons.map(person => ("pending",Some(s"$person-2"))))
+        val dispatcher=new Dispatcher(before.auth)
+        val administrator=dispatcher.signIn("a",password)
+        // Each name had to avoid a declared user's: the administrator confirms that the applicant is another person.
+        List("bob","carol").foreach { person =>
+          assertEquals(dispatcher.request("POST",s"/admin/users/$person-2/approve",Some(Json.obj("distinctFrom"->Json.fromString(person))),Some(administrator),Some("a")).status,200,person)
+        }
+        // Carol's second exchange with the provider is at another instant than her application.
+        clock.advance(1.minute)
+        val session=SignInFixtures.session(SignInFixtures.signIn(before.auth,"corp",code("carol")))
+        assertEquals(before.auth.browser(session).user.id,"carol-2")
+        val held=used(s,before.auth,session)
+        run(s,() => started(s,declaring(person => Vector(UserIdentityConfig("corp",None,subject(person)))),registry,clock),session,held)
+      }}.unsafeRunSync()
+    }
+
+  on(StorePart.Accounts)("a start under a configuration that assigns identities to declared users ends what those identities signed in to before, before any request: an application and an approved account that nobody signed in to are deleted, an account that was signed in to is disabled, and neither its session nor its token is taken; the writer is given the three events, and the users list has the third account alone, superseded") {
+    assigned { (s,auth,session) =>
+      val token=s.mint(auth,auth.browser(session),"agent",List(Scope.Read)).secret.get
+      assertEquals(auth.bearer(token).user.id,"carol-2")
+      token
+    } { (_,start,session,token) =>
+      val process=start()
+      val auth=process.auth
+      assertEquals(refusal(auth.browser(session)),sessionRefused,"the session of the account that was signed in to")
+      assertEquals(refusal(auth.bearer(token)),bearerRefused,"its token")
+      assertEquals(process.ended,Vector(ended("alice-2",ReconciledAction.Deleted,"alice"),ended("bob-2",ReconciledAction.Deleted,"bob"),ended("carol-2",ReconciledAction.Disabled,"carol")))
+      // The first request of an administrator: its list finds nothing left to end.
+      val dispatcher=new Dispatcher(auth)
+      val listed=dispatcher.request("GET","/admin/users",None,Some(dispatcher.signIn("a",password)),None)
+      assertEquals((listed.status,listed.events),(200,Vector.empty))
+      val imperative=listed.body.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("source").contains("imperative"))
+      assertEquals(imperative.map(user => (user.get[String]("id").toOption,user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption)),
+        Vector((Some("carol-2"),Some("disabled"),Some("carol"))))
+      // The identity signs in the declared user, and nothing else.
+      val declared=SignInFixtures.signIn(auth,"corp",code("carol"))
+      assertEquals((SignInFixtures.outcome(declared),SignInFixtures.user(declared)),("ok",Some("carol")))
+      assertEquals(auth.browser(SignInFixtures.session(declared)).user.id,"carol")
+    }
+  }
+  // Chronicle retains every name that was active (ChronicleSessions.retained): of an account that was active, only
+  // one that its identity's row shows nobody signed in to is deleted, whatever it holds.
+  on(StorePart.Accounts)("the projection row of an account that a start deleted and of one that it superseded is disabled and stays, its name retained, and the next start enables neither and ends nothing more; an approved account that nobody signed in to is deleted, and one that was signed in to is kept, disabled, also when it holds nothing any more, and no administrator deletes it") {
+    assigned((_,auth,session) => auth.logout(auth.browser(session))) { (s,start,_,_) =>
+      def rows: List[Option[Boolean]] = List("alice-2","bob-2","carol-2").map(account => s.queue.owners.get(account).map(_.enabled))
+      assertEquals(rows,List(None,Some(true),Some(true)),"before the start: an application has no projection row")
+      val process=start()
+      assertEquals(process.ended,Vector(ended("alice-2",ReconciledAction.Deleted,"alice"),ended("bob-2",ReconciledAction.Deleted,"bob"),ended("carol-2",ReconciledAction.Disabled,"carol")))
+      assertEquals(rows,List(None,Some(false),Some(false)))
+      assertEquals(s.accounts.write(unit => List("alice-2","bob-2","carol-2").map(unit.retained)),List(false,true,true))
+      // Nor does an administrator delete the account that was signed in to: its name is retained.
+      val dispatcher=new Dispatcher(process.auth)
+      val administrator=dispatcher.signIn("a",password)
+      val listed=dispatcher.request("GET","/admin/users",None,Some(administrator),None).body.hcursor.downField("users").values.toVector.flatten.map(_.hcursor)
+      assertEquals(listed.filter(_.get[String]("id").contains("carol-2")).map(_.get[Boolean]("deletable").toOption),Vector(Some(false)))
+      assertEquals(dispatcher.request("POST","/admin/users/carol-2/delete",Some(Json.obj()),Some(administrator),Some("a")).status,403)
+      assertEquals(start().ended,Vector.empty,"the next start")
+      assertEquals(rows,List(None,Some(false),Some(false)),"after the next start")
     }
   }
 }

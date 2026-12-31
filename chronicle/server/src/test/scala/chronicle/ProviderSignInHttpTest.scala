@@ -1,6 +1,6 @@
 package chronicle
 
-import cats.effect.{IO,Resource}
+import cats.effect.{Deferred,IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
@@ -22,8 +22,9 @@ import scala.concurrent.duration.*
 /** Provider sign-in through Chronicle's own routes and boundaries, on PostgreSQL, with the `dummy` kind of a mock
   * world in the place of the process's providers (SignInFixtures.providers): who reaches `start` and the callback, what
   * the callback answers and sets, that a session it made ends when the library says and is extended by nothing here,
-  * and that the routes are absent without the feature. The operation, the rules and the flow are the shared account
-  * library's and have their cases there. */
+  * that the routes are absent without the feature, and a start as `Main` makes it, which ends what the identities that
+  * its configuration assigns signed in to before it listens. The operation, the rules and the flow are the shared
+  * account library's and have their cases there. */
 class ProviderSignInHttpTest extends munit.FunSuite {
   import SignInFixtures.{everyone,person,provider}
   override val munitTimeout=90.seconds
@@ -66,6 +67,11 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     /** A whole provider sign-in of `code`: the callback's reply. */
     def signIn(name: String,code: String,returnTo: String = "/"): IO[Reply] = began(name,code,returnTo).flatMap((cookie,path) => callback(path,List(cookie)))
     def login(name: String): IO[Reply]=send(Method.POST,root+"/login",List("Host"->host,"Origin"->origin,"Content-Type"->"application/json"),s"""{"login":"$name","password":"synthetic"}""")
+    /** A write of the account plane by the session `cookie` of the account `actor`. */
+    def post(path: String,cookie: String,actor: String,body: String): IO[Reply] =
+      send(Method.POST,root+path,List("Host"->host,"Origin"->origin,"Content-Type"->"application/json","Cookie"->cookie,"X-Account-Actor"->ponygirls.auth.AccountJson.actor(actor)),body)
+    /** A read of the archive by a token: the limits of an upload, which a token with the scope Ingest is given. */
+    def limits(token: String): IO[Reply]=send(Method.GET,"/api/ingest/uploads",List("Host"->host,"Authorization"->s"Bearer $token"))
     def refresh(cookie: String): IO[Reply]=send(Method.POST,"/api/session/refresh",List("Host"->host,"Origin"->origin,"Cookie"->cookie))
     def end(cookie: String): IO[Option[java.sql.Timestamp]] = IO.blocking(services.database.transaction(c =>
       Sql.one(c,"SELECT expires_at FROM ponygirls_account_sessions WHERE digest=?",Wire.hash(cookie.stripPrefix(session+"=")))(row => Option(row.getTimestamp(1)))).flatten)
@@ -87,8 +93,38 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
     Sql.exec(c,"DELETE FROM ponygirls_account_identities")
   }
-  /** A server over PostgreSQL whose configuration is the fixture's with `configure` applied: `a` its administrator. */
-  private def fixture(configure: Config => Config): Resource[IO,Fixture] = for {
+  /** The graph of a process under `config`, with the registry of a mock world and a logger that keeps its lines. */
+  private def graph(config: Config,identity: EmbeddingIdentity,registry: SignInProviders[CheckedIO],client: Client[IO],lines: java.util.concurrent.ConcurrentLinkedQueue[String],clock: java.time.Clock): Module =
+    PostgresTestGraph.module.overriddenBy(new ModuleDef {
+      make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(identity); make[Client[IO]].fromValue(client)
+      make[logstage.IzLogger].fromValue(logger(lines))
+      make[SignInProviders[CheckedIO]].fromValue(registry)
+      make[java.time.Clock].fromValue(clock)
+    })
+  /** The process that serves the database of `f` next, under `config`, started as `Main` starts one: the archive's
+    * start, then what `Main` does before it listens and the listener (Main.listen), on a port of its own. `use` is
+    * given it once it listens, with the lines of its own log; a start that fails raises its failure instead. The
+    * process ends with `use`: the client it is asked by is closed first, so that its listener waits for no connection
+    * of the case. `between`: what a case does to the store once the archive's start has ended and before `Main` goes
+    * on. Its pool is a second one of this JVM beside the fixture's, which holds the one service pool a process has. */
+  private def restarted[A](f: Fixture,config: Config,clock: java.time.Clock,between: IO[Unit] = IO.unit)(use: Fixture => IO[A]): IO[A] = {
+    val lines=new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val served=config.copy(listenPort=0)
+    (for {
+      registry <- SignInFixtures.providers
+      runtimeClient <- EmberClientBuilder.default[IO].build
+      database <- Resource.make(IO.blocking(Fixtures.database(served,IndexProfileCatalog.current(served))))(pool => IO.blocking(pool.close()))
+      runtime <- PostgresTestGraph.produce[RuntimeServices](graph(served,ModelFixtures.declared(served,database),registry,runtimeClient,lines,clock)
+        .overriddenBy(new ModuleDef { make[Database].fromValue(database) })).toCats[IO]
+    } yield runtime).use { runtime => Deferred[IO,java.net.InetSocketAddress].flatMap { listening =>
+      val process=Main.start(runtime.lifecycle,runtime.declaration,_ => (),StoreUnits.Repeats.production) *> between *> Main.listen(served,runtime,false,Nil,IO.unit,listening.complete(_).void)
+      val asked=listening.get.flatMap(address => EmberClientBuilder.default[IO].build.use(client => use(f.copy(config=served,client=client,base=s"http://127.0.0.1:${address.getPort}",lines=lines))))
+      IO.race(process,asked).map(_.merge)
+    }}
+  }
+  /** A server over PostgreSQL whose configuration is the fixture's with `configure` applied: `a` its administrator.
+    * `clock`: the clock of its wiring, the system's unless a case moves its own. */
+  private def fixture(configure: Config => Config,clock: java.time.Clock = java.time.Clock.systemUTC()): Resource[IO,Fixture] = for {
     actual <- Resource.eval(IO {
       if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
       val config=Fixtures.config()
@@ -97,14 +133,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     registry <- SignInFixtures.providers
     lines=new java.util.concurrent.ConcurrentLinkedQueue[String]
     runtimeClient <- EmberClientBuilder.default[IO].build
-    services <- {
-      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
-        make[Config].fromValue(actual); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(actual)); make[Client[IO]].fromValue(runtimeClient)
-        make[logstage.IzLogger].fromValue(logger(lines))
-        make[SignInProviders[CheckedIO]].fromValue(registry)
-      })
-      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
-    }
+    services <- PostgresTestGraph.produce[PostgresTestServices](graph(actual,ModelFixtures.declared(actual),registry,runtimeClient,lines,clock)).toCats[IO]
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
       services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
@@ -279,5 +308,86 @@ class ProviderSignInHttpTest extends munit.FunSuite {
       _ <- IO(assertEquals((replies:+view).map(_.status),List.fill(3)(policy.status)))
     } yield () }
     (absent *> present *> off).unsafeRunSync()
+  }
+
+  test("a start as `Main` makes it, under a configuration that assigns identities to declared users, ends what those identities signed in to before it listens: the routes refuse the session and the token of an account that was signed in to, the log has a line for each account the start ended, with its target and the declared user, and the users list has that account alone, superseded") {
+    val persons=List("alice","bob","carol")
+    val clock=new StoreClock(java.time.Instant.now())
+    def identity(name: String): UserIdentityConfig = UserIdentityConfig("corp",None,s"subject-of-$name")
+    // Everybody of `corp` is sent to an administrator; each person has a declared user of its name, and no identity yet.
+    val before=signIn(Vector(provider("corp",persons.map(name => person(s"code-of-$name",s"subject-of-$name",name))*)),Vector(everyone("corp","review"))).andThen { config =>
+      config.copy(users=config.users++persons.map(name => UserConfig(name,name,config.users.head.passwordHashFile,true,false)))
+    }
+    fixture(before,clock).use { f =>
+      val assigning=f.config.copy(users=f.config.users.map(user => if(persons.contains(user.id)) user.copy(identities=Vector(identity(user.id))) else user))
+      // The users the case declared go with what was made for them when it ends: the projection row of an account that
+      // the start deleted has no account by which the fixture's own clearing would find it.
+      val own=f.config.copy(users=f.config.users.filterNot(user => persons.contains(user.id)))
+      (for {
+        applied <- persons.traverse(name => f.signIn("corp",s"code-of-$name"))
+        administrator <- f.login("a").map(_.cookie(f.session))
+        // Each name had to avoid a declared user's: the administrator confirms that the applicant is another person.
+        approved <- List("bob","carol").traverse(name => f.post(s"/admin/users/$name-2/approve",administrator,"a",s"""{"distinctFrom":"$name"}"""))
+        // Carol's second exchange with the provider is at another instant than her application.
+        _ <- IO(clock.advance(1.minute))
+        session <- f.signIn("corp","code-of-carol").map(_.cookie(f.session))
+        minted <- f.post("/tokens",session,"carol-2","""{"name":"agent","scopes":["Ingest"]}""")
+        token=minted.json.hcursor.get[String]("secret").toOption.get
+        taken <- (f.get(root,Some(session)),f.refresh(session),f.limits(token)).tupled
+        _ <- IO {
+          assertEquals(applied.map(_.all("Location")),persons.map(name => List(s"/#account-sso=pending&provider=corp&user=$name-2")))
+          assertEquals(approved.map(_.status),List(Status.Ok,Status.Ok))
+          assertEquals(List(taken._1,taken._2,taken._3).map(_.status),List.fill(3)(Status.Ok),"before the start the routes take the session and the token")
+        }
+        _ <- restarted(f,assigning,clock) { next => for {
+          // Before any request of an administrator.
+          refused <- (next.get(root,Some(session)),next.refresh(session),next.limits(token)).tupled
+          written <- IO(next.logged.filter(_.startsWith("account security")))
+          listed <- next.login("a").map(_.cookie(next.session)).flatMap(administrator => next.get(s"$root/admin/users",Some(administrator)))
+          _ <- IO {
+            assertEquals(List(refused._1,refused._2,refused._3).map(_.status),List.fill(3)(Status.Unauthorized))
+            assertEquals(written.size,3,written.toString)
+            List(("alice-2","deleted","alice"),("bob-2","deleted","bob"),("carol-2","disabled","carol")).zip(written).foreach { case ((target,outcome,declared),line) =>
+              assert(Set("event=account.sso.superseded",s"target=$target",s"outcome=$outcome",s"declared=$declared").subsetOf(line.split(' ').toSet),line)
+            }
+            val imperative=listed.json.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("source").contains("imperative"))
+            assertEquals(imperative.map(user => (user.get[String]("id").toOption,user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption)),
+              Vector((Some("carol-2"),Some("disabled"),Some("carol"))))
+          }
+        } yield () }
+      } yield ()).guarantee(IO.blocking(f.services.database.transaction(c => PostgresAdapter.unregistered(c,own))))
+    }.unsafeRunSync()
+  }
+
+  test("a start whose reconciliation fails does not listen and ends with that failure, in the stage of the accounts, and the account that it could not end is as it was") {
+    val clock=new StoreClock(java.time.Instant.now())
+    val before=signIn(Vector(provider("corp",person("code-of-bob","subject-of-bob","bob"))),Vector(everyone("corp","review"))).andThen { config =>
+      config.copy(users=config.users:+UserConfig("bob","bob",config.users.head.passwordHashFile,true,false))
+    }
+    fixture(before,clock).use { f =>
+      val assigning=f.config.copy(users=f.config.users.map(user => if(user.id=="bob") user.copy(identities=Vector(UserIdentityConfig("corp",None,"subject-of-bob"))) else user))
+      val own=f.config.copy(users=f.config.users.filterNot(_.id=="bob"))
+      def status: Option[String] = f.services.database.transaction(c => Sql.one(c,"SELECT status FROM ponygirls_imperative_users WHERE id='bob-2'")(_.getString(1)))
+      // The store loses the projection row of the account between the archive's start, which refuses a start without
+      // it, and the reconciliation: the unit that is to end the account cannot end what Chronicle keeps of it.
+      val lost=IO.blocking(f.services.database.transaction { c => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner='bob-2'"); Sql.exec(c,"DELETE FROM ch_users WHERE id='bob-2'"); () })
+      (for {
+        _ <- f.signIn("corp","code-of-bob")
+        administrator <- f.login("a").map(_.cookie(f.session))
+        approved <- f.post("/admin/users/bob-2/approve",administrator,"a","""{"distinctFrom":"bob"}""")
+        active <- IO.blocking(status)
+        listened <- IO.ref(false)
+        ended <- restarted(f,assigning,clock,lost)(_ => listened.set(true)).attempt
+        heard <- listened.get
+        left <- IO.blocking(status)
+        _ <- IO {
+          assertEquals((approved.status,active),(Status.Ok,Some("active")))
+          val (stage,_,cause)=ponygirls.runtime.StartFailure.unstage(ended.swap.toOption.getOrElse(fail("the start was to fail")))
+          assertEquals((stage,cause),("accounts",ponygirls.auth.AccountFailure("unavailable")))
+          assert(!heard,"the process listened")
+          assertEquals(left,Some("active"))
+        }
+      } yield ()).guarantee(IO.blocking(f.services.database.transaction(c => PostgresAdapter.unregistered(c,own))))
+    }.unsafeRunSync()
   }
 }

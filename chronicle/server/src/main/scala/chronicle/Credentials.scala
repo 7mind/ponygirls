@@ -9,7 +9,9 @@ import ponygirls.runtime.CheckedIO
 /** Chronicle's sessions for the shared imperative-account core in one unit ([[AccountUnit]]): Chronicle's part of each
   * call, and the library's own sessions of the unit (`AccountStore.sessions`), to which the call passes on. The
   * projection of the directory holds a row for every imperative account that has been active, and every row of it,
-  * configured, disabled or removed from configuration, is a retained identity that no new account may take.
+  * configured, disabled or removed from configuration, is a retained identity that no new account may take. An
+  * account that the core deletes keeps its row too: the core tells it disabled first (`updated`), and no row is
+  * ever deleted, as none is of a declared user that left the configuration.
   * `directory` reads the merged directory in the unit; it is read again on every call, because an operation changes
   * it within its unit. With `holdActor` (the indexing dispatcher's units) the actor's session and its user's row are
   * held until the unit ends.

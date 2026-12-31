@@ -6,7 +6,7 @@ import java.nio.file.Path
 import cats.effect.{IO,Resource}
 import distage.ModuleDef
 import ponygirls.runtime.CheckedIO
-import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountEvent,AccountSession,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
 import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,SignInApi,TokenIds}
 import ponygirls.auth.boundary.{DigestReader,KeyFilePolicy,SignInSettings}
 import ponygirls.auth.sso.{SignInProviderRegistry,SignInProviders}
@@ -236,6 +236,18 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
   def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] =
     api.login(attempt,access.settings,access.declared,imperative(access),configuredFallback,request)
+  /** The accounts' part of a start, once the archive's start has installed the declaration and before the process
+    * accepts a request: the whole reconciliation of the accounts that nobody can sign in to
+    * (`ImperativeAccountApi.reconcile`), in units of the imperative core under this process's settings, until one
+    * leaves nothing to change. An account whose identity configuration now assigns to a declared user, or that no
+    * identity signs in to, is ended there. An application is deleted. Of an account that was active the sessions go
+    * and the projection row is disabled, so that its tokens are refused; that row stays, also where the account
+    * itself is deleted ([[ChronicleSessions]]). `write` is the writer of the process's account events
+    * (Http.reconcileAccounts): it is given the events of each unit once that unit has ended, and nothing else records
+    * them. A unit or a writer that fails fails the call. While the imperative accounts are off there is nothing to
+    * do: they are suspended, and none can act. */
+  def reconcile(api: ImperativeAccountApi,write: AccountEvent => IO[Unit]): IO[Unit] =
+    accounts.fold(IO.unit)(access => api.reconcile(Some(access.settings),imperative(access),write))
   /** `attempt` is used first. A sign-in that used up its derivations is `unavailable`, which the account route answers
     * `503` with `Retry-After`, as it answers a full credential gate. */
   def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {

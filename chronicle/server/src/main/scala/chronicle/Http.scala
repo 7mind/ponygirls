@@ -189,6 +189,9 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       .rethrow.map(signInResponse(rejected("rate-limited","too many login attempts")))
   }
   def accountPlane: Resource[IO,AccountPlane] = AccountPlane.resource(auth)
+  /** The accounts' part of a start (Auth.reconcile), which `Main` makes before it listens: each account it ends is a
+    * line of `audit`, as an event of a reply is, written once the unit that ended it has ended. */
+  def reconcileAccounts(plane: AccountPlane): IO[Unit] = auth.reconcile(plane.api,event => IO(audit(event)))
   private def relativeAccountPath(r: Request[IO]): Option[String] =
     Some(r.uri.path.renderString).filter(_.startsWith(Http.accountPrefix+"/")).map(_.stripPrefix(Http.accountPrefix))
   def routes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = {
