@@ -51,10 +51,13 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   /** Check negotiation before admitting an operation, including one with no request DTO. */
   private def structured(r: Request[IO],body: Boolean = false,profile: Boolean = false)(io: => IO[Response[IO]]): IO[Response[IO]] = {
     if(!UebaHttp.accepts(r)) IO.pure(UebaHttp.notAcceptable)
-    else if(body && !UebaHttp.hasBodyType(r) || !body && r.method==Method.POST && header(r,"Content-Type").nonEmpty) IO.pure(UebaHttp.unsupportedMediaType)
+    else if((body && !UebaHttp.hasBodyType(r)) || (!body && r.method==Method.POST && header(r,"Content-Type").nonEmpty)) IO.pure(UebaHttp.unsupportedMediaType)
     else if(profile) handleBrowser(io,shared=false)
     else handle(io)
   }
+  /** No request DTO exists for an unknown route. Keep its typed 404 for an opted-in caller. */
+  private def missing(r: Request[IO],detail: String): IO[Response[IO]] =
+    IO(if(UebaHttp.accepts(r)) failure(DomainError("not-found",detail)) else UebaHttp.notAcceptable)
   private def browserBoundary(r: Request[IO],mutating: Boolean): Unit = {
     noUrlSecrets(r)
     def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
@@ -375,7 +378,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     }
     // Every other request under the upload API is answered with a Failure body, so that clients never mistake it for a
     // server without the API.
-    case r if r.uri.path.renderString=="/api/ingest/uploads" || r.uri.path.renderString.startsWith("/api/ingest/uploads/") => structured(r)(IO.raiseError[Response[IO]](DomainError("not-found","no such upload endpoint")))
+    case r if r.uri.path.renderString=="/api/ingest/uploads" || r.uri.path.renderString.startsWith("/api/ingest/uploads/") => missing(r,"no such upload endpoint")
     case r @ GET -> Root / "api" / "raw" / session => rawManifest(r,session,None)
     case r @ GET -> Root / "api" / "raw" / session / revision => rawManifest(r,session,Some(revision))
     case r @ GET -> Root / "api" / "raw" / session / revision / file => rawAnswer(handle {
@@ -389,7 +392,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }
     })
     // As under the upload API: a Failure body on every path, so that clients never mistake it for a server without the API.
-    case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => structured(r)(IO.raiseError[Response[IO]](DomainError("not-found","no such raw endpoint")))
+    case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => missing(r,"no such raw endpoint")
     case r @ POST -> Root / "api" / "collector" / "progress" => structured(r,body=true) {
       ingestBearer(r).flatMap { i =>
         boundedBytes(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap { bytes =>
@@ -399,7 +402,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     }
     case r @ POST -> Root / "api" / "jobs" / "v1" => structured(r,body=true)(jobOperation(r))
     // As under the upload API: a Failure body on every path, so that clients never mistake it for a server without the API.
-    case r if r.uri.path.renderString==Http.jobsPath || r.uri.path.renderString.startsWith(Http.jobsPath+"/") => structured(r)(IO.raiseError[Response[IO]](DomainError("not-found","no such job operations endpoint")))
+    case r if r.uri.path.renderString==Http.jobsPath || r.uri.path.renderString.startsWith(Http.jobsPath+"/") => missing(r,"no such job operations endpoint")
     case r @ GET -> Root / "api" / "ws" => handle {
       IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> socket(r,ws)
     }
@@ -583,29 +586,29 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         case None => protocol.decodeOffer(bytes.toArray)
         case Some(selected) => (protocol.decodeClient(selected,bytes.toArray),false)
       }).toEither match {
-            case Left(_) => error(new UUID(0,0),DomainError("protocol-error","invalid frame"))
-            case Right((envelope,offered)) =>
-              (IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
-                negotiated.get.flatMap { ready =>
-                  if(ready.isEmpty && !envelope.operation.isInstanceOf[Operation.Hello]) IO.raiseError(DomainError("protocol-error","Hello required"))
-                  else envelope.operation match {
-                    case Operation.Pong(nonce) => heartbeat.get.flatMap {
-                      case Some((id,expected,_)) if nonce==expected && id==envelope.requestId => heartbeat.set(None)
-                      case _ => IO.raiseError(DomainError("protocol-error","unexpected Pong"))
-                    }
-                    case Operation.Hello(versions) =>
-                      Check(ready.isEmpty,"protocol-error","Hello already negotiated")
-                      val selected=Wire.negotiate(versions)
-                      // Only the first Hello of a socket can ask; the answer is the ordinary, authority-bound reply of the same request.
-                      rpc.ordinary(identity,envelope,selected).map(result => if(offered) Http.withArchiveReader(result,config.search) else result).flatMap(result => negotiated.set(Some(selected)) *> enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
-                    case _: Operation.Ping => rpc.ordinary(identity,envelope,ready.get).flatMap(result => enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
-                    case operation =>
-                      val selected=if(rpc.isControl(operation)) controlQueue else operations
-                      // Refused, the operation ends here: recorded, then answered below as before.
-                      selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else recorded(identity,envelope,IO.raiseError(DomainError("unavailable","socket operation queue is full"))).void)
-                  }
+        case Left(_) => error(new UUID(0,0),DomainError("protocol-error","invalid frame"))
+        case Right((envelope,offered)) =>
+          IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
+            def reply(result: Result) = enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity)))
+            if(version.isEmpty && !envelope.operation.isInstanceOf[Operation.Hello]) IO.raiseError(DomainError("protocol-error","Hello required"))
+            else envelope.operation match {
+              case Operation.Pong(nonce) => heartbeat.get.flatMap {
+                case Some((id,expected,_)) if nonce==expected && id==envelope.requestId => heartbeat.set(None)
+                case _ => IO.raiseError(DomainError("protocol-error","unexpected Pong"))
+              }
+              case Operation.Hello(versions) =>
+                Check(version.isEmpty,"protocol-error","Hello already negotiated")
+                val selected=Wire.negotiate(versions)
+                rpc.ordinary(identity,envelope,selected).flatMap { result =>
+                  negotiated.set(Some(selected)) *> reply(if(offered) Http.withArchiveReader(result,config.search) else result)
                 }
-              }).handleErrorWith { case d: DomainError => error(envelope.requestId,d); case _ => error(envelope.requestId,DomainError("unavailable","operation failed")) }
+              case _: Operation.Ping => rpc.ordinary(identity,envelope,version.get).flatMap(reply)
+              case operation =>
+                val selected=if(rpc.isControl(operation)) controlQueue else operations
+                // Refused, the operation ends here: recorded, then answered below as before.
+                selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else recorded(identity,envelope,IO.raiseError(DomainError("unavailable","socket operation queue is full"))).void)
+            }
+          }.handleErrorWith { case d: DomainError => error(envelope.requestId,d); case _ => error(envelope.requestId,DomainError("unavailable","operation failed")) }
       }
     }
     // Bound a complete message before defragmentation; control frames may be interleaved.
