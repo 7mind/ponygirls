@@ -646,6 +646,34 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     } }.unsafeRunSync()
   }
 
+  test("disabled account features report typed absence before authorization, including dashboard discovery and callback navigation") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f => for {
+      signedIn <- f.login("a","synthetic")
+      missing <- List(
+        f.get("/profile",Some(signedIn.cookie)),
+        f.get("/policy",None),
+        f.get("/admin/users",Some(signedIn.cookie)),
+        f.get("/admin/sign-in",None),
+        f.post("/signup",None,None,"{}"),
+        f.send(Method.GET,root+"/sso/disabled/callback?error=denied", "",List("Host"->f.authority))
+      ).traverse(f.observed)
+      stillSignedIn <- f.get("",Some(signedIn.cookie))
+      _ <- IO {
+        missing.foreach { (reply,seen) =>
+          assertEquals(reply.status,404,reply.path)
+          assertEquals(reply.headers.filter(_._1=="Content-Type").map(_._2),Vector(UebaClient.media),reply.path)
+          assertEquals(reply.headers.filter(_._1=="Cache-Control").map(_._2),Vector("no-store"),reply.path)
+          assertEquals(Wire.parse(reply.body),AccountJson.failure("not-found"),reply.path)
+          assertEquals(reply.setCookies,Vector.empty[String],reply.path)
+          assertEquals(work(seen),(0,0),reply.path)
+          security(seen,Vector.empty,reply.path)
+        }
+        assert(missing.last._1.headers.contains("Referrer-Policy"->"no-referrer"))
+        assertEquals(stillSignedIn.status,200)
+      }
+    } yield () }.unsafeRunSync()
+  }
+
   test("cookie selection: a duplicate session cookie is refused on the account routes only, elsewhere the first is taken") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
       a <- f.login("a","synthetic")

@@ -110,7 +110,7 @@ private[chronicle] object UebaClient {
   }
   def read(req: Request[IO],response: Response[IO]): IO[String] = {
     val path=req.uri.path.renderString
-    if(!path.startsWith("/api/") || response.status.code==404 && !domain(path) && !response.headers.get(CIString("Content-Type")).exists(_.head.value==media)) response.as[String]
+    if(!path.startsWith("/api/")) response.as[String]
     else response.body.compile.to(Array).map { data =>
       if(!Set(303,406,415)(response.status.code) && !(download(path) && response.status.isSuccess)) {
         require(response.headers.get(CIString("Content-Type")).exists(_.toList.map(_.value)==List(media)))
@@ -130,7 +130,7 @@ private[chronicle] object UebaClient {
   def handler(path: String,method: String): HttpResponse.BodyHandler[String] = info => {
     val route=path.takeWhile(_!='?')
     val typed=info.headers().firstValue("Content-Type").orElse("")==media
-    if(info.statusCode()==404 && !typed && !domain(route)) HttpResponse.BodySubscribers.ofString(UTF_8)
+    if(info.statusCode()==404 && !typed && route.startsWith("/api/models/")) HttpResponse.BodySubscribers.ofString(UTF_8)
     else HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofByteArray(),data => project(route,method,info.statusCode(),data))
   }
 }

@@ -92,7 +92,6 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private def accountBody(r: Request[IO]): IO[io.circe.Json] = boundedBytes(r,math.min(config.maxBodyBytes,AccountJson.maxBodyBytes)).map(AccountHttp.decode(r,_))
   private def accountEmpty(j: io.circe.Json): Unit = Check(j.asObject.exists(_.isEmpty),"invalid","empty object required")
   private def accountOk: Response[IO] = UebaHttp.projected(Status.Ok,io.circe.Json.obj("ok"->io.circe.Json.True))
-  // Gate only routes actually mounted here: a disabled account feature must stay a plain 404.
   private def handleAccount(r: Request[IO],retryOnUnavailable: Boolean = false)(io: => IO[Response[IO]]): IO[Response[IO]] = AccountHttp.serve(r) {
     val answered=handleBrowser(io,shared=true)
     // Include a 503 raised outside the dispatcher (e.g. by the session lookup) before final delivery.
@@ -234,6 +233,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       case r if plane.access.nonEmpty && relativeAccountPath(r).nonEmpty =>
         val access=plane.access.get
         accountOperation(r,plane)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
+      // A dashboard distinguishes an absent feature from an untrusted proxy response by its typed
+      // not-found. No dispatch, body read or credential lookup, even for an authenticated request.
+      case r if r.uri.path.renderString.startsWith("/api/account/") => AccountHttp.serve(r) {
+        val missing=UebaHttp.projected(Status.NotFound,AccountJson.failure("not-found"))
+        IO.pure(if(r.uri.path.renderString.endsWith("/callback")) missing.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")) else missing)
+      }
     }
   }
   /** The shared plane of the dashboard's Models view (`ModelsPlane`), where the wiring mounts the view. It is made
