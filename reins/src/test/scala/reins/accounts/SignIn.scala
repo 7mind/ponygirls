@@ -17,16 +17,19 @@ import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 private object SignIn {
   import Fixtures.*
 
-  private def person(id: String, team: String): String =
-    s"""{ id = $id, scope = "people.example.org", subject = "subject-of-$id", login = $id, asserted { team = [$team] } }"""
+  /** A person whose identity is their own and who reports `login`. */
+  private def person(id: String, team: String, login: String): String =
+    s"""{ id = $id, scope = "people.example.org", subject = "subject-of-$id", login = $login, asserted { team = [$team] } }"""
+  private def person(id: String, team: String): String = person(id, team, id)
   /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. Of the people that one case
-    * alone signs in, `seth` and `sven` are admitted, and `gwen`, `greg` and `gina` are for review. */
+    * alone signs in, `seth` and `saul` are admitted, as is `saul-again`, another person who reports the login `saul`;
+    * `gwen`, `greg`, `gina` and `glen` are for review. */
   val Block: String = s"""
     otherwise = deny
     providers = [{ name = people, kind = dummy, enabled = true, label = "People", settings { people = [
       ${person("stan", "staff")}, ${person("gail", "guests")}, ${person("ruth", "staff")}, ${person("dana", "nobody")},
-      ${person("seth", "staff")}, ${person("sven", "staff")}, ${person("gwen", "guests")}, ${person("greg", "guests")},
-      ${person("gina", "guests")} ] } }]
+      ${person("seth", "staff")}, ${person("saul", "staff")}, ${person("saul-again", "staff", "saul")},
+      ${person("gwen", "guests")}, ${person("greg", "guests")}, ${person("gina", "guests")}, ${person("glen", "guests")} ] } }]
     rules = [
       { name = staff, provider = people, asserted { team = staff }, outcome = admit }
       { name = guests, provider = people, asserted { team = [guests] }, outcome = review }

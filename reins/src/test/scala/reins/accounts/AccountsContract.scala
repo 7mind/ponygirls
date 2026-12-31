@@ -10,11 +10,10 @@ import izumi.distage.testkit.model.TestConfig
 import izumi.distage.testkit.scalatest.Spec2
 import java.net.URI
 import java.nio.file.Files
-import java.time.{Clock, Instant}
+import java.time.Instant
 import org.http4s.{Header, Headers, Method, Request, Response, SameSite, Status, Uri}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, MemoryAccountStorage,
-  Secrets, Totp}
+import ponygirls.auth.{AccountEvent, AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Secrets, Totp}
 import ponygirls.auth.http4s.AccountPlane
 import scala.util.Using
 import zio.{Task, ZIO}
@@ -85,6 +84,8 @@ private object Fixtures {
       }
     }
     def login: IO[Session] = signedIn(post("/login", credentials))
+    /** The id of the account that the session is of. */
+    def id(session: Session): IO[String] = json(get("", session.cookie), Status.Ok).map(_.hcursor.downField("user").get[String]("id").toOption.get)
     def issued(session: Session): IO[(String, String)] = json(post("/tokens", issue, session.cookie, session.binding), Status.Ok).map { body =>
       body.hcursor.downField("token").get[String]("id").toOption.get -> body.hcursor.get[String]("secret").toOption.get
     }
@@ -117,7 +118,7 @@ abstract class AccountsContract extends Spec2[zio.IO] {
         SignIn.registry.flatMap(Accounts.postgres(declared, audit, _))
       }.map(new SignIn.Scene(_)))
       make[SignIn.Ground].tagged(Repo.Dummy).from { () =>
-        val rows = new MemoryAccountStorage(Clock.systemUTC())
+        val rows = new Accounts.MemoryRows
         new SignIn.Ground(Snapshot.DemoLogin, demo, Accounts.memory(_, _, _, rows))
       }
       make[SignIn.Ground].tagged(Repo.Prod).from((settings: AccountsConfig) =>
@@ -321,19 +322,20 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       } yield ())
     }
 
-    "write an administrator's deletion of an account with the account and the administrator" in { (scene: SignIn.Scene) =>
+    "write an administrator's deletion of an account that nobody signed in to with the account and the administrator" in { (scene: SignIn.Scene) =>
       val c = new Client(scene.running.accounts)
-      val visit = new SignIn.Visit(c)
-      val person = "sven"
+      val applicant = "glen"
       fromCats(for {
-        _ <- visit.arrive(person).flatMap(visit.session)
+        applied <- new SignIn.Visit(c).arrive(applicant)
+        _ <- IO(assert(applied.word == "pending"))
         admin <- c.login
-        profile <- c.json(c.get("", admin.cookie), Status.Ok)
-        _ <- c.reply(c.post(s"/admin/users/$person/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
-        _ <- c.reply(c.post(s"/admin/users/$person/delete", empty, admin.cookie, admin.binding), Status.Ok)
+        actor <- c.id(admin)
+        _ <- c.reply(c.post(s"/admin/users/$applicant/approve", empty, admin.cookie, admin.binding), Status.Ok)
+        _ <- c.reply(c.post(s"/admin/users/$applicant/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
+        _ <- c.reply(c.post(s"/admin/users/$applicant/delete", empty, admin.cookie, admin.binding), Status.Ok)
         written <- scene.running.events
-        _ <- IO(assert(written.flatMap(fields).map(_.removed("clientAddress")) == Vector(Map("event" -> AccountEventKind.Deleted.text,
-          "actor" -> profile.hcursor.downField("user").get[String]("id").toOption.get, "target" -> person))))
+        _ <- IO(assert(written.flatMap(fields).map(_.removed("clientAddress")) == Vector(Map("event" -> AccountEventKind.Deleted.text, "actor" -> actor,
+          "target" -> applicant))))
       } yield ())
     }
   }
@@ -375,6 +377,41 @@ abstract class AccountsContract extends Spec2[zio.IO] {
               assert(!users.contains(applicant) && !users.contains(approved))
               assert(users(used).get[String]("status").contains("disabled") && users(used).downField("superseded").get[String]("by").contains(ground.admin))
             }
+          } yield ()
+        }
+      } yield ())
+    }
+
+    "disable and never delete an account that somebody signed in to, although it holds nothing, and give its id to no other account" in { (ground: SignIn.Ground) =>
+      val (person, another) = ("saul", "saul-again")
+      fromCats(for {
+        first <- ground.started().use { service =>
+          val c = new Client(service.accounts)
+          val visit = new SignIn.Visit(c)
+          for {
+            session <- visit.arrive(person).flatMap(visit.session)
+            id <- c.id(session)
+            owner <- c.admitted(c.browser(session), Use.Browser).map(_.actor)
+            _ <- c.reply(c.post("/logout", empty, session.cookie, session.binding), Status.Ok)
+          } yield id -> owner
+        }
+        (id, owner) = first
+        _ <- ground.started(person).use { service =>
+          val c = new Client(service.accounts)
+          val visit = new SignIn.Visit(c)
+          for {
+            written <- service.events
+            _ <- IO(assert(written.flatMap(fields).map(line => line.get("target") -> line.get("outcome")) == Vector(Some(id) -> Some("disabled"))))
+            admin <- c.login
+            listed <- c.json(c.get("/admin/users", admin.cookie), Status.Ok)
+            kept = listed.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("id").contains(id))
+            _ <- IO(assert(kept.map(user => (user.get[String]("status").toOption, user.downField("superseded").get[String]("by").toOption,
+              user.get[Boolean]("deletable").toOption)) == Vector((Some("disabled"), Some(ground.admin), Some(false)))))
+            _ <- c.reply(c.post(s"/admin/users/$id/delete", empty, admin.cookie, admin.binding), Status.Forbidden)
+            next <- visit.arrive(another).flatMap(visit.session)
+            nextId <- c.id(next)
+            nextOwner <- c.admitted(c.browser(next), Use.Browser).map(_.actor)
+            _ <- IO(assert(nextId != id && nextOwner != owner, s"the next account: $nextId, after $id"))
           } yield ()
         }
       } yield ())

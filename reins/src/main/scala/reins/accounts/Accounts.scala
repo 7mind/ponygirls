@@ -5,13 +5,14 @@ import io.circe.Json
 import java.nio.file.Path
 import java.sql.Connection
 import java.time.Clock
+import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Method, Request, Response, Status}
 import org.http4s.dsl.io.{->, /, Root}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountEventKind, AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage,
-  BearerSecretPasswords, CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService,
-  DeclaredInstallation, ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher,
-  SharedAccountStorage}
+import ponygirls.auth.{AccountEvent, AccountEventKind, AccountFailure, AccountJson, AccountLifecycle, AccountOrigin, AccountReads, AccountRefusal, AccountRefused,
+  AccountSql, AccountStorage, AccountStore, BearerSecretPasswords, CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions,
+  DeclarativeAccountService, DeclaredInstallation, IdentityHistory, ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy,
+  IndexingService, MemoryAccountStorage, PasswordHasher, SharedAccountStorage}
 import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookie, SessionCookies}
 import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
 import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
@@ -39,14 +40,46 @@ object Accounts {
 
   /** `providers`: the provider kinds a block of provider sign-in may name. */
   def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] =
-    Resource.eval(IO(new MemoryAccountStorage(Clock.systemUTC()))).flatMap(memory(config, audit, providers, _))
+    Resource.eval(IO(new MemoryRows)).flatMap(memory(config, audit, providers, _))
 
   /** On `rows`, which outlive the service: a start on what an earlier one left. */
   private[accounts] def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO],
-      rows: MemoryAccountStorage): Resource[IO, Accounts] = for {
+      rows: MemoryRows): Resource[IO, Accounts] = for {
     snapshot <- Resource.eval(Snapshot.memory(config, providers))
-    adapter <- open(snapshot, rows, Clock.systemUTC(), audit, providers)
+    adapter <- open(snapshot, rows.storage(snapshot), Clock.systemUTC(), audit, providers)
   } yield adapter
+
+  /** The identities Reins retains beside the library's own: the id of every account that is not an application.
+    * Reins keeps resources by the owner it derives from an account's id, the tailnet node first, and no row says
+    * whether an account has one. So an account is deleted only where the rows prove that nobody ever signed in to
+    * it; any other is disabled and keeps its row, and its id is never given to another account. An applicant has no
+    * session and can hold no resource: the id of an application is not retained. */
+  private def retaining(connection: Connection, fingerprints: IdentityHistory): IdentityHistory = id =>
+    fingerprints.retained(id) || Using.resource(connection.prepareStatement(
+      "SELECT EXISTS(SELECT 1 FROM ponygirls_imperative_users WHERE id=? AND status<>'pending')")) { statement =>
+      statement.setString(1, id)
+      Using.resource(statement.executeQuery())(found => found.next() && found.getBoolean(1))
+    }
+
+  /** The demo's account rows, with what `retaining` states over PostgreSQL. The in-memory rows show a history neither
+    * a disabled account nor one that is gone, so the ids are noted here, beside the rows and for as long as they
+    * last: every unit of work that may write first notes the accounts that are active, and an account is active
+    * when the unit that disables it begins. Where it cannot equal PostgreSQL: the id of an account that was deleted,
+    * which is one that nobody signed in to, stays retained here and is free again there. */
+  private[accounts] final class MemoryRows {
+    private val retained = new AtomicReference(Set.empty[String])
+    private val rows = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => id => fingerprints.retained(id) || retained.get.contains(id))
+    /** The storage of a service under `snapshot`. */
+    def storage(snapshot: Snapshot): AccountStorage = new AccountStorage {
+      def transaction[A](work: AccountStore => A): IO[A] = rows.transaction { store =>
+        val active = store.directory(snapshot.imperative, snapshot.declared).filter(_.origin == AccountOrigin.Imperative).map(_.id)
+        retained.updateAndGet(_ ++ active)
+        work(store)
+      }
+      def read[A](work: AccountReads => A): IO[A] = rows.read(work)
+      def afterCommit(failure: Throwable): Boolean = rows.afterCommit(failure)
+    }
+  }
 
   private val DatabaseLimits = JdbcLimits(maxConnections = 4, maxQueued = 64, queueTimeout = 5.seconds, connectTimeout = 5.seconds,
     statementTimeout = 10.seconds, lockTimeout = 5.seconds, idleTransactionTimeout = 15.seconds, socketTimeout = 20.seconds)
@@ -56,7 +89,7 @@ object Accounts {
     jdbc = JdbcConfig(config.jdbcUrl, config.databaseUser, Path.of(config.databasePasswordFile), DatabaseLimits)
     database <- JdbcDatabase.service(jdbc, JdbcPoolSizing.compatible(DatabaseLimits))
     _ <- Resource.eval(database.transaction(initialize).flatMap(IO.fromEither))
-    storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (_, fingerprints) => fingerprints)
+    storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), retaining)
     adapter <- open(snapshot, storage, Clock.systemUTC(), audit, providers)
   } yield adapter
 
