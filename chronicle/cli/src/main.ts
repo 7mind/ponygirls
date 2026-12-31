@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
+import { encodeUeba } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { VersionInfo } from '../../generated/typescript/chronicle/api/VersionInfo.js';
+import { IngestRequest } from '../../generated/typescript/chronicle/api/IngestRequest.js';
+import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
+import { CollectorProgressUpdate } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
+import { CollectorProgressAck } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
 import { CliError, embeddingFailure, RemoteError, uncertain } from './errors.js';
 import { ArgumentError, flag, searchMode, integer, makeOperation, option, parseArgs, validateInvocation, type Arguments } from './commands.js';
 import { help, helpHint } from './help.js';
 import { ARCHIVE_READER_HEADER, archiveReaderOf, type ArchiveReader } from './archive-reader-help.js';
 import { bearer, checkSecretDestination, exclusiveSecret, MAX_BYTES, readBounded, readStdin, SessionStore, type Environment } from './files.js';
 import { Presentation, useColor } from './output.js';
-import { isObject, parseJson, type JsonObject } from './json.js';
+import { isObject, parseJson } from './json.js';
 import { decodeOperation, decodeWire, encodeWire, operationHelp, operationName, operationNames, operationPolicy, schema, uuid, sameUuid, validateResponse } from './wire.js';
 import { Deadline, Http, jobOperation, origin, websocket } from './transport.js';
 import { accountAcknowledgement, accountIssued, login, settings } from './account.js';
@@ -17,11 +23,9 @@ async function input(args: Arguments, deadline: Deadline): Promise<string> {
   if (file !== '-') return readBounded(file, MAX_BYTES, 'input');
   return timedStdin(MAX_BYTES, deadline);
 }
-interface IngestionInput { readonly document: JsonObject; readonly body: unknown }
-async function ingestionInput(command: 'ingest' | 'report-progress', args: Arguments, deadline: Deadline): Promise<IngestionInput> {
+async function ingestionInput(command: 'ingest' | 'report-progress', args: Arguments, deadline: Deadline): Promise<IngestRequest | CollectorProgressUpdate> {
   const data = parseJson(await input(args, deadline));
-  const body = command === 'ingest' ? encodeWire('IngestRequest', decodeWire('IngestRequest', data)) : encodeWire('CollectorProgressUpdate', decodeWire('CollectorProgressUpdate', data));
-  return { document: data as JsonObject, body };
+  return command === 'ingest' ? decodeWire('IngestRequest', data) : decodeWire('CollectorProgressUpdate', data);
 }
 async function timedStdin(maximum: number, deadline: Deadline): Promise<string> {
   let timer: NodeJS.Timeout | null = null;
@@ -57,7 +61,7 @@ function mintScopes(args: Arguments): string[] {
   return requested;
 }
 async function current(http: Http): Promise<unknown> {
-  const reply = await http.request('/api/versions', 'GET', null, null, false); const versions = decodeWire('VersionInfo', reply.data);
+  const { data: versions } = await http.ueba('/api/versions', null, VersionInfo.binCodec(), null, false);
   if (versions.current !== schema.version || versions.minimum !== schema.version || versions.supported.length !== 1 || versions.supported[0] !== schema.version) throw new CliError('version-mismatch', 'Server does not advertise the sole current API 1.9.0.'); return encodeWire('VersionInfo', versions);
 }
 function withoutSecret(value: unknown, args: Arguments): unknown {
@@ -97,8 +101,7 @@ async function archiveReader(args: Arguments, words: readonly string[]): Promise
   const url = option(args, 'url');
   if (url === null || words.length !== 1 || words[0] !== 'archive') return null;
   try {
-    const reply = await new Http(origin(url, flag(args, 'allow-insecure-http')), new Deadline(PROBE_MS)).request('/api/versions', 'GET', null, null, false, { responseBytes: PROBE_BYTES });
-    decodeWire('VersionInfo', reply.data);
+    const reply = await new Http(origin(url, flag(args, 'allow-insecure-http')), new Deadline(PROBE_MS)).ueba('/api/versions', null, VersionInfo.binCodec(), null, false, { responseBytes: PROBE_BYTES });
     return archiveReaderOf(reply.headers.get(ARCHIVE_READER_HEADER));
   } catch { return null; }
 }
@@ -158,18 +161,20 @@ async function runOnce(args: Arguments, env: Environment, notify: (line: string)
   }
   if (command === 'ingest' || command === 'report-progress') {
     if (ingestion === null) throw new CliError('protocol-error', 'Missing prepared ingestion input.');
-    const { document: data, body } = ingestion;
     const token = bearer(env, option(args, 'token-file')); await current(http);
-    const unknownOutcome = (): CliError => new CliError('uncertain', command === 'ingest'
-      ? `Ingestion acknowledgement lost. Preserve requestId=${data['requestId']} and its exact payload/CAS revision; inspect progress before deliberately resending that identical request. No automatic retry occurred.`
-      : `Collector progress acknowledgement lost. Preserve runId=${data['runId']} and sequence=${data['sequence']}; inspect collectors before deliberately resending the exact report.`);
-    let reply: import('./transport.js').HttpReply;
-    try { reply = await http.request(command === 'ingest' ? '/api/ingest' : '/api/collector/progress', 'POST', body, { token }, true); }
-    catch (error) { if (error instanceof CliError && error.code === 'uncertain') throw unknownOutcome(); throw error; }
+    const unknownOutcome = (): CliError => new CliError('uncertain', ingestion instanceof IngestRequest
+      ? `Ingestion acknowledgement lost. Preserve requestId=${ingestion.requestId} and its exact payload/CAS revision; inspect progress before deliberately resending that identical request. No automatic retry occurred.`
+      : `Collector progress acknowledgement lost. Preserve runId=${ingestion.runId} and sequence=${ingestion.sequence}; inspect collectors before deliberately resending the exact report.`);
     try {
-      if (command === 'ingest') { const receipt = decodeWire('IngestReceipt', reply.data); if (!isObject(body) || !sameUuid(body['requestId'], receipt.requestId)) throw new Error(); return { value: encodeWire('IngestReceipt', receipt), text: false }; }
-      const ack = decodeWire('CollectorProgressAck', reply.data); if (!isObject(body) || String(ack.sequence) !== body['sequence']) throw new Error(); return { value: encodeWire('CollectorProgressAck', ack), text: false };
-    } catch { throw unknownOutcome(); }
+      if (ingestion instanceof IngestRequest) {
+        const { data } = await http.ueba('/api/ingest', encodeUeba(IngestRequest.binCodec(), ingestion), IngestReceipt.binCodec(), { token }, true);
+        if (!sameUuid(ingestion.requestId, data.requestId)) throw unknownOutcome();
+        return { value: encodeWire('IngestReceipt', data), text: false };
+      }
+      const { data } = await http.ueba('/api/collector/progress', encodeUeba(CollectorProgressUpdate.binCodec(), ingestion), CollectorProgressAck.binCodec(), { token }, true);
+      if (data.sequence !== ingestion.sequence) throw unknownOutcome();
+      return { value: encodeWire('CollectorProgressAck', data), text: false };
+    } catch (error) { if (error instanceof CliError && error.code === 'uncertain') throw unknownOutcome(); throw error; }
   }
   if (command === 'tags') {
 

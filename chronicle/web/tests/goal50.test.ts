@@ -6,6 +6,7 @@ import { validateMutationResult } from '../src/mutations.ts';
 import { RequestFailure } from '../src/transport/types.ts';
 import { validatePassages, validatePassageSpans } from '../src/passages.ts';
 import { appendMcpPage, traceItems } from '../src/mcp-trace.ts';
+import { encodeUeba, Result_McpTestRun, ServerEnvelope } from '../src/api.ts';
 import { validateModelUsage } from '../src/model-usage.ts';
 const ID = '00000000-0000-4000-8000-000000000001', OTHER = '00000000-0000-4000-8000-000000000002', NOW = '2026-10-26T12:00:00Z';
 const limits = new McpTestLimits(4, 8, 16384, 65536, 131072, 524288, 1048576, 256, 49152, 900, 600);
@@ -109,8 +110,11 @@ test('BA specified: completed-call usage retains bigints, unknown versus zero ve
 });
 
 test('BA regression: MCP exact encoded page budgets and malformed scalar parts fail closed', () => {
-  const item = event(1, new McpTestItem_Response(0, 1, 'literal'));
-  assert.throws(() => appendMcpPage([], snapshot([item], false, McpTestState.Complete).with({ lastSequence: 1n }), ID, OTHER, limits.with({ pageBytes: 1 })), /page.*limit/i);
+  const item = event(1, new McpTestItem_Response(0, 1, 'literal 猫🦄\n'));
+  const page = snapshot([item], false, McpTestState.Complete).with({ lastSequence: 1n });
+  const bytes = encodeUeba(ServerEnvelope.binCodec(), new ServerEnvelope(ID, new Result_McpTestRun(page))).byteLength;
+  assert.deepEqual(appendMcpPage([], page, ID, OTHER, limits.with({ pageBytes: bytes })), [item]);
+  for (const pageBytes of [1, bytes - 1]) assert.throws(() => appendMcpPage([], page, ID, OTHER, limits.with({ pageBytes })), /page.*limit/i);
 });
 test('BA regression: MCP part text cannot hide unpaired scalars behind JSON escaping', () => {
   assert.throws(() => appendMcpPage([], snapshot([event(1, new McpTestItem_Response(0, 1, '\ud800'))], false, McpTestState.Complete), ID, OTHER, limits), /surrogate/);

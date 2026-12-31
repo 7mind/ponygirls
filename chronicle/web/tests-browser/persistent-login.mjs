@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
-import { ChronicleFixture, advanceClockUntil, api, connectionConfig, pauseClock, retryBudgetMillis } from './fixture.mjs';
+import { ChronicleFixture, advanceClockUntil, api, connectionConfig, pauseClock, retryBudgetMillis, replyUeba } from './fixture.mjs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -106,7 +106,7 @@ try {
   });
   await run('cookie account mismatch removes old content and forces Whoami before another owner is shown', async ({ page, fixture }) => {
     let release; const held = new Promise(resolve => { release = resolve; });
-    await page.route('**/api/session/refresh', async route => { await held; await route.fulfill({ status: 200, contentType: 'application/json', headers: { 'X-Chronicle-Session-Ttl-Seconds': '2592000' }, body: JSON.stringify(api.UserInfo_JsonCodec.instance.encode(api.BaboonCodecContext.Default, fixture.user)) }); });
+    await page.route('**/api/session/refresh', async route => { await held; await replyUeba(route, 200, fixture.user, { 'X-Chronicle-Session-Ttl-Seconds': '2592000' }); });
     await page.goto(`${origin}/tests-browser/harness.html`); await page.getByRole('navigation', { name: 'Main navigation', exact: true }).getByRole('link', { name: 'Archive', exact: true }).click(); await page.locator('.archive-row').first().waitFor();
     const old = await page.locator('.archive-row').first().elementHandle();
     fixture.user = new api.UserInfo('bob', 'bob', [api.Scope.Read]); fixture.whoamiFailure = 'Hold new owner revalidation'; release();
@@ -124,7 +124,7 @@ try {
     const cancelled = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/session/refresh'));
     await userMenu(page, 'alice').click(); await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click(); await cancelled;
     await page.getByRole('heading', { name: SIGN_IN }).waitFor();
-    await route.fulfill({ status: 401, body: '{}' });
+    await replyUeba(route, 401, new api.Failure('unauthorized', 'Sign in'));
     assert.equal(await page.locator('.archive-row, [data-account-outlet]').count(), 0);
     assert.equal(fixture.accountRequests.filter(request => request.path.endsWith('/logout')).length, 1, 'the account module signs out once');
     assert.equal(fixture.calls.filter(call => call.operation instanceof api.Operation_Logout).length, 0);

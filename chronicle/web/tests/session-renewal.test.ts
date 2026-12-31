@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BaboonCodecContext, UserInfo, UserInfo_JsonCodec, Scope } from '../src/api.ts';
+import { encodeUeba, Failure, UserInfo, Scope, UEBA_MEDIA_TYPE } from '../src/api.ts';
 import { SessionRenewal, renewalDelay, type SessionScope } from '../src/session-renewal.ts';
 import { Clock, Page } from './fakes.ts';
 
 // Behavioral Blackbox Atomic: specified policy using a manual scheduler/lifecycle/HTTP adapter.
 const alice: SessionScope = { accountId: 'alice', activeId: 1, generation: 1 };
 function response(status: number, ttl: string | null, owner: string) {
-  return new Response(JSON.stringify(UserInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, new UserInfo(owner, owner, [Scope.Read]))), { status, headers: ttl === null ? {} : { 'X-Chronicle-Session-Ttl-Seconds': ttl } });
+  const data = status === 200 ? encodeUeba(UserInfo.binCodec(), new UserInfo(owner, owner, [Scope.Read]))
+    : encodeUeba(Failure.binCodec(), new Failure(status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : 'unavailable', 'failed'));
+  const headers = new Headers({ 'Content-Type': UEBA_MEDIA_TYPE });
+  if (ttl !== null) headers.set('X-Chronicle-Session-Ttl-Seconds', ttl);
+  return new Response(data, { status, headers });
 }
 async function flush() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
 function rig() {
@@ -28,6 +32,7 @@ test('TTL validation is strict, positive, integer bounded; intervals never overf
 test('initial cookie-only renewal, half TTL cadence and no overlapping requests', async () => {
   const r = rig(); r.renewal.setScope(alice); assert.equal(r.requests.length, 1);
   assert.equal(r.requests[0]!.url, '/api/session/refresh'); assert.equal(r.requests[0]!.init.method, 'POST'); assert.equal(r.requests[0]!.init.credentials, 'same-origin'); assert.equal(r.requests[0]!.init.body, undefined);
+  assert.deepEqual(r.requests[0]!.init.headers, { Accept: UEBA_MEDIA_TYPE });
   r.page.emit('focus'); r.renewal.retry(); assert.equal(r.requests.length, 1);
   r.requests[0]!.resolve(response(200, '2', 'alice')); await flush();
   r.clock.advance(999); assert.equal(r.requests.length, 1); r.clock.advance(1); assert.equal(r.requests.length, 2);
@@ -43,7 +48,17 @@ test('hidden/frozen/pagehide pause; return when overdue renews once, not catch-u
     r.renewal.dispose(); await flush(); assert.equal(r.page.listeners.size, 0); assert.equal(r.clock.timers.size, 0);
   }
 });
-test('HTTP 401 alone is terminal; HTTP 403/500/network/missing header are explicit failures with manual retry', async () => {
+test('legacy replies cannot renew or invalidate the session', async () => {
+  for (const status of [200, 401]) {
+    const r = rig(); r.renewal.setScope(alice);
+    const body = status === 200 ? { id: 'alice', login: 'alice', scopes: ['Read'] } : { code: 'unauthorized', message: 'proxy' };
+    r.requests[0]!.resolve(Response.json(body, { status, headers: { 'X-Chronicle-Session-Ttl-Seconds': '2' } }));
+    await flush(); r.clock.advance(1000);
+    assert.ok(r.errors.at(-1)); assert.equal(r.requests.length, 1); assert.equal(r.unauthorized(), 0); assert.equal(r.changed(), 0);
+    r.renewal.dispose();
+  }
+});
+test('typed HTTP 401 alone is terminal; HTTP 403/500/network/missing header are explicit failures with manual retry', async () => {
   for (const failure of [response(401, '2592000', 'alice'), response(403, '2592000', 'alice'), response(500, '2592000', 'alice'), response(200, null, 'alice'), new Error('Network unavailable')]) {
     const r = rig(); r.renewal.setScope(alice);
     if (failure instanceof Error) r.requests[0]!.reject(failure); else r.requests[0]!.resolve(failure);
@@ -58,7 +73,7 @@ test('HTTP 401 alone is terminal; HTTP 403/500/network/missing header are explic
 test('both stalled headers and stalled response body time out visibly and permit one retry', async () => {
   for (const body of [false, true]) {
     const r = rig(); r.renewal.setScope(alice);
-    if (body) r.requests[0]!.resolve({ ok: true, status: 200, headers: new Headers({ 'X-Chronicle-Session-Ttl-Seconds': '30' }), json: () => new Promise(() => {}) } as Response);
+    if (body) r.requests[0]!.resolve(new Response(new ReadableStream(), { headers: { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Chronicle-Session-Ttl-Seconds': '30' } }));
     await flush(); r.clock.advance(15000); await flush(); assert.match(r.errors.at(-1)!, /timed out/); assert.equal(r.unauthorized(), 0);
     r.renewal.retry(); assert.equal(r.requests.length, 2); r.renewal.dispose(); await flush();
   }
@@ -87,7 +102,7 @@ test('old availability warning clears before unauthorized or account mismatch is
     const errors: (string | null)[] = [], observed: (string | null | undefined)[] = [];
     let fail = true;
     const renewal = new SessionRenewal({
-      fetch: (async () => fail ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(UserInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, new UserInfo('bob', 'bob', [Scope.Read]))), { status, headers: { 'X-Chronicle-Session-Ttl-Seconds': '30' } })) as typeof fetch,
+      fetch: (async () => response(fail ? 500 : status, '30', 'bob')) as typeof fetch,
       scheduler: new Clock(), lifecycle: new Page(), error: error => errors.push(error),
       unauthorized: () => observed.push(errors.at(-1)), accountChanged: () => observed.push(errors.at(-1)),
     });

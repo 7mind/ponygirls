@@ -11,13 +11,14 @@ export interface Lifecycle {
   hidden(): boolean;
   subscribe(callback: (event: LifecycleEvent) => void): () => void;
 }
+export type Frame = Uint8Array<ArrayBuffer>;
 export interface Socket {
   readonly readyState: number;
   onopen: (() => void) | null;
-  onmessage: ((data: string) => void) | null;
+  onmessage: ((data: Frame) => void) | null;
   onclose: ((code: number, reason: string) => void) | null;
   onerror: (() => void) | null;
-  send(data: string): void;
+  send(data: Frame): void;
   close(code: number, reason: string): void;
 }
 export type Inbound<Result> =
@@ -28,11 +29,11 @@ export type Inbound<Result> =
   | { kind: 'failure'; id: string; code: string; message: string; invalidates: boolean }
   | { kind: 'stop'; reason: StopReason; message: string };
 export interface Protocol<Operation, Result> {
-  hello(): string;
-  ping(nonce: string, at: number): string;
-  pong(id: string, nonce: string, at: number): string;
-  request(id: string, operation: Operation): string;
-  decode(data: string): Inbound<Result>;
+  hello(): Frame;
+  ping(nonce: string, at: number): Frame;
+  pong(id: string, nonce: string, at: number): Frame;
+  request(id: string, operation: Operation): Frame;
+  decode(data: Uint8Array): Inbound<Result>;
 }
 export interface ConnectionConfig {
   connectTimeout: number;

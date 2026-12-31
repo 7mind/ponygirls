@@ -7,3 +7,10 @@ declare module 'models-web/models-client.js' {
   /** The view's own deadline for a request, in milliseconds. */
   export const MODELS_REQUEST_TIMEOUT_MS: number;
 }
+declare module 'models-web/models-ueba.js' {
+  export function decodeModelsResponse(path: string, status: number, bytes: Uint8Array): unknown;
+  export function encodeModelsResponse(path: string, status: number, value: unknown): Uint8Array<ArrayBuffer>;
+}
+declare module 'account-web/account-ueba.js' {
+  export function decodeAccountResponse(method: string, path: string, status: number, bytes: Uint8Array): unknown;
+}

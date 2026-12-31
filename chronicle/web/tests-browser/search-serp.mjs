@@ -582,7 +582,7 @@ try {
   // ── The fence with the real session page, both directions (one document: Search links to the routed page) ──
   await group('the session page publishes its denied reads: a denial of the pin a result shows clears Search; a retired pin Search does not show leaves it', async () => {
     const { page, fixture, context } = await scene(); await submit(page); await ready(page); await watchDenials(page);
-    const reads = calls(fixture, api.Operation_ArchiveSearch).length, retired = { revision: fixture.view.revision, generationId: 'retired-generation' };
+    const reads = calls(fixture, api.Operation_ArchiveSearch).length, retired = { revision: fixture.view.revision, generationId: '00000000-0000-4000-8000-000000099998' };
     fixture.conversationFailure = operation => operation.view !== undefined && operation.view.generationId === retired.generationId ? 'indexed-view-retired' : null;
     await page.evaluate(target => { location.hash = target; }, `#/session/${fixture.session.id}?gen=${retired.generationId}&rev=${retired.revision}`);
     await sessionMain(page).getByRole('region', { name: 'Indexed view unavailable', exact: true }).waitFor();

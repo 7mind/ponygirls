@@ -2,11 +2,11 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ArchiveQuery, ArchiveResult, ArchiveSearchResult, ArchiveSort, ArchiveTextScope,
-  BaboonCodecContext, ClientEnvelope, ClientEnvelope_JsonCodec,
-  Operation_Archive, Operation_ArchiveSearch, Operation_Hello, Operation_ListTokens,
+  ArchiveHelpOffer, ClientEnvelope, decodeUeba, encodeUeba,
+  ContentView, Operation_Archive, Operation_ArchiveSearch, Operation_GetSession, Operation_Hello, Operation_ListTokens,
   Operation_MintToken, Operation_Ping, Operation_Pong,
   Result_ArchiveSearch, Result_Hello, Result_Pong, Scope,
-  ServerEnvelope, ServerEnvelope_JsonCodec, SortDirection, UserInfo, VersionInfo,
+  ServerEnvelope, SortDirection, UserInfo, VersionInfo,
   type Operation, type Result,
 } from '../src/api.ts';
 import { mutate, read } from '../src/client.ts';
@@ -15,9 +15,8 @@ import { ConnectionManager } from '../src/transport/manager.ts';
 import { connectionConfig, RequestFailure } from '../src/transport/types.ts';
 import { Clock, FakeSocket, Page } from './fakes.ts';
 
-const ctx = BaboonCodecContext.Default;
-const frame = (id: string, result: Result) => JSON.stringify(ServerEnvelope_JsonCodec.instance.encode(ctx, new ServerEnvelope(id, result)));
-const decode = (data: string) => ClientEnvelope_JsonCodec.instance.decode(ctx, JSON.parse(data));
+const frame = (id: string, result: Result) => encodeUeba(ServerEnvelope.binCodec(), new ServerEnvelope(id, result));
+const decode = (data: Uint8Array, index: number) => index === 0 ? decodeUeba(ArchiveHelpOffer.binCodec(), data) : decodeUeba(ClientEnvelope.binCodec(), data);
 const query = () => new ArchiveQuery('controlled query', ArchiveSort.LastTimestamp, SortDirection.Desc, undefined, 10, true);
 const searchResult = () => new ArchiveSearchResult(new ArchiveResult([], 0n, undefined, ArchiveTextScope.ExactLexical, undefined, true), []);
 async function turn() { await new Promise<void>(resolve => setImmediate(resolve)); }
@@ -33,7 +32,7 @@ function fixture(t: TestContext) {
       const socket = new FakeSocket(), send = socket.send.bind(socket);
       socket.send = data => {
         send(data);
-        const { requestId, operation } = decode(data);
+        const { requestId, operation } = decode(data, socket.frames.length - 1);
         if (operation instanceof Operation_Hello) socket.receive(frame(requestId, new Result_Hello(
           new VersionInfo(ClientEnvelope.BaboonDomainVersion, ClientEnvelope.BaboonDomainVersion, [ClientEnvelope.BaboonDomainVersion]),
           new UserInfo('controlled-user', 'controlled-user', [Scope.Read]),
@@ -49,10 +48,22 @@ function fixture(t: TestContext) {
   const first = sockets[0]!;
   first.open();
   assert.equal(manager.stats().activeId, 1);
-  const requests = () => sockets.flatMap(socket => socket.sent.map(decode)).filter(({ operation }) =>
+  const requests = () => sockets.flatMap(socket => socket.frames.map(decode)).filter(({ operation }) =>
     !(operation instanceof Operation_Hello || operation instanceof Operation_Ping || operation instanceof Operation_Pong));
   return { manager, clock, sockets, first, requests };
 }
+
+test('BG: a non-UUID pin from a link cannot be sent or interrupt a concurrent read', async t => {
+  const { manager, clock, first, requests } = fixture(t);
+  const pending = read(manager, new Operation_ArchiveSearch(query()), reply => reply instanceof Result_ArchiveSearch ? reply.result : null);
+  const invalid = new Operation_GetSession('00000000-0000-4000-8000-000000000001', new ContentView(1, 'retired-generation'));
+  await assert.rejects(manager.request(invalid, { mutation: false, receiptId: null }), error => error instanceof RequestFailure && error.code === 'invalid' && error.outcome === 'failed');
+  assert.equal(requests().length, 1);
+  first.receive(frame(requests()[0]!.requestId, new Result_ArchiveSearch(searchResult())));
+  assert.deepEqual(await pending, searchResult());
+  clock.advance(connectionConfig.requestTimeout);
+  assert.equal(manager.stats().activeId, 1);
+});
 
 test('BG @regression: client.read accepts a valid ArchiveSearch response after the generic 20-second deadline', async t => {
   const { manager, clock, sockets, first, requests } = fixture(t);

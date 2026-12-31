@@ -86,6 +86,12 @@ try {
   // Regression: loopback HTTP is trustworthy; non-loopback HTTP is not.
   // Blackbox / Good Communication: real Chromium origin security + controlled API fixture.
   {
+    const { context, page } = await sceneAt(`http://chronicle.test:${address.port}`, true, f => { f.serveAdminProfile = true; });
+    await page.getByRole('button', { name: 'alice', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Users', exact: true }).waitFor();
+    await context.close(); console.log('PASS browser: a plain-HTTP administrator profile enables account administration');
+  }
+  {
     const { context, page, fixture } = await sceneAt(`http://chronicle.test:${address.port}`, false, undefined);
     assert.deepEqual(await page.evaluate(() => ({ secure: isSecureContext, uuid: typeof crypto.randomUUID, random: typeof crypto.getRandomValues })), { secure: false, uuid: 'undefined', random: 'function' });
     await page.locator('.connection-widget[data-state="live"]').waitFor({ timeout: 5000 });
@@ -183,10 +189,10 @@ try {
   await archiveReady(page);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'mobile layout must not overflow');
   await context.close(); console.log('PASS browser: keyboard search, indexing retry, silent blackhole resync, lifecycle/server restart, responsive layout');
-  for (const mode of ['unauthorized', 'version']) {
+  for (const mode of ['unauthorized', 'version', 'text']) {
     const { context, page, fixture } = await scene(); await search(page); fixture.mode = mode; fixture.restart();
-    const state = mode === 'version' ? 'update-required' : 'unauthorized';
-    await (mode === 'version' ? page.locator('.connection-widget[data-state="update-required"]') : page.locator('main[data-account-auth]')).waitFor(); const count = fixture.sockets.length;
+    const state = mode === 'version' ? 'update-required' : mode === 'text' ? 'protocol-error' : 'unauthorized';
+    await (mode === 'unauthorized' ? page.locator('main[data-account-auth]') : page.locator(`.connection-widget[data-state="${state}"]`)).waitFor(); const count = fixture.sockets.length;
     await page.waitForTimeout(1200); assert.equal(fixture.sockets.length, count); assert.equal(await page.locator('.archive-row').count(), 0); assert.equal(await page.getByRole('dialog').count(), 0);
     await context.close(); console.log(`PASS browser: ${state} clears protected content and stops without loop`);
   }

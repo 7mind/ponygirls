@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { clientMessage, serverMessage } from './fixture-wire.js';
 const executable = process.env['CHRONICLE_CLI_EXECUTABLE'];
 const moduleUrl = executable === undefined ? new URL('../src/transport.js', import.meta.url) : pathToFileURL(resolve(dirname(executable), '../lib/chronicle-cli/dist/cli/src/transport.js'));
 const transport: typeof import('../src/transport.js') = await import(moduleUrl.href);
@@ -32,11 +33,12 @@ async function adapter(): Promise<Adapter> {
       const data = Buffer.from(buffer.subarray(position + maskLength, position + maskLength + length)); if (maskLength !== 0) for (let i = 0; i < data.length; i++) data[i] = data[i]! ^ buffer[position + i % 4]!;
       buffer = buffer.subarray(position + maskLength + length);
       if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return; }
-      if (opcode !== 1) continue;
-      const envelope = wire.decodeWire('ClientEnvelope', JSON.parse(data.toString('utf8')) as unknown); const operation = wire.encodeWire('Operation', envelope.operation); assert.ok(typeof operation === 'object' && operation !== null && !Array.isArray(operation)); stats.requests++;
+      assert.equal(opcode, 2);
+      const envelope = wire.decodeWire('ClientEnvelope', clientMessage(data, stats.requests === 0)); const operation = wire.encodeWire('Operation', envelope.operation); assert.ok(typeof operation === 'object' && operation !== null && !Array.isArray(operation)); stats.requests++;
       const user = { id: USER.id, login: USER.login, scopes: ['Read'] };
       const result = 'Hello' in operation ? { Hello: { versions: { current: '1.9.0', minimum: '1.9.0', supported: ['1.9.0'] }, user } } : { Whoami: { user } };
-      const response = Buffer.from(JSON.stringify({ requestId: envelope.requestId, result })); const header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(response.length, 2); socket.write(Buffer.concat([header, response]));
+      const response = serverMessage({ requestId: envelope.requestId, result }); assert.ok(response.length < 126);
+      socket.write(Buffer.concat([Buffer.from([0x82, response.length]), response]));
     } });
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done)); const address = server.address(); assert.ok(address !== null && typeof address !== 'string'); origin = `http://127.0.0.1:${address.port}`;

@@ -4,13 +4,15 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import type { RawFileInfo } from '../../generated/typescript/chronicle/api/RawFileInfo.js';
-import type { RawManifest } from '../../generated/typescript/chronicle/api/RawManifest.js';
+import { RawManifest } from '../../generated/typescript/chronicle/api/RawManifest.js';
+import { Failure } from '../../generated/typescript/chronicle/api/Failure.js';
+import { decodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 import { CliError, RemoteError, remoteFailure } from './errors.js';
 import { integer, option, type Arguments } from './commands.js';
 import { MAX_BYTES, sessionCookie, type Session } from './files.js';
-import { isObject, parseJson } from './json.js';
-import { httpFault, JSON_CONTENT_TYPE, type Http } from './transport.js';
-import { decodeWire, sameUuid, uuid } from './wire.js';
+import { isObject } from './json.js';
+import { httpFault, type Http } from './transport.js';
+import { sameUuid, uuid } from './wire.js';
 /** Bytes per range request of a download: at 2 MB/s one request ends well inside a 60 s gateway deadline. */
 export const RAW_RANGE_BYTES = 64 * 1024 * 1024;
 /** A range answered 503 (all of the server's downloads in use) with a Retry-After is requested again, after that many seconds
@@ -53,9 +55,8 @@ function absent(target: string): void {
 }
 async function manifest(http: Http, session: Session, request: RawDownload): Promise<RawManifest> {
   const missingRoute = new CliError('version-mismatch', `The server at ${http.origin} has no raw download API (it predates it): upgrade the server; \`chronicle raw\` without --output still returns revisions up to the server's raw read bound.`);
-  const { data } = await http.request(`/api/raw/${request.sessionId}${request.revision === null ? '' : `/${request.revision}`}`, 'GET', null, { session, actor: false }, false, { missingRoute });
+  const { data: value } = await http.ueba(`/api/raw/${request.sessionId}${request.revision === null ? '' : `/${request.revision}`}`, null, RawManifest.binCodec(), { session, actor: false }, false, { missingRoute });
   const invalid = (): never => { throw new CliError('protocol-error', 'The raw manifest does not match the requested session and revision or the current API.'); };
-  let value: RawManifest; try { value = decodeWire('RawManifest', data); } catch { return invalid(); }
   if (!sameUuid(request.sessionId, value.sessionId) || value.revision < 1 || (request.revision !== null && value.revision !== request.revision) || value.files.length === 0) invalid();
   value.files.forEach((file, index) => { if (file.index !== index || !SHA256_HEX.test(file.sha256) || file.bytes < 0n || file.bytes > BigInt(Number.MAX_SAFE_INTEGER)) invalid(); });
   return value;
@@ -165,21 +166,21 @@ async function rejection(response: Response, path: string, session: Session, req
   if (response.status === 200) return discarded(new CliError('protocol-error', `The server answered the whole file instead of range ${requested}: the file no longer has the manifest's ETag.`));
   if (response.status === 416) return discarded(new CliError('protocol-error', `The server found range ${requested} beyond the file: the file is shorter than its manifest.`));
   const mismatch = new CliError('protocol-error', 'HTTP failure does not match the current route-specific fault protocol.');
-  const text = JSON_CONTENT_TYPE.test(response.headers.get('content-type') ?? '') ? await failureText(response) : null;
-  if (text === null) return discarded(mismatch);
+  const bytes = response.headers.get('content-type')?.toLowerCase() === UEBA_MEDIA_TYPE ? await failureBytes(response) : null;
+  if (bytes === null) return discarded(mismatch);
   let fault: { code: string; message: string };
-  try { fault = httpFault(path, parseJson(text), response.status); } catch { return mismatch; }
+  try { fault = httpFault(path, decodeUeba(Failure.binCodec(), bytes), response.status); } catch { return mismatch; }
   const failure = remoteFailure(fault.code, { message: fault.message, secrets: [session.cookie] }); const retryAfter = response.headers.get('retry-after');
   return response.status === 503 && failure instanceof RemoteError && retryAfter !== null && /^\d{1,9}$/.test(retryAfter) ? new Busy(failure, Number(retryAfter)) : failure;
 }
-/** The body of an error answer, at most MAX_BYTES of UTF-8, else null. */
-async function failureText(response: Response): Promise<string | null> {
+/** The body of an error answer, at most MAX_BYTES, else null. */
+async function failureBytes(response: Response): Promise<Uint8Array | null> {
   if (response.body === null) return null;
   const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let size = 0;
   try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; size += chunk.value.length; if (size > MAX_BYTES) return null; chunks.push(chunk.value); } }
   catch { return null; }
   finally { await reader.cancel().catch(() => {}); }
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); } catch { return null; }
+  return Buffer.concat(chunks, size);
 }
 export interface RawResult { sessionId: string; revision: number; file: number; path: string; bytes: string; sha256: string }
 /** Spec §1.5: the manifest pins the revision; the file arrives in RAW_RANGE_BYTES range requests (each bounded by

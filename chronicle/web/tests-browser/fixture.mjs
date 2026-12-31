@@ -1,8 +1,23 @@
 import * as api from '../src/api.ts';
+import assert from 'node:assert/strict';
+import { decodeAccountRequest, encodeAccountResponse } from 'account-web/account-ueba.js';
+import { encodeModelsResponse } from 'models-web/models-ueba.js';
 import { createHash } from 'node:crypto';
 import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.ts';
 import { connectionConfig } from '../src/transport/types.ts';
 const context = BaboonCodecContext.Default;
+export function structuredRequest(request, hasBody = request.method() !== 'GET') {
+  assert.equal(request.headers().accept, api.UEBA_MEDIA_TYPE);
+  assert.equal(request.headers()['content-type'], hasBody ? api.UEBA_MEDIA_TYPE : undefined);
+  const data = request.postDataBuffer(); assert.equal(data !== null, hasBody);
+  return data;
+}
+function replyBytes(route, status, bytes, headers = {}) {
+  return route.fulfill({ status, contentType: api.UEBA_MEDIA_TYPE, headers: { 'Cache-Control': 'no-store', ...headers }, body: Buffer.from(bytes) });
+}
+export function replyUeba(route, status, value, headers) {
+  return replyBytes(route, status, api.encodeUeba(value.constructor.binCodec(), value), headers);
+}
 /**
  * Query string of one fixture page load (harness.html, goal50.html) that replaces the named production connection settings
  * (parsed by connection-timing.tsx). Pages load with production timing by default.
@@ -71,7 +86,7 @@ export class ChronicleFixture {
   }
   user = new api.UserInfo('alice', 'alice', [api.Scope.Read, api.Scope.Raw]);
   version = new api.VersionInfo(api.ClientEnvelope.BaboonDomainVersion, api.ClientEnvelope.BaboonDomainVersion, [api.ClientEnvelope.BaboonDomainVersion]);
-  // The Archive reader a Hello that asks is told (the server's `search.index`); undefined: a server that predates the question answers the ordinary Hello.
+  // The Archive reader a Hello that asks is told (the server's `search.index`); undefined: an ordinary Hello.
   archiveReader = undefined;
   sockets = []; calls = []; requests = []; receipts = new Map(); tokens = []; staticTokens = []; collectors = []; collectionDenied = false;
   groups = [new api.GroupInfo(ID.group, 'Systems workshop', 'alice', ['alice', 'bob']), new api.GroupInfo(ID.otherGroup, 'Research circle', 'bob', ['bob', 'alice'])];
@@ -269,7 +284,7 @@ export class ChronicleFixture {
   whoamiFailure = null;
   refreshStatus = 200; refreshTtl = '2592000'; refreshRequests = [];
   goal50Operation = undefined;
-  accountRequests = [];
+  accountRequests = []; serveAdminProfile = false;
   // The plane of the dashboards' Models view (/api/models/v1). `models`: null for a server without the view, which
   // answers every request under the path as the server answers a path it does not have, 404 without a Failure (the
   // default: the section Models is then today's in every scene that does not say otherwise); else the two answers of a
@@ -281,29 +296,37 @@ export class ChronicleFixture {
   releaseModelsQuestion() { this.#modelsQuestionHeld.resolve(); }
   async install(page) {
     await page.route(`**${MODELS_API}{,/**}`, async route => {
+      structuredRequest(route.request());
       const path = new URL(route.request().url()).pathname, resource = path === MODELS_API ? 'summary' : path.slice(MODELS_API.length + 1);
       const question = resource === 'summary' && !this.modelsRequests.includes('summary');
       this.modelsRequests.push(resource); this.#changed();
       if (question && this.modelsQuestion === 'unanswered') return;
       if (question && this.modelsQuestion === 'held') await this.#modelsQuestionHeld.promise;
-      const refuse = (status, code) => route.fulfill({ status, contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(api.Failure_JsonCodec.instance.encode(context, new api.Failure(code, code))) });
+      const refuse = (status, code) => replyBytes(route, status, encodeModelsResponse(path, status, { code, message: code }));
       if (this.models === null) return route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' });
       if (!this.signedIn || this.mode === 'unauthorized') return refuse(401, 'unauthorized');
       const answer = resource === 'summary' ? this.models.summary : resource.startsWith(MODELS_HISTORY) ? this.models.history[resource.slice(MODELS_HISTORY.length)] : undefined;
-      return answer === undefined ? refuse(404, 'not-found') : route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(answer) });
+      return answer === undefined ? refuse(404, 'not-found') : replyBytes(route, 200, encodeModelsResponse(path, 200, answer));
     });
     await page.route('**/api/account/v1{,/**}', route => {
       const request = route.request(), path = new URL(request.url()).pathname;
-      const body = request.postDataJSON(); this.accountRequests.push({ path, method: request.method(), body });
+      const bytes = structuredRequest(request);
+      const body = bytes === null ? null : decodeAccountRequest(request.method(), path, bytes);
+      this.accountRequests.push({ path, method: request.method(), body });
       const user = () => ({ id: this.user.id, login: this.user.login, displayName: this.user.login, actor: `actor-${this.user.id}` });
       const token = (info, source) => ({ id: info.id, name: info.name, source, createdAt: info.createdAt, revoked: info.revoked, scopes: info.scopes });
-      const reply = (status, data, headers = {}) => route.fulfill({ status, contentType: 'application/json', headers: { 'Cache-Control': 'no-store', ...headers }, body: JSON.stringify(data) });
+      const reply = (status, data, headers) => replyBytes(route, status, encodeAccountResponse(request.method(), path, status, data), headers);
       if (path.endsWith('/login')) {
         if (!['alice', 'bob'].includes(body.login) || body.password !== 'synthetic-password') return reply(401, { error: { code: 'unauthorized', message: 'Invalid credentials' } });
         this.user = new api.UserInfo(body.login, body.login, [api.Scope.Read, api.Scope.Raw]); this.signedIn = true; this.mode = 'normal';
         return reply(200, { user: user() }, { 'Set-Cookie': 'chronicle_session=synthetic; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000' });
       }
-      // Today's server has five account endpoints; policy, profile and administration answer 404 (degraded mode).
+      if (this.serveAdminProfile && path.endsWith('/profile') && this.signedIn) {
+        assert.equal(request.headers()['x-account-request'], '1');
+        return reply(200, { user: user(), source: 'declarative', admin: true, email: null, totp: { required: false, state: 'none' },
+          manage: { email: false, password: false, totp: false, users: true, enrollment: false, reset: false } });
+      }
+      // By default only five account endpoints exist; policy, profile and administration answer 404 (degraded mode).
       if (request.method() === 'GET' && path !== '/api/account/v1') return reply(404, { error: { code: 'not-found', message: 'Not found' } });
       if (!this.signedIn || this.mode === 'unauthorized') return reply(401, { error: { code: 'unauthorized', message: 'Sign in' } });
       if (request.method() === 'GET') return reply(200, { user: user(), tokens: [...this.staticTokens.map(info => token(info, 'configured')), ...this.tokens.map(info => token(info, 'issued'))], scopes: [api.Scope.Ingest, api.Scope.Read, api.Scope.Raw] });
@@ -326,27 +349,35 @@ export class ChronicleFixture {
     });
     // Synthetic renewal server; real backend cookie/revocation semantics are tested separately.
     await page.route('**/api/session/refresh', route => {
-      this.refreshRequests.push({ method: route.request().method(), headers: route.request().headers(), body: route.request().postData() });
-      return route.fulfill({ status: this.refreshStatus, contentType: 'application/json', headers: this.refreshStatus === 200 ? { 'X-Chronicle-Session-Ttl-Seconds': this.refreshTtl, 'Set-Cookie': `chronicle_session=synthetic; HttpOnly; SameSite=Strict; Path=/; Max-Age=${this.refreshTtl}` } : {}, body: JSON.stringify(api.UserInfo_JsonCodec.instance.encode(context, this.user)) });
+      this.refreshRequests.push({ method: route.request().method(), headers: route.request().headers(), body: structuredRequest(route.request(), false) });
+      if (this.refreshStatus !== 200) return replyUeba(route, this.refreshStatus, new api.Failure(this.refreshStatus === 401 ? 'unauthorized' : 'unavailable', 'Renewal failed'));
+      return replyUeba(route, 200, this.user, { 'X-Chronicle-Session-Ttl-Seconds': this.refreshTtl, 'Set-Cookie': `chronicle_session=synthetic; HttpOnly; SameSite=Strict; Path=/; Max-Age=${this.refreshTtl}` });
     });
     await page.route('**/api/login', route => {
-      const request = api.LoginRequest_JsonCodec.instance.decode(context, route.request().postDataJSON());
-      if (!['alice', 'bob'].includes(request.login) || request.password !== 'synthetic-password') return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify(api.Failure_JsonCodec.instance.encode(context, new api.Failure('unauthorized', 'Invalid credentials'))) });
+      const request = api.decodeUeba(api.LoginRequest.binCodec(), structuredRequest(route.request()));
+      if (!['alice', 'bob'].includes(request.login) || request.password !== 'synthetic-password') return replyUeba(route, 401, new api.Failure('unauthorized', 'Invalid credentials'));
       this.user = new api.UserInfo(request.login, request.login, [api.Scope.Read, api.Scope.Raw]);
       this.signedIn = true; this.mode = 'normal';
-      return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Set-Cookie': 'chronicle_session=synthetic; HttpOnly; SameSite=Strict; Path=/' }, body: JSON.stringify(api.LoginResponse_JsonCodec.instance.encode(context, new api.LoginResponse(this.user, this.version))) });
+      return replyUeba(route, 200, new api.LoginResponse(this.user, this.version), { 'Set-Cookie': 'chronicle_session=synthetic; HttpOnly; SameSite=Strict; Path=/' });
     });
     await page.routeWebSocket('**/api/ws', socket => {
       const entry = { socket, mode: this.mode, closed: false }; this.sockets.push(entry); this.#changed();
       socket.onClose(() => { entry.closed = true; });
+      let first = true;
+      const wire = message => Buffer.from(api.encodeUeba(api.ServerEnvelope.binCodec(), message));
       socket.onMessage(data => {
-        const envelope = api.ClientEnvelope_JsonCodec.instance.decode(context, JSON.parse(String(data)));
+        assert.ok(Buffer.isBuffer(data));
+        const envelope = api.decodeUeba(first ? api.ArchiveHelpOffer.binCodec() : api.ClientEnvelope.binCodec(), data);
+        assert.equal(envelope.operation instanceof api.Operation_Hello, first);
+        if (first) assert.equal(envelope.wantArchiveReader, true);
+        first = false;
         this.calls.push(envelope); this.requests.push({ userId: this.user.id, envelope }); this.#changed(); const operation = envelope.operation;
         if (entry.mode === 'blackhole' || this.mode === 'outage') return;
-        const send = result => socket.send(JSON.stringify(api.ServerEnvelope_JsonCodec.instance.encode(context, new api.ServerEnvelope(envelope.requestId, result))));
+        const send = result => socket.send(wire(new api.ServerEnvelope(envelope.requestId, result)));
+        if (this.mode === 'text') { socket.send(JSON.stringify({ requestId: envelope.requestId, result: { Hello: { versions: this.version, user: this.user } } })); return; }
         if (this.mode === 'unauthorized' || !this.signedIn) { send(new api.Result_Error(new api.Failure('unauthorized', 'Your session expired. Sign in again.'))); return; }
         if (this.mode === 'version') { send(new api.Result_Error(new api.Failure('version-mismatch', 'Dashboard update required'))); return; }
-        if (operation instanceof api.Operation_Hello) { send(this.archiveReader !== undefined && JSON.parse(String(data)).wantArchiveReader === true ? new api.Result_HelloWithArchiveReader(this.version, this.user, this.archiveReader) : new api.Result_Hello(this.version, this.user)); return; }
+        if (operation instanceof api.Operation_Hello) { send(this.archiveReader !== undefined && envelope.wantArchiveReader === true ? new api.Result_HelloWithArchiveReader(this.version, this.user, this.archiveReader) : new api.Result_Hello(this.version, this.user)); return; }
         if (operation instanceof api.Operation_Ping) { send(new api.Result_Pong(operation.nonce)); return; }
         if (operation instanceof api.Operation_Pong) return;
         if (operation instanceof api.Operation_Whoami) { send(this.whoamiFailure === null ? new api.Result_Whoami(this.user) : new api.Result_Error(new api.Failure('unavailable', this.whoamiFailure))); return; }
@@ -360,8 +391,8 @@ export class ChronicleFixture {
           if (this.archiveFailure !== null) { send(new api.Result_Error(new api.Failure('invalid', this.archiveFailure))); return; }
           const result = this.archiveResult(operation.query), reply = () => {
             if (!this.archiveRelevanceMissing) { send(new api.Result_Archive(result)); return; }
-            const wire = api.ServerEnvelope_JsonCodec.instance.encode(context, new api.ServerEnvelope(envelope.requestId, new api.Result_Archive(result)));
-            delete wire.result.Archive.result.relevanceOrdered; socket.send(JSON.stringify(wire));
+            // Deliberately omit the final relevanceOrdered bit.
+            socket.send(wire(new api.ServerEnvelope(envelope.requestId, new api.Result_Archive(result))).subarray(0, -1));
           };
           if (this.holdArchive || (this.holdArchiveCursor && operation.query.cursor !== undefined)) this.pendingArchive.push(reply); else reply();
           return;

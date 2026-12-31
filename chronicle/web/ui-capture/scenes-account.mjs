@@ -3,6 +3,7 @@
 // only scroller; there is no account dialog any more.
 import { PRIMARY, withScene, settle, sleep } from './lib.mjs';
 import { seededFixture } from './seed.mjs';
+import { encodeAccountResponse, UEBA_MEDIA_TYPE } from 'account-web/account-ueba.js';
 
 const GET_ACCOUNT = '**/api/account/v1';
 const ACCOUNT_DELAY_MS = 4000;
@@ -24,7 +25,7 @@ export function registerAccount(scenario) {
       await page.getByRole('button', { name: 'alice', exact: true }).click(); await page.getByRole('menuitem', { name: 'Access tokens', exact: true }).click(); await settle(page, 500);
       await shot('account', '', 'Access tokens while the account read is in flight', `delay GET /api/account/v1 by ${ACCOUNT_DELAY_MS} ms`, { file: 'account-settings-tokens-loading-1440.png' });
     });
-    await withScene(ctx, variant, { fixture: seededFixture(), install: async page => { await page.route(GET_ACCOUNT, route => route.request().method() === 'GET' ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'unavailable' } }) }) : route.fallback()); } }, async ({ page, shot }) => {
+    await withScene(ctx, variant, { fixture: seededFixture(), install: async page => { await page.route(GET_ACCOUNT, route => route.request().method() === 'GET' ? route.fulfill({ status: 500, contentType: UEBA_MEDIA_TYPE, body: Buffer.from(encodeAccountResponse('GET', '/api/account/v1', 500, { error: { code: 'unavailable', message: 'unavailable' } })) }) : route.fallback()); } }, async ({ page, shot }) => {
       await page.getByRole('button', { name: 'alice', exact: true }).click(); await page.getByRole('menuitem', { name: 'Access tokens', exact: true }).click(); await page.locator('[data-account-outlet] .notice').first().waitFor(); await settle(page, 300);
       await shot('account', '', 'Account read fails with HTTP 500', 'GET /api/account/v1 -> 500', { file: 'account-settings-tokens-error-1440.png' });
     });

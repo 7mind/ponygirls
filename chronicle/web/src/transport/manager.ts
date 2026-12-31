@@ -1,6 +1,6 @@
 import { RequestFailure } from './types.ts';
 import type { ArchiveReader } from '../archive-reader-help.ts';
-import type { Dependencies, ManagerStats, RequestOptions, Socket, SocketState, Protocol, StopReason, LifecycleEvent, RttSample, TransportEvent } from './types.ts';
+import type { Dependencies, Frame, ManagerStats, RequestOptions, Socket, SocketState, Protocol, StopReason, LifecycleEvent, RttSample, TransportEvent } from './types.ts';
 interface Channel<Operation, Result> {
   id: number; socket: Socket; protocol: Protocol<Operation, Result>; state: SocketState;
   negotiated: boolean; archiveReader: ArchiveReader | null; staleEpoch: number; createdAt: number; deadline: number; deadlineStartedAt: number;
@@ -77,8 +77,16 @@ export class ConnectionManager<Operation, Result> {
         pending.reject(this.failure('delivery' in options && options.delivery === 'once' ? 'Request deadline exceeded; one-shot delivery is unknown and must not be automatically repeated' : 'Request deadline exceeded; reload reads or look up the mutation receipt', 'timeout', options));
         this.stale(channel, 'request timeout');
       }, 'timeoutMillis' in options ? options.timeoutMillis : this.deps.config.requestTimeout);
+      // An unencodable local input (e.g. a malformed generation UUID from an address)
+      // cannot have been sent. It must not disconnect the channel or affect other requests.
+      let frame: Frame;
+      try { frame = channel.protocol.request(id, operation); }
+      catch {
+        this.cancel(timer);
+        reject(new RequestFailure('Invalid request data', 'invalid', 'failed', options.receiptId)); return;
+      }
       this.pending.set(id, { socketId: channel.id, generation: this.generation, timer, options, resolve, reject });
-      try { channel.socket.send(channel.protocol.request(id, operation)); }
+      try { channel.socket.send(frame); }
       catch { this.failChannel(channel, 'Send failed'); this.dead(channel, 1006, 'Send failed', false); }
     });
   }
@@ -147,7 +155,7 @@ export class ConnectionManager<Operation, Result> {
     }, this.deps.config.connectTimeout, channel);
     this.log(`Socket ${channel.id}: NEW${retry ? `, attempt ${this.attempts}/${this.deps.config.maxAttempts}` : ''}`);
   }
-  private message(channel: Channel<Operation, Result>, data: string): void {
+  private message(channel: Channel<Operation, Result>, data: Uint8Array): void {
     if (this.destroyed || channel.state === 'DEAD') return;
     try {
       const message = channel.protocol.decode(data);

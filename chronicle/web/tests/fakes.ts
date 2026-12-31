@@ -1,4 +1,4 @@
-import type { Scheduler, Lifecycle, LifecycleEvent, Socket, Protocol, ConnectionConfig } from '../src/transport/types.ts';
+import type { Scheduler, Lifecycle, LifecycleEvent, Socket, Protocol, ConnectionConfig, Frame } from '../src/transport/types.ts';
 import { connectionConfig } from '../src/transport/types.ts';
 import type { ArchiveReader } from '../src/archive-reader-help.ts';
 export class Clock implements Scheduler {
@@ -33,23 +33,25 @@ export class Page implements Lifecycle {
 export class FakeSocket implements Socket {
   readyState = 0;
   onopen: (() => void) | null = null;
-  onmessage: ((data: string) => void) | null = null;
+  onmessage: ((data: Frame) => void) | null = null;
   onclose: ((code: number, reason: string) => void) | null = null;
   onerror: (() => void) | null = null;
-  sent: string[] = [];
-  send(data: string) { if (this.readyState !== 1) throw new Error('not open'); this.sent.push(data); }
+  frames: Frame[] = [];
+  get sent(): string[] { return this.frames.map(bytes => new TextDecoder().decode(bytes)); }
+  send(data: Frame) { if (this.readyState !== 1) throw new Error('not open'); this.frames.push(data); }
   open() { this.readyState = 1; if (this.onopen) this.onopen(); }
-  receive(data: string) { if (this.onmessage) this.onmessage(data); }
+  receive(data: string | Frame) { this.onmessage?.(typeof data === 'string' ? textFrame(data) : data); }
   close(code: number, reason: string) { this.readyState = 3; if (this.onclose) this.onclose(code, reason); }
   ping() { const ping = this.sent.filter(s => s.startsWith('ping ')).at(-1); if (!ping) throw new Error('no ping'); return ping; }
   alive() { this.open(); this.receive('negotiated'); this.receive(this.ping().replace('ping ', 'pong ')); }
 }
 // A test-only semantic protocol. Production uses Baboon codecs, never this fixture grammar.
+const textFrame = (text: string) => new TextEncoder().encode(text);
 export const protocol: Protocol<string, string> = {
-  hello: () => 'hello', ping: (n, at) => `ping ${n} ${at}`, pong: (_id, n, at) => `pong ${n} ${at}`,
-  request: (id, op) => `request ${id} ${op}`,
+  hello: () => textFrame('hello'), ping: (n, at) => textFrame(`ping ${n} ${at}`), pong: (_id, n, at) => textFrame(`pong ${n} ${at}`),
+  request: (id, op) => textFrame(`request ${id} ${op}`),
   decode(data) {
-    const [kind, a, b] = data.split(' ');
+    const [kind, a, b] = new TextDecoder().decode(data).split(' ');
     if (kind === 'negotiated') return a === undefined ? { kind } : { kind, archiveReader: a as ArchiveReader };
     if (kind === 'pong') return { kind, nonce: a!, at: Number(b) };
     if (kind === 'ping') return { kind, id: 'server-id', nonce: a!, at: Number(b) };
