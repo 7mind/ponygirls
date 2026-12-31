@@ -31,6 +31,18 @@ def prepare(root: Path) -> None:
 
     runtime = ts / 'BaboonSharedRuntime.ts'
     text = runtime.read_text()
+    # TextEncoder and DataView otherwise normalize invalid JS inputs into different, valid messages.
+    for primitive, ts_type, invalid in (
+        ('Bool', 'boolean', 'typeof value !== "boolean"'),
+        ('I32', 'number', '!Number.isInteger(value) || value < -2147483648 || value > 2147483647'),
+        ('I64', 'bigint', 'typeof value !== "bigint" || BigInt.asIntN(64, value) !== value'),
+        ('F64', 'number', '!Number.isFinite(value)'),
+        ('String', 'string', r'typeof value !== "string" || /[\ud800-\udfff]/u.test(value)'),
+        ('Uuid', 'string', 'typeof value !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)'),
+    ):
+        signature = f'static write{primitive}(writer: BaboonBinWriter, value: {ts_type}): void {{'
+        guard = f'if ({invalid}) throw new BaboonEncoderFailure("invalid UEBA {primitive}");'
+        text = replace_once(text, signature, f'{signature}\n        {guard}')
     text = replace_once(text, 'const textDecoder = new TextDecoder();', 'const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });')
     text = replace_once(text, 'const slice = this.buf.slice(this.pos, this.pos + length);', '''if (length < 0 || length > this.remaining()) throw new BaboonDecoderFailure("invalid UEBA byte length");
         const slice = this.buf.slice(this.pos, this.pos + length);''')

@@ -474,6 +474,8 @@ export class BinTools {
     }
     // --- Writers ---
     static writeBool(writer, value) {
+        if (typeof value !== "boolean")
+            throw new BaboonEncoderFailure("invalid UEBA Bool");
         writer.writeByte(value ? 1 : 0);
     }
     static writeByte(writer, value) {
@@ -486,9 +488,13 @@ export class BinTools {
         writer.writeI16(value);
     }
     static writeI32(writer, value) {
+        if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
+            throw new BaboonEncoderFailure("invalid UEBA I32");
         writer.writeI32(value);
     }
     static writeI64(writer, value) {
+        if (typeof value !== "bigint" || BigInt.asIntN(64, value) !== value)
+            throw new BaboonEncoderFailure("invalid UEBA I64");
         writer.writeI64(value);
     }
     static writeU8(writer, value) {
@@ -507,6 +513,8 @@ export class BinTools {
         writer.writeF32(value);
     }
     static writeF64(writer, value) {
+        if (!Number.isFinite(value))
+            throw new BaboonEncoderFailure("invalid UEBA F64");
         writer.writeF64(value);
     }
     static writeDecimal(writer, value) {
@@ -533,6 +541,8 @@ export class BinTools {
         BinTools.writeI32(writer, flags | 0);
     }
     static writeString(writer, value) {
+        if (typeof value !== "string" || /[\ud800-\udfff]/u.test(value))
+            throw new BaboonEncoderFailure("invalid UEBA String");
         const bytes = textEncoder.encode(value);
         // VLQ (7-bit variable-length) encoding for length
         let len = bytes.length;
@@ -551,6 +561,8 @@ export class BinTools {
         writer.writeBytes(value);
     }
     static writeUuid(writer, value) {
+        if (typeof value !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value))
+            throw new BaboonEncoderFailure("invalid UEBA Uuid");
         // .NET GUID mixed-endian format
         const hex = value.replace(/-/g, "");
         const bytes = new Uint8Array(16);
