@@ -37,7 +37,7 @@ function raw(wire: WireAccess, method: "GET" | "POST", path: string, headers: Ou
   const issue = url.protocol === "https:" ? httpsRequest : httpRequest;
   const length = body === undefined || headers["Transfer-Encoding"] !== undefined ? {} : { "Content-Length": body.byteLength };
   return new Promise((resolve, reject) => {
-    const outgoing = issue(url, { method, headers: { ...headers, ...length } }, (response) => {
+    const outgoing = issue(url, { method, headers: { ...headers, ...length }, agent: headers.Connection === "close" ? false : undefined }, (response) => {
       const chunks: Buffer[] = [];
       let size = 0;
       response.on("data", (chunk: Buffer) => {
@@ -48,7 +48,10 @@ function raw(wire: WireAccess, method: "GET" | "POST", path: string, headers: Ou
       response.on("end", () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }));
       response.on("error", reject);
     });
-    outgoing.on("error", reject);
+    outgoing.on("error", (error) => {
+      const transfer = headers["Transfer-Encoding"] ?? "fixed";
+      reject(new Error(`${method} ${url.pathname} (${transfer}, ${body?.byteLength ?? 0} bytes, reused socket: ${outgoing.reusedSocket})`, { cause: error }));
+    });
     outgoing.end(body);
   });
 }
@@ -214,7 +217,10 @@ export function wireCases(scenario: Scenario): void {
     // Between the search cap and either fixture's ordinary cap. The same bytes get as far as the history decoder.
     const medium = Buffer.alloc(24 * 1024);
     const large = Buffer.alloc(64 * 1024);
-    for (const headers of [bearer(wire), { ...bearer(wire), "Transfer-Encoding": "chunked" }]) {
+    // A server can close after refusing a body it did not finish consuming. Each probe must observe its own
+    // response, not race the previous connection's close in Node's keep-alive pool.
+    const single = { ...bearer(wire), Connection: "close" };
+    for (const headers of [single, { ...single, "Transfer-Encoding": "chunked" }]) {
       assertFailure(await send(wire, "POST", OPERATIONS.search.path, headers, medium), FAILURE_CODE.tooLarge);
       assertFailure(await send(wire, "POST", OPERATIONS.history.path, headers, medium), FAILURE_CODE.invalid);
       assertFailure(await send(wire, "POST", OPERATIONS.history.path, headers, large), FAILURE_CODE.tooLarge);
