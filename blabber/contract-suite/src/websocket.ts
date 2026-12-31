@@ -1,15 +1,15 @@
 /**
  * Just enough of RFC 6455 for the live socket: the frame codec, the handshake's accept value, and a raw client over
- * TCP that sends exactly the request and the frames a case asks for (a fragment, a binary frame, a heartbeat left
+ * TCP that sends exactly the request and the frames a case asks for (a fragment, a legacy text frame, a heartbeat left
  * unanswered), which a browser's WebSocket cannot. The loopback bridge serves the in-memory service's socket with the
  * same codec (`memory/bridge.ts`).
  */
 import { createHash, randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
-import { Failure, Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import type { Failure } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { readFailure } from "./http.ts";
 import { LIVE_CLOSE, LiveConnection, type LiveWire } from "./live.ts";
-import { CODEC_CONTEXT } from "./operations.ts";
-import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
 
 export const OPCODE = { continuation: 0x0, text: 0x1, binary: 0x2, close: 0x8, ping: 0x9, pong: 0xa } as const;
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -19,6 +19,8 @@ const SHORT_LENGTH = 125;
 const LENGTH_16 = 126;
 const LENGTH_64 = 127;
 const CLOSE_CODE_BYTES = 2;
+const MAX_HANDSHAKE_BYTES = 64 * 1024;
+const MAX_FRAME_BYTES = 64 * 1024; // Config.MaxLiveFrameBytes
 
 export interface WireFrame {
   final: boolean;
@@ -123,7 +125,7 @@ export function upgradeHeaders(key: string): Array<[string, string]> {
 /** The answer to a request of the live route: a socket (status 101), or a refusal with its status and body. */
 export type LiveAnswer =
   | { kind: "switched"; socket: RawLiveSocket }
-  | { kind: "refused"; status: number; failure: Failure | null; body: string };
+  | { kind: "refused"; status: number; failure: Failure | null; cacheControl: string | undefined };
 
 /** A client socket over TCP: masks its frames and counts the frames it sent and received. */
 export class RawLiveSocket implements LiveWire {
@@ -142,18 +144,20 @@ export class RawLiveSocket implements LiveWire {
     this.tcp = tcp;
     this.localPort = tcp.localPort ?? 0;
     this.connection = new LiveConnection(this, quiet === null ? null : quiet(this));
-    const reader = new FrameReader(Number.MAX_SAFE_INTEGER);
+    const reader = new FrameReader(MAX_FRAME_BYTES);
     const take = (chunk: Buffer): void => {
       for (const read of reader.push(chunk)) {
-        if (read.kind !== "frame") continue;
+        if (this.connection.isClosed) return;
+        if (read.kind === "oversized") return this.connection.invalidFrame(LIVE_CLOSE.fragmented);
         this.received += 1;
         const frame = read.frame;
-        if (frame.opcode === OPCODE.text) this.connection.text(frame.payload.toString("utf8"));
+        if (!frame.final || frame.opcode === OPCODE.continuation) return this.connection.invalidFrame(LIVE_CLOSE.fragmented);
+        if (frame.opcode === OPCODE.binary) this.connection.binary(frame.payload);
         else if (frame.opcode === OPCODE.ping) this.connection.pinged(frame.payload);
         else if (frame.opcode === OPCODE.close) {
           this.connection.closed(closeCode(frame.payload));
           this.end();
-        } else throw new Error(`the server sent a frame of opcode ${frame.opcode}`);
+        } else return this.connection.invalidFrame(LIVE_CLOSE.unsupported);
       }
     };
     tcp.on("data", take);
@@ -179,22 +183,22 @@ export class RawLiveSocket implements LiveWire {
     this.tcp.write(encodeFrame(frame, true));
   }
 
-  text(text: string, final: boolean): void {
-    this.write({ final, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") });
+  binary(bytes: Uint8Array, final: boolean): void {
+    this.write({ final, opcode: OPCODE.binary, payload: Buffer.from(bytes) });
   }
 
-  burst(texts: readonly string[]): void {
+  burst(frames: readonly Uint8Array[]): void {
     if (this.tcp.destroyed || this.tcp.writableEnded) return;
-    this.sent += texts.length;
-    this.tcp.write(Buffer.concat(texts.map((text) => encodeFrame({ final: true, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") }, true))));
+    this.sent += frames.length;
+    this.tcp.write(Buffer.concat(frames.map((bytes) => encodeFrame({ final: true, opcode: OPCODE.binary, payload: Buffer.from(bytes) }, true))));
   }
 
-  binary(): void {
-    this.write({ final: true, opcode: OPCODE.binary, payload: Buffer.from([1]) });
+  text(text: string): void {
+    this.write({ final: true, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") });
   }
 
   continuation(): void {
-    this.write({ final: true, opcode: OPCODE.continuation, payload: Buffer.from("{", "utf8") });
+    this.write({ final: true, opcode: OPCODE.continuation, payload: Buffer.from([0]) });
   }
 
   pong(payload: Uint8Array): void {
@@ -226,7 +230,7 @@ interface Head {
 function parseHead(raw: Buffer, end: number): Head {
   const lines = raw.subarray(0, end).toString("latin1").split("\r\n");
   const status = /^HTTP\/1\.1 (\d{3})/.exec(lines[0] ?? "");
-  if (status === null) throw new Error(`not an HTTP/1.1 response: ${lines[0]}`);
+  if (status === null) throw new Error("not an HTTP/1.1 response");
   const headers = new Map<string, string[]>();
   for (const line of lines.slice(1)) {
     const colon = line.indexOf(":");
@@ -236,15 +240,20 @@ function parseHead(raw: Buffer, end: number): Head {
   return { status: Number(status[1]), headers, rest: raw.subarray(end + 4) };
 }
 
-function dechunk(body: Buffer): Buffer {
+/** Null until the terminating chunk. Never search for a delimiter inside the binary payload. */
+function dechunk(body: Buffer): Buffer | null {
   const parts: Buffer[] = [];
   let at = 0;
   for (;;) {
     const lineEnd = body.indexOf("\r\n", at);
+    if (lineEnd < 0) return null;
     const size = parseInt(body.subarray(at, lineEnd).toString("latin1"), 16);
+    if (!Number.isSafeInteger(size) || size < 0) return null;
+    at = lineEnd + 2 + size;
+    if (at + 2 > body.length || body[at] !== 13 || body[at + 1] !== 10) return null;
     if (size === 0) return Buffer.concat(parts);
-    parts.push(body.subarray(lineEnd + 2, lineEnd + 2 + size));
-    at = lineEnd + 2 + size + 2;
+    parts.push(body.subarray(lineEnd + 2, at));
+    at += 2;
   }
 }
 
@@ -266,23 +275,23 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
         return;
       }
       const body = head.headers.get("transfer-encoding")?.[0]?.toLowerCase() === "chunked" ? dechunk(head.rest) : head.rest;
-      const text = body.toString("utf8");
-      // Exactly a Failure of the contract (`blabber/api-shapes`), or none: the generated decoder alone accepts any object.
-      let json: unknown = null;
-      try {
-        json = JSON.parse(text);
-      } catch {
-        json = null;
+      const types = head.headers.get("content-type");
+      let failure: Failure | null = null;
+      if (body !== null && types?.length === 1 && types[0]!.toLowerCase() === UEBA_MEDIA_TYPE) {
+        try { failure = readFailure(head.status, body); } catch { /* not a typed refusal */ }
       }
-      const failure: Failure | null = conforms(SHAPES.Failure, json) ? Failure_JsonCodec.instance.decode(CODEC_CONTEXT, json) : null;
-      resolve({ kind: "refused", status: head.status, failure, body: text });
+      resolve({ kind: "refused", status: head.status, failure, cacheControl: head.headers.get("cache-control")?.join(", ") });
     };
     const onData = (chunk: Buffer): void => {
-      raw = Buffer.concat([raw, chunk]);
+      if ((head?.rest.length ?? raw.length) + chunk.length > MAX_HANDSHAKE_BYTES) {
+        tcp.destroy();
+        return reject(new Error("oversized live handshake"));
+      }
       if (head === null) {
+        raw = Buffer.concat([raw, chunk]);
         const end = raw.indexOf("\r\n\r\n");
         if (end < 0) return;
-        head = parseHead(raw, end);
+        try { head = parseHead(raw, end); } catch (error) { tcp.destroy(); return reject(error); }
         if (head.status === 101) {
           tcp.off("data", onData);
           tcp.off("end", finish);
@@ -300,7 +309,7 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
       }
       const length = head.headers.get("content-length")?.[0];
       const chunked = head.headers.get("transfer-encoding")?.[0]?.toLowerCase() === "chunked";
-      if ((length !== undefined && head.rest.length >= Number(length)) || (chunked && head.rest.includes("\r\n0\r\n\r\n"))) {
+      if ((length !== undefined && head.rest.length >= Number(length)) || (chunked && dechunk(head.rest) !== null)) {
         tcp.destroy();
         finish();
       }
@@ -311,8 +320,8 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
     tcp.on("error", reject);
     tcp.on("connect", () => {
       const lines = [`${method} ${path} HTTP/1.1`, `Host: ${url.host}`, ...headers.map(([name, value]) => `${name}: ${value}`)];
-      if (method === "POST") lines.push("Content-Type: application/json", "Content-Length: 2");
-      tcp.write(`${lines.join("\r\n")}\r\n\r\n${method === "POST" ? "{}" : ""}`);
+      if (method === "POST") lines.push("Content-Length: 0");
+      tcp.write(`${lines.join("\r\n")}\r\n\r\n`);
     });
   });
 }
