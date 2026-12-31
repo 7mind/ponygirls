@@ -2,7 +2,7 @@
 // <surface>-<state> so that captures match the mockup shots (account-<surface>-<state>-<width>.png).
 // `fixture(f)` adjusts the fake server, `hash` is the initial fragment, `steps(d)` drives the real views
 // into the state through the DOM (skipped with ?steps=0), `ready` is the CSS selector that marks the state.
-import { FAKE_ENROLLMENT_CODE, FAKE_PASSWORD, FAKE_TAKEN_USERNAME, FAKE_WRONG_CODE, withProviderSignIn } from './fake-server.js';
+import { FAKE_ENROLLMENT_CODE, FAKE_PASSWORD, FAKE_TAKEN_USERNAME, FAKE_WRONG_CODE, withDuplicates, withProviderSignIn } from './fake-server.js';
 
 const signedOut = f => { f.signedIn = false; };
 const LOGIN = 'form[data-account-login]';
@@ -45,6 +45,8 @@ function longStrings(f) {
 // provider sign-in made.
 const signInCard = (name, spec) => [name, { signedIn: false, hash: '', steps: async () => {}, ready: '[data-account-providers]', ...spec, fixture: f => { signedOut(f); withProviderSignIn(f); (spec.fixture ?? (() => {}))(f); } }];
 const administration = (name, spec) => [name, { signedIn: true, steps: async () => {}, fixture: withProviderSignIn, ...spec }];
+// The duplicates of declared users (fake-server.js, withDuplicates): the list, and the dialogs its rows open.
+const duplicates = (name, spec) => administration(name, { hash: '#account/users', fixture: withDuplicates, ready: 'dialog[open]', ...spec });
 function providerMadeProfile(f) {
   withProviderSignIn(f);
   Object.assign(f.user, { id: 'carol-diaz', login: 'carol-diaz', displayName: 'carol-diaz', actor: 'actor-carol-diaz' });
@@ -69,6 +71,11 @@ export const SCENARIOS = new Map([
   // The users' read held by the fake until a test releases it (pending[0]); and a read of the sign-in methods that fails.
   administration('users-read-held', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.hold = 'GET /admin/users'; } }),
   administration('sign-in-methods-failing', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.signInRead = 'error'; }, ready: 'tr[data-row-id="grace-lin"]' }),
+  duplicates('users-duplicates', { ready: 'tr[data-row-id="dmitri-2"]' }),
+  duplicates('users-duplicates-approve', { steps: d => d.click('Approve nora-3…') }),
+  duplicates('users-duplicates-approve-confirmed', { steps: async d => { await d.click('Approve nora-3…'); await d.click('This is another person than the declared user nora'); }, ready: 'dialog[open] button[type="submit"]:enabled' }),
+  duplicates('users-duplicates-link', { steps: async d => { await d.click('Actions for nora-2'); await d.click('Link to nora instead…'); } }),
+  duplicates('users-duplicates-delete', { steps: d => d.click('Delete dmitri-k…') }),
   // A server that has the view and no provider sign-in in its configuration.
   administration('sign-in-methods-off', { hash: '#account/sign-in', fixture: f => { f.signIn = { origin: null, sessionDays: null, otherwise: null, passwordForm: null, providers: [], rules: [], switches: { signup: true, approval: false, enrollment: false, reset: true } }; }, ready: '[data-view="sign-in"]' }),
   auth('default', {}),

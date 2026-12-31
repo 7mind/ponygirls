@@ -69,7 +69,7 @@ export function baseFixture(app) {
     // Provider sign-in: start 'ok' | 'gone' (404, and the policy loses the provider) | 'rate-limited' | 'unavailable';
     // `startLocation` is where an accepted start sends the browser; `signIn` is the reply of GET /admin/sign-in (null:
     // a server without the route), signInRead 'ok' | 'error' (500). The policy's `providers` and `passwordForm`, the profile's and the users'
-    // `identities` are members of those fixtures (withProviderSignIn).
+    // `identities` are members of those fixtures (withProviderSignIn); a user's `superseded`, `namesake` and `deletable` too (withDuplicates).
     // hold: '<METHOD> <path>': matching requests wait in `pending` (oldest first) until release() / releaseAt(i);
     // each reply is computed when it is released (or when it arrives, with snapshot: true). The hold is cleared
     // when the last pending request is released.
@@ -84,11 +84,11 @@ export function baseFixture(app) {
 // on and one that is off, four rules, accounts that provider sign-ins made in each standing, and a declared user with
 // an identity. People, hosts and identifiers are invented.
 export const FAKE_PROVIDERS = [{ name: 'microsoft', label: 'Microsoft' }, { name: 'github', label: 'GitHub' }];
+const identity = (provider, subject, fields) => ({ provider, scope: provider === 'github' ? 'github.com' : '00000000-0000-4000-8000-000000000042', subject, login: null, name: null, email: null, checkedAt: iso(-6 * HOUR_MS), outcome: 'admit', rule: null, declaration: { provider, subject }, ...fields });
+const made = (id, standing, own, fields) => managed(id, { email: own.email ?? 'unreported@invalid', approvedBy: null, totpRequired: false, totpState: 'none', identities: [own], standing, credentials: 'none', ...fields });
 export function withProviderSignIn(f) {
   const origin = `https://${f.app}.example.org`;
   const redirect = name => `${origin}/api/account/v1/sso/${name}/callback`;
-  const identity = (provider, subject, fields) => ({ provider, scope: provider === 'github' ? 'github.com' : '00000000-0000-4000-8000-000000000042', subject, login: null, name: null, email: null, checkedAt: iso(-6 * HOUR_MS), outcome: 'admit', rule: null, declaration: { provider, subject }, ...fields });
-  const made = (id, standing, own, fields) => managed(id, { email: own.email ?? 'unreported@invalid', approvedBy: null, totpRequired: false, totpState: 'none', identities: [own], standing, credentials: 'none', ...fields });
   f.policy.providers = FAKE_PROVIDERS.map(provider => ({ ...provider }));
   f.policy.passwordForm = 'shown';
   for (const user of f.users) Object.assign(user, { identities: [], standing: null, credentials: user.source === 'declarative' ? null : 'own' });
@@ -118,6 +118,26 @@ export function withProviderSignIn(f) {
       { name: 'contractors', provider: 'github', everyone: false, asserted: [{ attribute: 'organisation', values: ['acme-contractors'] }], identity: null, outcome: 'review' }],
     switches: { signup: f.policy.signup, approval: f.policy.approval, enrollment: f.policy.enrollment, reset: f.policy.reset }
   };
+}
+// The fixture of the duplicates of declared users (docs/drafts/20261231-0000-assigned-identity-duplicates/design.md §5.1),
+// as a server lists them after it reconciled. Beside the declared dmitri, whose Microsoft identity configuration assigns:
+// the account that identity signed in to before (superseded; kept, because it holds something) and one that no identity
+// reaches any more (stranded; it holds nothing). Beside the declared nora, to whom nothing is assigned: an application
+// and an account in use whose derived names had to avoid hers (namesakes). And an account disabled by hand that holds
+// nothing.
+export function withDuplicates(f) {
+  withProviderSignIn(f);
+  const kept = id => f.users.find(user => user.id === id);
+  const { declaration, ...assigned } = kept('dmitri').identities[0];
+  f.users = [
+    kept('bob-stone'),
+    made('nora-3', 'waiting', identity('github', '10493001', { login: 'nora', name: 'Nora P.', checkedAt: iso(-0.5 * HOUR_MS), outcome: 'review' }), { status: 'pending', createdAt: iso(-0.5 * HOUR_MS), namesake: 'nora' }),
+    kept('alice'), kept('carol-diaz'), kept('dmitri'),
+    made('dmitri-2', null, { ...assigned, outcome: 'admit' }, { status: 'disabled', email: 'dmitri.k@example.org', approvedBy: 'alice', createdAt: iso(-12 * DAY_MS), superseded: { by: 'dmitri' }, deletable: false }),
+    managed('dmitri-k', { status: 'disabled', email: 'dmitri.k@example.org', approvedBy: 'alice', createdAt: iso(-40 * DAY_MS), totpRequired: false, totpState: 'none', identities: [], standing: null, credentials: 'none', superseded: { by: null }, deletable: true }),
+    { ...kept('erin-west'), status: 'disabled', deletable: true },
+    { ...managed('nora', {}), source: 'declarative', displayName: 'Nora P.', email: null, createdAt: null, createdVia: null, approvedBy: null, totpRequired: null, totpState: 'none', identities: [], standing: null, credentials: null },
+    made('nora-2', 'admitted', identity('microsoft', '00000000-0000-4000-8000-0000000000a2', { login: 'nora.p@example.org', name: 'Nora P.', email: 'nora.p@example.org', rule: 'acme-staff' }), { admin: true, createdAt: iso(-20 * DAY_MS), namesake: 'nora' })];
 }
 // R53 of the design: a path of the page's own origin.
 const validReturnPath = path => typeof path === 'string' && [...path].length <= RETURN_PATH_MAX && path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path);
@@ -265,10 +285,26 @@ export function createFakeAccountServer(fixture, onCall) {
     if (admin !== null) {
       const id = decodeURIComponent(admin[1]), target = state.users.find(user => user.id === id);
       if (target === undefined) return failure(404, 'not-found', {});
+      const remove = () => { state.users = state.users.filter(user => user !== target); };
       switch (admin[2]) {
-        case 'approve': target.status = 'active'; target.approvedBy = state.user.id; if (target.standing === 'waiting') target.standing = 'approved'; return ok();
-        case 'reject': state.users = state.users.filter(user => user !== target); return ok();
-        case 'enabled': target.status = body.enabled ? 'active' : 'disabled'; return ok();
+        case 'approve':
+          // A superseded or stranded target is not approved: an application goes, an account in use is disabled. An
+          // approval names the namesake of its target in `distinctFrom`, and carries the member for no other target.
+          if (target.superseded !== undefined) {
+            if (target.status === 'pending') { remove(); return failure(404, 'not-found', {}); }
+            if (target.status === 'disabled') return failure(404, 'not-found', {});
+            Object.assign(target, { status: 'disabled', admin: false, deletable: false }); return failure(403, 'forbidden', {});
+          }
+          if (Object.keys(body).some(key => key !== 'distinctFrom') || body.distinctFrom !== target.namesake) return failure(400, 'invalid', {});
+          target.status = 'active'; target.approvedBy = state.user.id; if (target.standing === 'waiting') target.standing = 'approved'; return ok();
+        case 'reject': remove(); return ok();
+        case 'enabled':
+          if (body.enabled && target.superseded !== undefined) return failure(403, 'forbidden', {});
+          target.status = body.enabled ? 'active' : 'disabled'; return ok();
+        // A disabled account without credentials of its own, other than the caller's, that holds nothing.
+        case 'delete':
+          if (target.id === state.user.id || target.source !== 'imperative' || target.credentials !== 'none' || target.status !== 'disabled' || target.deletable !== true) return failure(403, 'forbidden', {});
+          remove(); return ok();
         case 'admin': if (body.currentPassword !== FAKE_PASSWORD) return failure(403, 'proof-rejected', {}); target.admin = body.admin; return ok();
         case 'reset': if (target.credentials === 'none') return failure(403, 'forbidden', {}); if (body.currentPassword !== FAKE_PASSWORD) return failure(403, 'proof-rejected', {}); target.pendingEnrollment = 'reset'; return issued('reset', id);
         default: return failure(404, 'not-found', {});

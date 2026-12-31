@@ -276,7 +276,7 @@ test('require-TOTP toggle: confirm, fresh profile read supplies the actor, owner
 
 test('admin list: approve reports a claimed name, reject deletes, both use the fresh actor', async () => {
   const { calls, client } = fakeFetch(reply(200, PROFILE), failure(409, 'username-unavailable'), reply(200, PROFILE), reply(200, { ok: true }));
-  const approve = await runAction(client, actionStart('approve-user', 'bob'), 'alice', null, () => {});
+  const approve = await runAction(client, actionStart('approve-user', 'bob'), 'alice', { distinctFrom: null }, () => {});
   assert.deepEqual(approve, { phase: 'confirm', action: 'approve-user', target: 'bob', error: { code: 'username-unavailable', retryAfter: null } });
   const reject = await runAction(client, actionStart('reject-user', 'bob'), 'alice', null, () => {});
   assert.equal(reject.phase, 'done');
@@ -338,6 +338,39 @@ test('provider sign-in: the replies of today and the new members are taken, and 
     for (const [at, body] of taken.entries()) await assert.doesNotReject(read(fakeFetch(reply(200, body)).client), `read ${index}, reply ${at} is taken`);
     for (const [at, body] of refused.entries()) await assert.rejects(read(fakeFetch(reply(200, body)).client), AccountResponseError, `read ${index}, malformed reply ${at} is refused`);
   }
+});
+
+// The duplicates of declared users (docs/drafts/20261231-0000-assigned-identity-duplicates/design.md §5.1).
+test('duplicates: a user with superseded, namesake or deletable is taken, a list without them is the list of before, and each of them malformed makes the list invalid', async () => {
+  const account = { ...MANAGED, status: 'disabled', identities: [], standing: null, credentials: 'none' };
+  const read = (...users) => fakeFetch(reply(200, { users })).client.adminUsers();
+  const TAKEN = [{ superseded: { by: 'alice' } }, { superseded: { by: null } }, { namesake: 'bob' }, { deletable: true }, { deletable: false }, { superseded: { by: 'alice' }, deletable: true }];
+  for (const [at, members] of TAKEN.entries()) assert.deepEqual(await read({ ...account, ...members }), [{ ...account, ...members }], `reply ${at} is taken as it is`);
+  assert.deepEqual(await read(MANAGED, account), [MANAGED, account], 'a list without the members');
+  const REFUSED = [{ superseded: null }, { superseded: 'alice' }, { superseded: true }, { superseded: {} }, { superseded: { by: '' } }, { superseded: { by: 7 } }, { superseded: ['alice'] },
+    { namesake: null }, { namesake: '' }, { namesake: true }, { namesake: { id: 'bob' } }, { deletable: null }, { deletable: 'true' }, { deletable: 1 }];
+  for (const [at, members] of REFUSED.entries()) await assert.rejects(read(MANAGED, { ...account, ...members }), AccountResponseError, `malformed reply ${at} is refused`);
+});
+
+test('duplicates: an approval sends distinctFrom exactly when it is given, and a refused confirmation keeps the prompt', async () => {
+  const { calls, client } = fakeFetch(...[reply(200, { ok: true }), reply(200, { ok: true }), failure(400, 'invalid')].flatMap(answer => [reply(200, PROFILE), answer]));
+  const approve = (target, distinctFrom) => runAction(client, actionStart('approve-user', target), 'alice', { distinctFrom }, () => {});
+  assert.equal((await approve('bob-2', 'bob')).phase, 'done');
+  assert.equal((await approve('carol', null)).phase, 'done');
+  assert.deepEqual(await approve('bob-2', null), { phase: 'confirm', action: 'approve-user', target: 'bob-2', error: { code: 'invalid', retryAfter: null } });
+  assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => [call.url, call.actor, call.body]), [
+    ['/api/account/v1/admin/users/bob-2/approve', 'actor-alice', { distinctFrom: 'bob' }],
+    ['/api/account/v1/admin/users/carol/approve', 'actor-alice', {}],
+    ['/api/account/v1/admin/users/bob-2/approve', 'actor-alice', {}]
+  ]);
+});
+
+test('duplicates: a deletion is confirmed once and posts to the route of the user with the fresh actor; a refusal keeps the prompt', async () => {
+  const { calls, client } = fakeFetch(...[reply(200, { ok: true }), failure(403, 'forbidden'), failure(404, 'not-found')].flatMap(answer => [reply(200, PROFILE), answer]));
+  const remove = () => runAction(client, actionStart('delete-user', 'alice-2'), 'alice', null, () => {});
+  assert.deepEqual(await remove(), { phase: 'done', action: 'delete-user', target: 'alice-2', result: { ok: true } });
+  for (const code of ['forbidden', 'not-found']) assert.deepEqual(await remove(), { phase: 'confirm', action: 'delete-user', target: 'alice-2', error: { code, retryAfter: null } });
+  assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => [call.url, call.actor, call.body]), Array(3).fill(['/api/account/v1/admin/users/alice-2/delete', 'actor-alice', {}]));
 });
 
 test('provider sign-in: the start posts the return path without an actor, and only an https address or one of the page\'s own origin is a destination', async () => {

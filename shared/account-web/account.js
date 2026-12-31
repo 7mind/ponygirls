@@ -52,8 +52,8 @@ const RULE_OUTCOMES = { admit: ['ok', 'Admit'], review: ['warn', 'Review'], deny
 const OTHERWISE_ROW = ':otherwise';
 const PROVIDER_KINDS = { oidc: 'OpenID Connect', github: 'GitHub OAuth' };
 // An administrator approves a sign-up or a provider sign-in that waits for it: a pending application, or an account in
-// use whose latest provider sign-in the rules sent to review.
-const awaitsApproval = user => user.status === 'pending' || (user.status === 'active' && user.standing === 'waiting');
+// use whose latest provider sign-in the rules sent to review. Not a superseded account: the server approves none.
+const awaitsApproval = user => user.superseded === undefined && (user.status === 'pending' || (user.status === 'active' && user.standing === 'waiting'));
 const PROOF_FIELD = { name: 'currentPassword', label: 'Your current password', type: 'password', hint: 'Required for this change; used for this request only.' };
 const PROOF_REJECTED_TEXT = 'Your password was not accepted.';
 const INDEXING_OVERRIDES = [['inherit', 'No override'], ['enabled', 'Force on'], ['disabled', 'Force off']];
@@ -487,6 +487,7 @@ export function installAccountUI(environment) {
 
   // In-app confirmation and short forms: native <dialog>, Cancel focused unless the dialog asks for input.
   // `run(values)` resolves to null (close) or an error text (stay open). A field can provide select options and an initial value.
+  // A dialog that only informs has no `confirm` (null) and no `run`: `cancel` is its one button.
   function openDialog({ title, body, fields, confirm, danger, cancel, extra, run }) {
     const titleId = nextId('dialog');
     const error = h('div', { class: 'notice notice-danger', role: 'alert', hidden: true });
@@ -497,7 +498,7 @@ export function installAccountUI(environment) {
       return field({ label: spec.label, input: control, hint: spec.hint, id: nextId('dialog-field') });
     });
     const cancelButton = h('button', { class: 'btn', type: 'button' }, cancel);
-    const confirmButton = h('button', { class: danger ? 'btn btn-danger' : 'btn btn-primary', type: 'submit' }, confirm);
+    const confirmButton = confirm === null ? null : h('button', { class: danger ? 'btn btn-danger' : 'btn btn-primary', type: 'submit' }, confirm);
     const form = h('form', { novalidate: true },
       h('div', { class: 'dialog-body' }, ...body, ...inputs.map(item => item.node), error),
       h('div', { class: 'dialog-foot' }, ...extra.map(item => h('button', { class: item.class, type: 'button', onclick: () => { close(); item.onclick(); } }, item.label)), extra.length > 0 ? h('span', { class: 'grow' }) : null, cancelButton, confirmButton));
@@ -510,7 +511,7 @@ export function installAccountUI(environment) {
     cancelButton.addEventListener('click', close);
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (busy || confirmButton.disabled) return;
+      if (busy || confirmButton === null || confirmButton.disabled) return;
       busy = true; setBusy(form, true); error.hidden = true;
       const values = Object.fromEntries(inputs.map(item => [item.input.name, item.input.value]));
       for (const item of inputs) if (item.input.tagName === 'INPUT') item.input.value = ''; // never retain a proof on failure
@@ -1342,7 +1343,8 @@ export function installAccountUI(environment) {
         : error.code === 'forbidden' ? (action === 'set-indexing' ? 'This change is not allowed by the current indexing policy.' : 'This action is not permitted for the current account.')
           : error.code === 'not-found' ? (action === 'set-indexing' ? 'Indexing settings are no longer available on this server.' : 'This user or link no longer exists. Refresh the list.')
             : error.code === 'username-unavailable' && action === 'approve-user' ? 'The username is now claimed by server configuration or existing data. Reject the application instead.'
-              : formErrorText(error, policyData());
+              : error.code === 'invalid' && action === 'approve-user' ? 'The declared users changed after this list was loaded, so nothing was approved. Close this dialog and open the account again.'
+                : formErrorText(error, policyData());
       return { ok: false, text, error };
     }
     const reloadProfile = () => loadProfile(false);
@@ -1849,6 +1851,20 @@ export function installAccountUI(environment) {
       const ruleText = identity => (identity.rule === null ? 'No rule matched' : `Rule ${identity.rule}`);
       // Accounts in use whose latest provider sign-in the rules refused.
       const notAdmitted = user => user.status === 'active' && user.standing === 'denied';
+      // The declared user whose name the account's derived name had to avoid; a superseded account has none.
+      const namesakeOf = user => (user.superseded === undefined ? user.namesake ?? null : null);
+      // The mark of a row that is, or may be, a second account of a declared user (data-account-mark): `superseded` (an
+      // identity that configuration assigns to that user signed in to it before), `stranded` (no identity signs in to it
+      // any more) or `namesake`. It names another user, so it wraps inside its column instead of being cut.
+      function duplicateMark(user) {
+        const mark = (name, kind, text, title) => h('span', { class: kind === null ? 'chip chip-wrap' : `chip chip-wrap chip-${kind}`, title, 'data-account-mark': name }, text);
+        const namesake = namesakeOf(user);
+        if (user.superseded === undefined) return namesake === null ? null
+          : mark('namesake', 'warn', `Same name as declared user ${namesake}`, `Possibly a second account of ${namesake}: its sign-in identity is not assigned to ${namesake} in server configuration.`);
+        const { by } = user.superseded;
+        return by === null ? mark('stranded', null, 'No identity signs in to it', 'No sign-in identity leads to this account any more, and it has no password: nobody can sign in to it.')
+          : mark('superseded', null, `Superseded by ${by}`, `Server configuration assigns the identity that signed in to this account to ${by}: it signs in ${by} now.`);
+      }
       function renderSegmented() {
         if (segmented === null) return;
         const count = key => (key === 'all' ? rows().length : users().filter(matches[key]).length);
@@ -1922,7 +1938,7 @@ export function installAccountUI(environment) {
       function userRow(user, indexing) {
         const identities = identitiesOf(user), identity = identities[0] ?? null;
         const chips = [];
-        if (user.status === 'pending') chips.push(chip('warn', 'Pending approval'));
+        if (user.status === 'pending') chips.push(awaitsApproval(user) ? chip('warn', 'Pending approval') : chip(null, 'Application'));
         if (user.status === 'active') chips.push(notAdmitted(user) ? chip('warn', 'No longer admitted') : user.standing === 'waiting' ? chip('warn', 'Waiting for approval')
           : user.locked ? chip('danger', 'Locked') : chip('ok', 'Active'));
         if (user.status === 'disabled') chips.push(chip(null, 'Disabled'));
@@ -1932,12 +1948,15 @@ export function installAccountUI(environment) {
           chips.push(chip('info', 'Reset link sent'));
           if (reset !== null) chips.push(h('span', { class: 'xs muted' }, `expires ${expiryText(reset.expiresAt)}`));
         }
+        chips.push(duplicateMark(user));
         // An account that a provider sign-in made (it has a standing) names what admitted it, or what did not: the rule of
-        // its latest sign-in, and the administrator who approved it.
+        // its latest sign-in, and the administrator who approved it. Without a standing (a superseded account has none)
+        // such an account names who approved it.
         const judged = user.source === 'imperative' && identity !== null && (user.standing ?? null) !== null;
         const source = user.source === 'declarative' ? ['Configuration']
           : judged ? (user.standing === 'approved' ? [`Approved by ${user.approvedBy ?? 'an administrator'}`, h('span', { class: 'cell-sub' }, h('span', {}, ruleText(identity)))] : [ruleText(identity)])
-            : [user.createdVia === 'enrollment' ? `Invited by ${user.createdBy ?? 'an administrator'}` : 'Sign-up'];
+            : user.credentials === 'none' ? [user.approvedBy === null ? 'Provider sign-in' : `Approved by ${user.approvedBy}`]
+              : [user.createdVia === 'enrollment' ? `Invited by ${user.createdBy ?? 'an administrator'}` : 'Sign-up'];
         const twoFactor = user.totpRequired === null || user.credentials === 'none' ? '—' : user.totpRequired ? 'Required' : 'Recovery only';
         const about = identity === null ? [h('span', {}, user.email ?? (user.displayName === nameOf(user) ? '' : user.displayName))]
           : identities.flatMap(own => [h('span', { class: 'chip' }, providerLabel(own.provider)), h('span', {}, own.login ?? own.name ?? own.subject)]);
@@ -1956,23 +1975,36 @@ export function installAccountUI(environment) {
           h('td', { 'data-label': USER_COLUMNS.source }, `Invited by ${enrollment.createdBy}`), h('td', { 'data-label': USER_COLUMNS.twoFactor }, '—'), h('td', { class: 'col-optional', 'data-label': USER_COLUMNS.created }, recentDate(enrollment.createdAt)),
           h('td', { class: 'col-actions' }, entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Revoke the invitation for ${enrollment.username}`, onclick: () => confirmRevokeInvite(enrollment) }, 'Revoke link'), false)));
       }
-      const indexingAction = (name, indexing) => ['search', 'Indexing…', () => confirmIndexing(name, indexing), false, false];
+      // A control of a row carries the name of what it does (data-account-action), whether it is a button of the row or an
+      // item of its menu ([action, icon, text, run, danger, disabled]).
+      const indexingAction = (name, indexing) => ['indexing', 'search', 'Indexing…', () => confirmIndexing(name, indexing), false, false];
+      // A superseded account is neither approved nor enabled, and its role is not changed: the server refuses the first two
+      // and takes the role away. Disabled, it has one control, the deletion, once it holds nothing.
       function userActions(user, indexing) {
-        const name = nameOf(user);
-        if (user.status === 'pending') return entry(h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'aria-label': `Approve ${name}…`, onclick: () => openApplication(user) }, 'Approve…'), false);
+        const name = nameOf(user), superseded = user.superseded !== undefined, namesake = namesakeOf(user), identity = latestIdentity(user);
+        if (user.status === 'pending') return superseded ? null
+          : entry(h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'aria-label': `Approve ${name}…`, 'data-account-action': 'approve', onclick: () => openApplication(user) }, 'Approve…'), false);
         const items = indexing === undefined ? [] : [indexingAction(name, indexing)];
-        const onlyIndexing = control => items.length === 0 ? control : h('div', { class: 'row-actions always' }, control, rowMenu(`Actions for ${name}`, items));
-        if (user.id === owner) return onlyIndexing(h('span', { class: 'xs muted' }, 'you'));
-        if (user.source === 'declarative') return onlyIndexing(h('span', { class: 'xs muted', title: 'Credentials managed in server configuration' }, 'read-only'));
-        if (user.status === 'disabled') return onlyIndexing(entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Enable ${name}`, onclick: () => confirmEnabled(user, true) }, 'Enable'), false));
-        if (user.standing === 'waiting') items.push(['check', 'Approve…', () => openApplication(user), false, false]);
+        const withMenu = control => items.length === 0 ? control : h('div', { class: 'row-actions always' }, control, rowMenu(`Actions for ${name}`, items));
+        if (user.id === owner) return withMenu(h('span', { class: 'xs muted' }, 'you'));
+        if (user.source === 'declarative') return withMenu(h('span', { class: 'xs muted', title: 'Credentials managed in server configuration' }, 'read-only'));
+        if (user.status === 'disabled') {
+          const deletable = user.deletable === true, remove = () => confirmDelete(user);
+          if (superseded) return withMenu(deletable ? entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Delete ${name}…`, 'data-account-action': 'delete', onclick: remove }, 'Delete…'), false) : null);
+          if (deletable) items.push(['delete', 'x-circle', 'Delete…', remove, true, false]);
+          return withMenu(entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Enable ${name}`, 'data-account-action': 'enable', onclick: () => confirmEnabled(user, true) }, 'Enable'), false));
+        }
+        // The identity of an account in use that has a namesake can be assigned to that declared user instead; the approval
+        // of an account that waits says so itself.
+        if (awaitsApproval(user)) items.push(['approve', 'check', 'Approve…', () => openApplication(user), false, false]);
+        else if (namesake !== null && identity !== null && identity.declaration !== undefined) items.push(['link', 'link', `Link to ${namesake} instead…`, () => openLinkInstead(user, identity, namesake), false, false]);
         // An account without credentials of its own has none to reset (the server refuses it).
-        if (profile.manage.reset && user.credentials !== 'none') items.push(['key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
+        if (profile.manage.reset && user.credentials !== 'none') items.push(['reset', 'key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
         // Pending resets can be revoked whenever the account plane is on (AM1), also without invitations.
         const reset = user.pendingEnrollment === 'reset' ? enrollmentFor(user.id, 'reset') : null;
-        if (reset !== null) items.push(['link', 'Revoke reset link…', () => confirmRevokeReset(user, reset), false, false]);
-        items.push(['shield', user.admin ? 'Revoke admin…' : 'Grant admin…', () => confirmAdmin(user), false, false]);
-        items.push(['x-circle', 'Disable account…', () => confirmEnabled(user, false), true, false]);
+        if (reset !== null) items.push(['revoke-reset', 'link', 'Revoke reset link…', () => confirmRevokeReset(user, reset), false, false]);
+        if (!superseded) items.push(['admin', 'shield', user.admin ? 'Revoke admin…' : 'Grant admin…', () => confirmAdmin(user), false, false]);
+        items.push(['disable', 'x-circle', 'Disable account…', () => confirmEnabled(user, false), true, false]);
         return rowMenu(`Actions for ${name}`, items);
       }
       // An open menu is a section-owned overlay: leave(), dispose() and a row re-render close it (menus set).
@@ -1982,9 +2014,9 @@ export function installAccountUI(environment) {
         const outside = event => { if (!menu.contains(event.target) && !button.contains(event.target)) close(); };
         const keys = event => { if (event.key === 'Escape') { event.stopPropagation(); close(); button.focus(); } };
         function close() { menu.hidden = true; button.setAttribute('aria-expanded', 'false'); document.removeEventListener('click', outside, true); menu.removeEventListener('keydown', keys); menus.delete(close); window.queueMicrotask(flushRender); }
-        items.forEach(([iconName, text, run, danger, disabled], index) => {
+        items.forEach(([action, iconName, text, run, danger, disabled], index) => {
           if (danger && index > 0) menu.append(h('div', { class: 'menu-sep', role: 'separator' }));
-          menu.append(entry(h('button', { class: danger ? 'menu-item is-danger' : 'menu-item', role: 'menuitem', type: 'button', title: disabled ? 'Confirm the link shown above first' : null, onclick: () => { close(); run(); } }, icon(iconName), text), disabled));
+          menu.append(entry(h('button', { class: danger ? 'menu-item is-danger' : 'menu-item', role: 'menuitem', type: 'button', 'data-account-action': action, title: disabled ? 'Confirm the link shown above first' : null, onclick: () => { close(); run(); } }, icon(iconName), text), disabled));
         });
         button.addEventListener('click', () => {
           if (!menu.hidden) { close(); return; }
@@ -1994,11 +2026,14 @@ export function installAccountUI(environment) {
         });
         return h('div', { class: 'anchor' }, button, menu);
       }
+      // A refusal that tells of a list out of date (the account is gone or superseded, or a declared user of its name
+      // came or went) keeps its text in the dialog, and the list is read again as after a change.
       function afterAction(outcome, message) {
-        if (!outcome.ok) return outcome.text;
-        toast(message); void loadAdmin();
+        if (!outcome.ok && !['not-found', 'forbidden', 'invalid'].includes(errorCode(outcome))) return outcome.text;
+        if (outcome.ok) toast(message);
+        void loadAdmin();
         if (manageIndexing()) void loadAdminIndexing();
-        return null;
+        return outcome.ok ? null : outcome.text;
       }
       function confirmIndexing(name, indexing) {
         const { userId, override } = indexing;
@@ -2025,34 +2060,70 @@ export function installAccountUI(environment) {
               h('dt', {}, 'Registered'), h('dd', {}, dateNode(user.createdAt, DATE_TIME_FORMAT), ' · from sign-up'),
               h('dt', {}, 'Two-factor'), h('dd', {}, user.totpRequired ? 'Required at every sign-in' : 'Recovery only (no code at sign-in)')),
             h('p', { class: 'xs' }, 'Both values were entered by the applicant. Confirm who the person is through a channel you trust before approving.')],
-          run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+          run: async () => afterAction(await act('approve-user', user.id, { distinctFrom: null }, null), `${name} approved`) });
       }
-      // A provider sign-in that waits for approval: the application of a first sign-in (Approve, Reject), or an account in
-      // use that the rules now send to review (Approve). The identity can be assigned to a declared user instead: the
-      // dialog gives the object for the server configuration.
-      function openProviderApplication(user, identity) {
-        const name = nameOf(user), label = providerLabel(identity.provider), application = user.status === 'pending';
-        const fragment = identity.declaration === undefined ? null : declarationText(identity.declaration);
+      // The JSON object that assigns an identity to a declared user in server configuration, with Copy.
+      function declarationBlock(fragment, heading, hint) {
         const copyStatus = h('span', { class: 'hint', role: 'status', hidden: true });
         const copy = h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Copy the configuration fragment', onclick: async () => {
           if (await copyText(fragment)) toast('Configuration fragment copied');
           else { copyStatus.textContent = 'Clipboard unavailable. Select the text and copy it manually.'; copyStatus.hidden = false; }
         } }, icon('copy'), 'Copy');
+        return h('div', { class: 'stack-sm' }, h('div', { class: 'row row-between' }, h('strong', {}, heading), copy),
+          h('pre', { class: 'code-block', 'data-account-identity-fragment': true }, fragment), h('p', { class: 'xs' }, hint), copyStatus);
+      }
+      // What a server does with an account once configuration assigns its identity to the declared user `declared`.
+      const onceAssigned = (user, label, declared) => `After the next start or reload of the server, ${label} signs this person in as ${declared}. ${user.status === 'pending'
+        ? 'This application is removed.'
+        : `${nameOf(user)} is deleted if it holds nothing. Otherwise it stays as a disabled account: signed out everywhere, without administrator rights, its access tokens no longer working. Data stays attributed to ${nameOf(user)}.`}`;
+      // A provider sign-in that waits for approval: the application of a first sign-in (Approve, Reject), or an account in
+      // use that the rules now send to review (Approve). The identity can be assigned to a declared user instead: the
+      // dialog gives the object for the server configuration. For an account with a namesake that comes first, and
+      // Approve waits for the box: the server takes such an approval only with the name of the namesake, which the
+      // request carries when the box is ticked.
+      function openProviderApplication(user, identity) {
+        const name = nameOf(user), label = providerLabel(identity.provider), application = user.status === 'pending', namesake = namesakeOf(user);
+        const fragment = identity.declaration === undefined ? null : declarationText(identity.declaration);
+        const distinct = namesake === null ? null : h('input', { type: 'checkbox' });
         const opened = dialog({ write: true, title: application ? `Application of “${name}”` : `Approve “${name}”?`, confirm: 'Approve', danger: false, cancel: 'Cancel', fields: [],
           extra: application ? [{ label: 'Reject application…', class: 'btn btn-danger-quiet', onclick: () => confirmReject(user) }] : [],
-          body: [h('p', {}, application ? `Approving lets ${name} sign in immediately with the rights of a regular user. Rejecting removes the application and frees the username.`
+          body: [...(namesake === null ? [] : [
+            notice('warn', 'alert', `Same name as the declared user ${namesake}`, `If ${name} is ${namesake}, do not approve: link this identity to ${namesake} instead.`),
+            ...(fragment === null ? [] : [declarationBlock(fragment, `Link to ${namesake} instead`, `Add this to “identities” of the user ${namesake} in server configuration. ${onceAssigned(user, label, namesake)}`)]),
+            h('div', { class: 'divider' })]),
+          h('p', {}, application ? `Approving lets ${name} sign in immediately with the rights of a regular user. Rejecting removes the application and frees the username.`
             : `Approving lets ${name} sign in with ${label} again. The account and its access tokens stay as they are.`),
           h('dl', { class: 'dl' }, h('dt', {}, 'Username'), h('dd', {}, name, ' ', h('span', { class: 'muted' }, '(assigned from the reported name)')),
             h('dt', {}, 'Identity'), h('dd', {}, `${label} · ${reported([identity.name, identity.login, identity.email]) || identity.subject}`, ' ', h('span', { class: 'muted' }, '(as reported)')),
             h('dt', {}, 'Signed in'), h('dd', {}, dateNode(identity.checkedAt, DATE_TIME_FORMAT), ' · latest sign-in with this identity'),
             h('dt', {}, 'Rules'), h('dd', {}, identity.rule === null ? 'No rule matched, so the sign-in waits for review' : `Rule ${identity.rule} sends the sign-in to review`)),
           h('p', { class: 'xs' }, `${label} confirmed this identity; the name is what it reported. Confirm that this person should have access before approving.`),
-          ...(fragment === null ? [] : [h('div', { class: 'divider' }),
-            h('div', { class: 'stack-sm' }, h('div', { class: 'row row-between' }, h('strong', {}, 'Link to a declared user instead'), copy),
-              h('pre', { class: 'code-block', 'data-account-identity-fragment': true }, fragment),
-              h('p', { class: 'xs' }, 'Add this to “identities” of the user in server configuration.'), copyStatus)])],
-          run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+          ...(namesake !== null ? [h('label', { class: 'check' }, distinct, h('strong', {}, `This is another person than the declared user ${namesake}`))]
+            : fragment === null ? [] : [h('div', { class: 'divider' }), declarationBlock(fragment, 'Link to a declared user instead', 'Add this to “identities” of the user in server configuration.')])],
+          run: async () => afterAction(await act('approve-user', user.id, { distinctFrom: distinct !== null && distinct.checked ? namesake : null }, null), `${name} approved`) });
         opened.element.classList.add('dialog-wide');
+        if (distinct === null) return;
+        const approve = opened.element.querySelector('button[type="submit"]');
+        distinct.addEventListener('change', () => entry(approve, !distinct.checked));
+        entry(approve, true);
+      }
+      // An account in use with a namesake: how to assign its identity to that declared user, and what follows. It
+      // changes nothing here.
+      function openLinkInstead(user, identity, namesake) {
+        const name = nameOf(user), label = providerLabel(identity.provider);
+        const opened = dialog({ title: `Link “${name}” to ${namesake} instead`, confirm: null, danger: false, cancel: 'Close', fields: [], extra: [], run: null,
+          body: [h('p', {}, `If ${name} is the declared user ${namesake}, this person has two accounts here. To leave one, assign the identity to ${namesake} in server configuration.`),
+            declarationBlock(declarationText(identity.declaration), `${label} identity of ${name}`, `Add this to “identities” of the user ${namesake} in server configuration.`),
+            h('p', {}, onceAssigned(user, label, namesake))] });
+        opened.element.classList.add('dialog-wide');
+      }
+      // The deletion of a disabled account that holds nothing; of the rejection's kind.
+      function confirmDelete(user) {
+        const name = nameOf(user);
+        dialog({ write: true, title: `Delete “${name}”?`, confirm: 'Delete account', danger: true, cancel: 'Cancel', fields: [], extra: [],
+          body: [h('p', {}, `The account ${name} is removed. It holds no session, no access token and no content, so nothing else is affected. This cannot be undone.`),
+            user.superseded !== undefined ? null : h('p', {}, 'Its sign-in identity is forgotten with it: if the person signs in with the provider again, the sign-in rules decide as for a first sign-in. To keep the person out, leave the account disabled.')],
+          run: async () => afterAction(await act('delete-user', user.id, null, null), `${name} deleted`) });
       }
       function confirmReject(user) {
         const name = nameOf(user);

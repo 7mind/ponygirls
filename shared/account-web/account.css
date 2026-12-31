@@ -33,6 +33,10 @@
 .token-id-cell { display: inline-flex; align-items: center; gap: var(--space-1); }
 .token-filter, .user-filter { flex: none; width: 220px; min-width: 0; height: var(--control-h); }
 .token-filter input, .user-filter input { font-family: var(--font-sans); }
+/* A chip that names another user takes the lines it needs inside its column instead of being cut by it. */
+.account .chip-wrap { flex-shrink: 1; height: auto; min-height: 22px; white-space: normal; }
+/* The box of a confirmation keeps its size beside a label that wraps. */
+[data-account-dialog] .check input { flex: none; }
 .is-revoked td { color: var(--text-faint); }
 .is-revoked .cell-title { color: var(--text-faint); text-decoration: line-through; }
 .is-revoked .cell-sub { text-decoration: none; }

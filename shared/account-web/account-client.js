@@ -61,8 +61,9 @@ function hasShape(value, shape) {
 const validUser = user => hasShape(user, { id: isNonEmptyText, login: isText, displayName: isText, actor: isNonEmptyText });
 const validEnrollment = value => hasShape(value, { id: isNonEmptyText, username: isNonEmptyText, kind: isOneOf('invite', 'reset'), createdBy: isNonEmptyText, createdAt: isNonEmptyText, expiresAt: isNonEmptyText });
 // Provider sign-in adds members that a server without it, or an older one, leaves out: `providers` and `passwordForm`
-// of the policy, `identities` of the profile, `identities`, `standing` and `credentials` of a managed user, and the
-// `declaration` of a managed identity. Absent they mean none (and the password form shown); present they are checked.
+// of the policy, `identities` of the profile, `identities`, `standing`, `credentials`, `superseded`, `namesake` and
+// `deletable` of a managed user, and the `declaration` of a managed identity. Absent they mean none (and the password
+// form shown); present they are checked.
 const isPasswordForm = isOneOf('shown', 'folded');
 const isRuleOutcome = isOneOf('admit', 'review', 'deny');
 const validProvider = value => hasShape(value, { name: isNonEmptyText, label: isNonEmptyText });
@@ -92,7 +93,11 @@ const validManagedUser = value => hasShape(value, {
   totpRequired: value => value === null || isBoolean(value), totpState: isNonEmptyText, locked: isBoolean,
   pendingEnrollment: value => value === null || ['invite', 'reset'].includes(value),
   identities: isOptional(isListOf(validManagedIdentity)), standing: isOptional(isNullOr(isOneOf('admitted', 'approved', 'waiting', 'denied'))),
-  credentials: isOptional(isNullOr(isOneOf('own', 'none')))
+  credentials: isOptional(isNullOr(isOneOf('own', 'none'))),
+  // An account that an identity assigned to the declared user `by` signed in to before, or (`by` null) that no identity
+  // signs in to; the declared user whose name the account's derived name had to avoid; whether a disabled account
+  // without credentials of its own holds nothing, so that it can be deleted.
+  superseded: isOptional(superseded => hasShape(superseded, { by: isNullOr(isNonEmptyText) })), namesake: isOptional(isNonEmptyText), deletable: isOptional(isBoolean)
 });
 // GET /admin/sign-in. A rule has one of three subjects: `everyone`, a non-empty `asserted`, or `identity` (null or
 // absent for the other two).
@@ -191,8 +196,11 @@ export function createAccountClient({ fetch, requestTimeoutMs, signal }) {
     replaceTotp: (owner, { currentPassword, totpSecret, totpCode, currentTotp }) => mutate(owner, '/profile/totp', withOptional({ currentPassword, totpSecret, totpCode }, 'currentTotp', currentTotp), validOk),
     setTotpRequired: (owner, { required, totp }) => mutate(owner, '/profile/totp-required', { required, totp }, validOk),
     adminUsers: () => get('/admin/users', value => hasShape(value, { users: users => Array.isArray(users) && users.every(validManagedUser) })).then(value => value.users),
-    approveUser: (owner, id) => mutate(owner, userPath(id, 'approve'), {}, validOk),
+    // `distinctFrom` is null unless the administrator confirmed that the account is another person than its namesake
+    // (the member must then be absent).
+    approveUser: (owner, id, { distinctFrom }) => mutate(owner, userPath(id, 'approve'), withOptional({}, 'distinctFrom', distinctFrom), validOk),
     rejectUser: (owner, id) => mutate(owner, userPath(id, 'reject'), {}, validOk),
+    deleteUser: (owner, id) => mutate(owner, userPath(id, 'delete'), {}, validOk),
     setUserEnabled: (owner, id, { enabled }) => mutate(owner, userPath(id, 'enabled'), { enabled }, validOk),
     setUserAdmin: (owner, id, { admin, currentPassword }) => mutate(owner, userPath(id, 'admin'), { admin, currentPassword }, validOk),
     resetUser: (owner, id, { currentPassword }) => mutate(owner, userPath(id, 'reset'), { currentPassword }, value => hasShape(value, { enrollment: validEnrollment, code: isNonEmptyText })),
@@ -545,8 +553,9 @@ export const ACCOUNT_ACTIONS = Object.freeze({
   'set-totp-required': { prompt: 'confirm', run: (client, owner, target, input) => client.setTotpRequired(owner, input) },
   'set-indexing': { prompt: 'confirm', run: (client, owner, _target, input, actor) => client.setIndexing(owner, actor, input) },
   'set-indexing-override': { prompt: 'proof', run: (client, _owner, target, input, actor) => client.setIndexingOverride(actor, target, input) },
-  'approve-user': { prompt: 'confirm', run: (client, owner, target) => client.approveUser(owner, target) },
+  'approve-user': { prompt: 'confirm', run: (client, owner, target, input) => client.approveUser(owner, target, input) },
   'reject-user': { prompt: 'confirm', run: (client, owner, target) => client.rejectUser(owner, target) },
+  'delete-user': { prompt: 'confirm', run: (client, owner, target) => client.deleteUser(owner, target) },
   'set-user-enabled': { prompt: 'confirm', run: (client, owner, target, input) => client.setUserEnabled(owner, target, input) },
   'set-user-admin': { prompt: 'proof', run: (client, owner, target, input) => client.setUserAdmin(owner, target, input) },
   'reset-user': { prompt: 'proof', run: (client, owner, target, input) => client.resetUser(owner, target, input) },

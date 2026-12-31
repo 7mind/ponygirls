@@ -132,9 +132,9 @@ its own. Both files and `account-client.js` are served next to each other
 
 Every addition is read from members that a server without provider sign-in
 leaves out (`providers` and `passwordForm` of the policy, `identities` of the
-profile, `identities`, `standing` and `credentials` of a managed user, the
-`declaration` of an identity); absent they mean none, present they are
-validated like every other member.
+profile, `identities`, `standing`, `credentials`, `superseded`, `namesake` and
+`deletable` of a managed user, the `declaration` of an identity); absent they
+mean none, present they are validated like every other member.
 
 - **Profile.** An account with `identities` gets the card "Sign-in identities"
   (label, the reported name and login, the last check). Password and Two-factor
@@ -155,6 +155,42 @@ validated like every other member.
   declared user instead (`declarationText`: `provider`, `subject` and the
   `scope` the server gave, no other member). An account with `credentials:
   "none"` has no "Reset credentials…".
+- **Users: a second account of a declared user** (design
+  `docs/drafts/20261231-0000-assigned-identity-duplicates/design.md` §5). The
+  server says three things of a managed user, each absent where it does not
+  apply: `superseded` (`{by}`: the declared user to whom configuration assigns
+  the identity that signed in to the account before; `by: null` when no
+  identity signs in to it any more), `namesake` (the declared user whose name
+  the account's derived name had to avoid) and `deletable` (a disabled account
+  without credentials of its own holds nothing).
+  - A row with `superseded`, whatever its status, has the mark "Superseded by
+    …" or "No identity signs in to it", and neither "Approve…" nor "Enable"
+    nor the change of the administrator role: the server refuses the first
+    two and takes the role away. It does not count as waiting for approval,
+    and its source is who approved it. Disabled, its one control is "Delete…",
+    when `deletable` is true.
+  - A row with `namesake` and without `superseded` has the warning mark "Same
+    name as declared user …". Its approval, of an application and of an account
+    in use that waits, leads with the object to put into `identities` of that
+    declared user and with what the server then does to the account; "Approve"
+    is enabled only while the box "This is another person than the declared
+    user …" is ticked, and the request then carries `distinctFrom`. An account
+    in use that does not wait has "Link to … instead…" in its menu: the same
+    object and consequence, in a dialog that changes nothing.
+  - A disabled account with `deletable: true` that is not superseded has
+    "Delete…" in the menu beside "Enable".
+  - The deletion (`POST /admin/users/{id}/delete`, action `delete-user`) is
+    confirmed once, in a dialog of the rejection's kind.
+  - A refusal that tells of a list out of date keeps its dialog with the
+    text, and the list is read again; the rows are drawn again once the dialog
+    closes. Such are `not-found` and `forbidden` of an approval, a rejection,
+    an enabling or disabling, a deletion, a change of role and a revoked link,
+    and `invalid` of an approval (a declared user of the name came or went).
+  - A mark carries `data-account-mark` (`superseded`, `stranded`, `namesake`),
+    and every control of a row `data-account-action` (`approve`, `enable`,
+    `delete`, `link`, `admin`, `disable`, `reset`, `revoke-reset`, `indexing`),
+    whether it is a button of the row or an item of its menu: the browser
+    cases find rows' controls by these, not by their wording.
 - **Sign-in methods** (`#account/sign-in`): offered while `manage.users` is true
   and `GET /admin/sign-in` has answered. A server without the route answers
   `404` and is not asked again. After another failure the section is not
@@ -291,7 +327,7 @@ the value instead of rendering into detached DOM.
 | Token mint | inline form → secret panel | form discarded | held | secret panel in Access tokens, guarded until "I have saved it" |
 | Invitation | inline form → link panel | form discarded | held | link panel in Users, guarded until "I have sent it" |
 | Credential reset | password-proof dialog → link panel | dialog closed, password discarded | held | link panel in Users, guarded |
-| Revoke reset/invitation, approve, reject, enable/disable | confirmation dialog | dialog closed | held | list refreshed, toast |
+| Revoke reset/invitation, approve, reject, enable/disable, delete | confirmation dialog | dialog closed | held | list refreshed, toast; after a refusal that tells of a list out of date, the text stays in the dialog and the list is refreshed |
 | Admin flag change | password-proof dialog | dialog closed, password discarded | held | toast, list refreshed |
 | Two-factor: replace authenticator | inline card with a new secret (QR + key) | card and secret discarded (a new one is generated next time) | held | toast, section re-rendered |
 | Two-factor: require-code toggle | code dialog | dialog closed | held | toast |
@@ -344,6 +380,15 @@ are scenarios named like them: `signin-providers-password`, `signin-providers-on
 `users-application`, `sign-in-methods`, `profile`. The fake serves
 `POST /sso/{name}/start` and `GET /admin/sign-in`; a returned sign-in is its
 fragment after the scenario (`/?scenario=signin-providers-password#account-sso=cancelled&provider=github`).
+
+The second accounts of declared users are the fixture `withDuplicates` of the
+fake (a superseded, a stranded and two same-name rows, and a disabled account
+that holds nothing): the list is `users-duplicates`, its dialogs are
+`users-duplicates-approve` (the box not ticked), `users-duplicates-approve-confirmed`,
+`users-duplicates-link` and `users-duplicates-delete`. The fake serves
+`POST /admin/users/{id}/delete`, takes the approval of an account with a
+namesake only with `distinctFrom`, and refuses the approval and the enabling of
+a superseded account.
 
 `?steps=0` loads a scenario's fixture without driving the views into the state.
 `/ui/*` is served from `shared/ui-web/` when it exists, otherwise from the
