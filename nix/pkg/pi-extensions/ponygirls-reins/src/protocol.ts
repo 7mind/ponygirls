@@ -1,30 +1,16 @@
-import { BaboonCodecContext } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
+import { decodeUeba, encodeUeba } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
 import { Change_Answer, Change_Dismiss, Change_Done, Change_FollowUp, Change_Viewed } from "@ponygirls/reins-api/reins/api/Change.js";
 import { ClientFrame, type ClientFrame_Finish, type ClientFrame_Publish, type ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
 import { type Command, Command_ListInbox, Command_Prompt, Command_ReadItem, Command_Rename, Command_UpdateItem } from "@ponygirls/reins-api/reins/api/Command.js";
 import { ServerFrame, ServerFrame_Dispatch } from "@ponygirls/reins-api/reins/api/ServerFrame.js";
 import { INBOX_LIMITS, parseItemId } from "../../ponygirls-inbox/src/store.ts";
 
-export const PROTOCOL = `reins.${ServerFrame.BaboonDomainVersion}`;
+export const PROTOCOL = `reins.ueba.${ServerFrame.BaboonDomainVersion}`;
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const MAX_I32 = 0x7fff_ffff;
 const MAX_PROMPT = 16_000;
 /** A session's name, in UTF-16 units: what the server takes of it in a roster. */
 export const MAX_NAME = 256;
-
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-// Generated JSON codecs pick the first ADT branch and ignore extra fields. After
-// validating all leaves, compare the structure too. Baboon permits absent optionals.
-function matches(encoded: unknown, received: unknown): boolean {
-  if (encoded === received) return true;
-  if (!object(encoded) || !object(received)) return false;
-  if (Object.keys(received).some(key => !Object.hasOwn(encoded, key))) return false;
-  return Object.keys(encoded).every(key => Object.hasOwn(received, key)
-    ? matches(encoded[key], received[key]) : encoded[key] === null);
-}
 
 function text(value: unknown, limit: number): value is string {
   return typeof value === "string" && value.length <= limit && value.trim() !== "" && !value.includes("\0") && value.isWellFormed();
@@ -56,30 +42,29 @@ function valid(command: Command): boolean {
 export interface Dispatch { readonly ticket: string; readonly command: Command | null }
 
 /** An invalid command consumes its ticket. A bad envelope or replay retires the link. */
-export function dispatch(frame: string, lastTicket: string): Dispatch {
-  if (Buffer.byteLength(frame) > MAX_FRAME_BYTES) throw new Error("Oversized frame");
-  const value: unknown = JSON.parse(frame);
-  if (!object(value) || Object.keys(value).length !== 1 || !object(value.Dispatch)) throw new Error("Expected Dispatch");
-  const { ticket } = value.Dispatch;
-  if (typeof ticket !== "string" || !/^[1-9]\d*$/.test(ticket) || ticket.length < lastTicket.length ||
+export function dispatch(frame: Uint8Array, lastTicket: string): Dispatch {
+  if (frame.byteLength > MAX_FRAME_BYTES) throw new Error("Oversized frame");
+  const decoded = decodeUeba(ServerFrame.binCodec(), frame);
+  if (!(decoded instanceof ServerFrame_Dispatch)) throw new Error("Expected Dispatch");
+  const { ticket, command } = decoded;
+  if (!/^[1-9]\d*$/.test(ticket) || ticket.length < lastTicket.length ||
     (ticket.length === lastTicket.length && ticket <= lastTicket)) throw new Error("Invalid ticket");
-  const codec = ServerFrame.jsonCodec();
   try {
-    const decoded = codec.decode(BaboonCodecContext.Default, value);
-    if (decoded instanceof ServerFrame_Dispatch && valid(decoded.command) && matches(codec.encode(BaboonCodecContext.Default, decoded), value)) {
-      return { ticket, command: decoded.command };
-    }
+    if (valid(command)) return { ticket, command };
   } catch { /* Invalid command, not a local exception to disclose. */ }
   return { ticket, command: null };
 }
 
-export function encode(frame: ClientFrame_Publish | ClientFrame_Finish | ClientFrame_Transcript): string {
-  const value = ClientFrame.jsonCodec().encode(BaboonCodecContext.Default, frame);
-  const body = JSON.stringify(value, (_key, field: unknown) => {
-    if (typeof field === "string" && (!field.isWellFormed() || field.includes("\0"))) throw new Error("Invalid Reins text");
-    return field;
-  });
-  if (Buffer.byteLength(body) > MAX_FRAME_BYTES) throw new Error("Oversized frame");
+// UTF-8 permits NUL, but Reins does not, even in nested inbox fields.
+function checkText(value: unknown): void {
+  if (typeof value === "string" && value.includes("\0")) throw new Error("Invalid Reins text");
+  if (value !== null && typeof value === "object") Object.values(value).forEach(checkText);
+}
+
+export function encode(frame: ClientFrame_Publish | ClientFrame_Finish | ClientFrame_Transcript): Uint8Array {
+  checkText(frame);
+  const body = encodeUeba(ClientFrame.binCodec(), frame);
+  if (body.byteLength > MAX_FRAME_BYTES) throw new Error("Oversized frame");
   return body;
 }
 

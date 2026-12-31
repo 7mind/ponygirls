@@ -5,29 +5,24 @@ import { withDemo } from './server.mjs';
 import { entry, exercise, fixture, presence, time, until } from '../web/tests/contract.mjs';
 import { BrowserLink } from '../web/.cache/test/web/src/browser-link.js';
 import { LiveClient } from '../web/.cache/test/web/src/live.js';
-import { BaboonCodecContext } from '../web/.cache/test/generated/typescript/BaboonSharedRuntime.js';
+import { account, encoded, post, protocol, read, received } from './wire.mjs';
 import * as api from '../web/.cache/test/generated/typescript/reins/api/index.js';
-
-const protocol = `reins.${api.ClientFrame.BaboonDomainVersion}`;
-const codec = BaboonCodecContext.Default;
 
 // Node supplies the same-origin browser headers and cookie jar for one isolated server.
 async function endpoints(base) {
-  const account = '/api/account/v1';
-  const post = (path, body, headers) => fetch(base + account + path, { method: 'POST', redirect: 'error',
-    body: JSON.stringify(body), headers: { origin: base, 'content-type': 'application/json', 'x-account-request': '1', ...headers } });
-  const login = await post('/login', { login: 'demo', password: 'reins-demo-only' }, {});
+  const login = await post(base, account + '/login', { login: 'demo', password: 'reins-demo-only' }, {});
   assert.ok(login.ok);
   const cookie = login.headers.get('set-cookie').split(';')[0];
-  const { user } = await login.json();
+  const { user } = await read(login);
   const sessionHeaders = { cookie, 'x-account-actor': user.actor };
-  const paired = await post('/tokens', { name: 'browser test', scopes: ['api'] }, sessionHeaders);
+  const paired = await post(base, account + '/tokens', { name: 'browser test', scopes: ['api'] }, sessionHeaders);
   assert.ok(paired.ok);
-  const { secret } = await paired.json();
+  const { secret } = await read(paired);
   const bridge = async () => {
     const socket = new WebSocket(base.replace('http:', 'ws:') + '/api/v1/bridge', {
       protocols: [protocol], headers: { authorization: `Bearer ${secret}` },
     });
+    socket.binaryType = 'arraybuffer';
     await once(socket, 'open');
     return socket;
   };
@@ -44,10 +39,9 @@ async function endpoints(base) {
     fetch: (path, options) => fetch(base + path, { ...options, headers: { ...options.headers, cookie, origin: base, 'sec-fetch-site': 'same-origin' } }),
   });
   const link = new BrowserLink(page, user);
-  const encoded = frame => JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, frame));
   const send = frame => agent.send(encoded(frame));
   const attach = () => send(new api.ClientFrame_Publish(presence('1')));
-  return { link, agent, send, attach, clients, bridge, encoded, logout: () => post('/logout', {}, sessionHeaders) };
+  return { link, agent, send, attach, clients, bridge, logout: () => post(base, account + '/logout', {}, sessionHeaders) };
 }
 
 test('project and prompt contract over the browser transport and the shipped server', { timeout: 60000 }, async () => {
@@ -55,7 +49,7 @@ test('project and prompt contract over the browser transport and the shipped ser
     const { link, agent, send, attach } = await endpoints(base);
     const host = fixture();
     agent.addEventListener('message', ({ data }) => {
-      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      const dispatch = received(data);
       send(new api.ClientFrame_Finish(dispatch.ticket, host.answer(dispatch.command)));
     });
     try { await exercise(link, host, attach, () => agent.close()); }
@@ -69,7 +63,7 @@ test("a refused tailnet key reaches the page with its reason and the tailnet's o
     let state;
     const client = new LiveClient(link, s => { state = s; });
     agent.addEventListener('message', ({ data }) => {
-      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      const dispatch = received(data);
       send(new api.ClientFrame_Finish(dispatch.ticket, new api.Result_Page([], undefined)));
     });
     try {
@@ -91,7 +85,7 @@ test('no automatic replay after a lost prompt receipt, no state retained on logo
     let state, prompts = 0;
     const client = new LiveClient(link, s => { state = s; });
     agent.addEventListener('message', ({ data }) => {
-      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      const dispatch = received(data);
       if (dispatch.command instanceof api.Command_Prompt) {
         prompts++;
         clients.at(-1).close();
@@ -118,11 +112,11 @@ test('no automatic replay after a lost prompt receipt, no state retained on logo
 
 test('a watched session shows the tail its bridge sent; nothing is left of a bridge that went; its next connection sends the tail again', { timeout: 60000 }, async () => {
   await withDemo(async ({ base }) => {
-    const { link, agent, clients, send, attach, bridge, encoded } = await endpoints(base);
+    const { link, agent, clients, send, attach, bridge } = await endpoints(base);
     let state;
     const client = new LiveClient(link, s => { state = s; });
     const idle = socket => socket.addEventListener('message', ({ data }) => {
-      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      const dispatch = received(data);
       socket.send(encoded(new api.ClientFrame_Finish(dispatch.ticket, new api.Result_Page([], undefined))));
     });
     const shown = () => state.transcript?.entries?.map(e => e.text);

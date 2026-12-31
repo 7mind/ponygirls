@@ -8,3 +8,5 @@ opts=(--omit-most-recent-version-suffix-from-paths --omit-most-recent-version-su
   :scala --output generated/scala --runtime without "${opts[@]}" \
   :typescript --output generated/typescript --ts-import-suffix .js "${opts[@]}"
 python3 ../shared/baboon-runtime/prepare-ueba.py generated
+"$BABOON" --model-dir models :scheme --domain=reins.api --version=0.1.0 |
+  python3 scripts/gateway-ueba.py | gofmt > tsnet/gateway_generated.go

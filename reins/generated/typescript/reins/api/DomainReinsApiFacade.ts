@@ -11,6 +11,8 @@ import { Content, Content_JsonCodec, Content_UEBACodec } from './Content.js';
 import { Entry, Entry_JsonCodec, Entry_UEBACodec } from './Entry.js';
 import { EntryKind, EntryKind_JsonCodec, EntryKind_UEBACodec } from './EntryKind.js';
 import { Failure, Failure_JsonCodec, Failure_UEBACodec } from './Failure.js';
+import { GatewayReply, GatewayReply_JsonCodec, GatewayReply_UEBACodec } from './GatewayReply.js';
+import { GatewayRequest, GatewayRequest_JsonCodec, GatewayRequest_UEBACodec } from './GatewayRequest.js';
 import { Item, Item_JsonCodec, Item_UEBACodec } from './Item.js';
 import { ItemStatus, ItemStatus_JsonCodec, ItemStatus_UEBACodec } from './ItemStatus.js';
 import { NetworkFailure, NetworkFailure_JsonCodec, NetworkFailure_UEBACodec } from './NetworkFailure.js';
@@ -36,6 +38,8 @@ class DomainReinsApiV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(Entry_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Entry_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(EntryKind_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => EntryKind_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Failure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Failure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(GatewayReply_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => GatewayReply_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(GatewayRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => GatewayRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Item_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Item_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ItemStatus_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ItemStatus_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(NetworkFailure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => NetworkFailure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -63,6 +67,8 @@ class DomainReinsApiV0_1_0UebaCodecs extends AbstractBaboonUebaCodecs {
         this.register(Entry_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => Entry_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(EntryKind_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => EntryKind_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(Failure_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => Failure_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(GatewayReply_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => GatewayReply_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(GatewayRequest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => GatewayRequest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(Item_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => Item_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(ItemStatus_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ItemStatus_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(NetworkFailure_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => NetworkFailure_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
@@ -94,6 +100,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#Entry": ['0.1.0'],
         "reins.api/:#EntryKind": ['0.1.0'],
         "reins.api/:#Failure": ['0.1.0'],
+        "reins.api/:#GatewayReply": ['0.1.0'],
+        "reins.api/:#GatewayRequest": ['0.1.0'],
         "reins.api/:#Item": ['0.1.0'],
         "reins.api/:#ItemStatus": ['0.1.0'],
         "reins.api/:#NetworkFailure": ['0.1.0'],
@@ -125,6 +133,10 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#Content]#Answer": ['0.1.0'],
         "reins.api/[reins.api/:#Content]#OperatorAction": ['0.1.0'],
         "reins.api/[reins.api/:#Content]#Question": ['0.1.0'],
+        "reins.api/[reins.api/:#GatewayReply]#Conflict": ['0.1.0'],
+        "reins.api/[reins.api/:#GatewayReply]#Invalid": ['0.1.0'],
+        "reins.api/[reins.api/:#GatewayReply]#Status": ['0.1.0'],
+        "reins.api/[reins.api/:#GatewayReply]#Unavailable": ['0.1.0'],
         "reins.api/[reins.api/:#NetworkRequest]#Connect": ['0.1.0'],
         "reins.api/[reins.api/:#NetworkRequest]#Disconnect": ['0.1.0'],
         "reins.api/[reins.api/:#NetworkRequest]#Status": ['0.1.0'],
@@ -150,6 +162,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#Entry": { '0.1.0': 'identical' },
         "reins.api/:#EntryKind": { '0.1.0': 'identical' },
         "reins.api/:#Failure": { '0.1.0': 'identical' },
+        "reins.api/:#GatewayReply": { '0.1.0': 'identical' },
+        "reins.api/:#GatewayRequest": { '0.1.0': 'identical' },
         "reins.api/:#Item": { '0.1.0': 'identical' },
         "reins.api/:#ItemStatus": { '0.1.0': 'identical' },
         "reins.api/:#NetworkFailure": { '0.1.0': 'identical' },
@@ -181,6 +195,10 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#Content]#Answer": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Content]#OperatorAction": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Content]#Question": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#GatewayReply]#Conflict": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#GatewayReply]#Invalid": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#GatewayReply]#Status": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#GatewayReply]#Unavailable": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#NetworkRequest]#Connect": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#NetworkRequest]#Disconnect": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#NetworkRequest]#Status": { '0.1.0': 'identical' },

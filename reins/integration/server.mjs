@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { accepts, read } from './wire.mjs';
 
 // Own the server: these tests issue credentials and send synthetic prompts.
 // Never accept a URL, a database, credentials or a config file from the environment.
@@ -63,14 +64,14 @@ export async function withDemo(run) {
         checkRunning();
         let result;
         try {
-          result = await fetch(`${base}/api/versions`, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+          result = await fetch(`${base}/api/versions`, { headers: accepts, redirect: 'error', signal: AbortSignal.timeout(1500) });
         } catch (error) {
           if (error.cause?.code !== 'ECONNREFUSED') throw error;
           await sleep(100);
           continue;
         }
         if (!result.ok) throw new Error(`Unexpected version endpoint: ${result.status}`);
-        return await run({ base, versions: await result.json(), root });
+        return await run({ base, versions: await read(result, 'GET'), root });
       }
       throw new Error('Reins demo did not start');
     });

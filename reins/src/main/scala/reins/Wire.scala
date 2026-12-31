@@ -1,26 +1,24 @@
 package reins
 
-import baboon.runtime.shared.{BaboonCodecContext, BaboonJsonCodec}
-import io.circe.parser.parse
-import ponygirls.losslessjson.LosslessJson
+import baboon.runtime.shared.BaboonBinCodec
+import ponygirls.wire.Ueba
 import reins.api.{ClientFrame, Failure, VersionInfo}
 
 object Wire {
   val Version = ClientFrame.baboonDomainVersion
-  val Protocol = s"reins.$Version"
+  val Protocol = s"reins.ueba.$Version"
   val Versions = VersionInfo(Version, Version)
   val FrameBytes = 1024 * 1024
-  private val Bounds = LosslessJson.Limits(FrameBytes, 24, 16, 16)
-  private val Context = BaboonCodecContext.Default
 
-  def encode[A](codec: BaboonJsonCodec[A], value: A): String = codec.encode(Context, value).noSpaces
+  // NUL is a valid Unicode scalar, but not valid Reins text (including nested
+  // inbox fields). The compact codec already checks UTF-8 and exact framing.
+  private def valid(value: Any): Boolean = value match {
+    case s: String => !s.contains('\u0000')
+    case xs: Iterable[?] => xs.forall(valid)
+    case p: Product => p.productIterator.forall(valid)
+    case _ => true
+  }
 
-  // Baboon accepts extra fields for evolution. A command in the negotiated
-  // version must identify exactly one action, including all its fields.
-  def decode[A](codec: BaboonJsonCodec[A], raw: String): Either[Failure.Invalid.type, A] = for {
-    _ <- LosslessJson.parse(raw, Bounds).left.map(_ => Failure.Invalid)
-    json <- parse(raw).left.map(_ => Failure.Invalid)
-    value <- codec.decode(Context, json).left.map(_ => Failure.Invalid)
-    _ <- Either.cond(codec.encode(Context, value) == json, (), Failure.Invalid)
-  } yield value
+  def decode[A](codec: BaboonBinCodec[A], bytes: Array[Byte]): Either[Failure.Invalid.type, A] =
+    Ueba.decode(codec, bytes).left.map(_ => Failure.Invalid).filterOrElse(valid, Failure.Invalid)
 }

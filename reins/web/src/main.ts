@@ -1,30 +1,20 @@
 // Page entry: who is signed in decides what is mounted. Signed out, the shared account module renders its own pages
 // into [data-account-auth]; signed in, one App per account, which holds the place of the module's other pages.
 import { connect } from './live.js';
+import { account } from './http.js';
 import type { Snapshot, User } from './live.js';
 import { App, type Environment } from './app.js';
 import type { Permission } from './notify.js';
 
-const ACCOUNT_API = '/api/account/v1';
 const SHELL_CLASS = 'r-shell';
 
 type Identity = { readonly state: 'in'; readonly user: User } | { readonly state: 'out' } | { readonly state: 'unknown' };
 
-const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 async function identify(): Promise<Identity> {
-  let response: Response;
-  try { response = await fetch(ACCOUNT_API, { headers: { Accept: 'application/json', 'X-Account-Request': '1' }, credentials: 'same-origin', cache: 'no-store' }); }
-  catch { return { state: 'unknown' }; }
-  if (response.status === 401) return { state: 'out' };
-  if (!response.ok) return { state: 'unknown' };
-  let body: unknown;
-  try { body = await response.json(); } catch { return { state: 'unknown' }; }
-  const user = typeof body === 'object' && body !== null ? (body as { user?: unknown }).user : undefined;
-  if (typeof user !== 'object' || user === null) return { state: 'out' };
-  const fields = user as Record<string, unknown>, id = text(fields['id']), actor = text(fields['actor']);
-  // No user id is a signed-out answer, whatever else the body holds.
-  if (id === '' || actor === '') return { state: 'out' };
-  return { state: 'in', user: { id, actor, displayName: text(fields['displayName']), login: text(fields['login']) } };
+  try {
+    const user = await account(window);
+    return user === null ? { state: 'out' } : { state: 'in', user };
+  } catch { return { state: 'unknown' }; }
 }
 
 /** Where this browser keeps the person's choice to be notified, and what is kept for "on". */

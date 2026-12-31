@@ -13,7 +13,7 @@ export const TIMING = Object.freeze({ pollMs: 1_000, handshakeMs: 15_000, pingTi
 /** The transcript waits while the socket holds more than this: it is the one thing sent in bulk, and a later poll
  * sends what is newest then. */
 export const DRAINED_BYTES = 64 * 1024;
-const frame = (step: Step): string => encode(new ClientFrame_Transcript(step.reset, [...step.entries]));
+const frame = (step: Step): Uint8Array => encode(new ClientFrame_Transcript(step.reset, [...step.entries]));
 const LABEL_LENGTH = 256;
 const HOST_LENGTH = 255;
 const PATH_LENGTH = 1024;
@@ -61,14 +61,14 @@ export interface Credentials { readonly url: string; readonly token: string }
 export interface Events {
   opened(): void;
   ping(): void;
-  received(text: string): void;
-  disconnected(): void;
+  received(data: Uint8Array): void;
+  disconnected(reason?: "protocol-error"): void;
 }
 export interface Connection {
   isOpen(): boolean;
   /** Bytes accepted by send and not yet written to the network. */
   buffered(): number;
-  send(text: string): void;
+  send(data: Uint8Array): void;
   close(): void;
 }
 /** The first event follows return from connect, including on handshake failure. */
@@ -84,7 +84,7 @@ interface Link {
   socket: Connection;
   expires: number;
   ticket: string;
-  published: string | null;
+  published: Uint8Array | null;
   presence: Presence | null;
   openedAt: number | null;
   /** The reader of what this connection's server was sent; null before the first reading and after a failed one. */
@@ -251,8 +251,8 @@ export class Bridge {
           link.expires = clock.now() + TIMING.pingTimeoutMs;
           this.delay = TIMING.retryMs;
         },
-        received: text => { if (this.link === link) this.receive(link, text); },
-        disconnected: () => { if (this.link === link) this.retry("disconnected"); },
+        received: data => { if (this.link === link) this.receive(link, data); },
+        disconnected: reason => { if (this.link === link) this.retry(reason ?? "disconnected"); },
       });
       const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, presence: null, openedAt: null, tail: null, unread: false };
       this.retryAt = 0;
@@ -290,12 +290,12 @@ export class Bridge {
         this.session.sessionId, label(this.session.name()), abbreviated(oneLine(this.session.firstMessage()), LIMITS.title), this.session.startedAt(),
         busy, busy ? this.busySince : this.idleSince(), this.inbox !== null, access.prompts, version);
       const frame = encode(new ClientFrame_Publish(presence));
-      if (link.published !== frame) link.socket.send(frame);
+      if (link.published === null || Buffer.compare(link.published, frame) !== 0) link.socket.send(frame);
       link.published = frame;
       link.presence = presence;
       const tail = this.read(link);
       this.become(access.inbox && !presence.inbox ? "inbox-error" : tail.failed ? "transcript-error" : "online");
-      for (const text of tail.frames) link.socket.send(text);
+      for (const data of tail.frames) link.socket.send(data);
     } catch { this.retry("disconnected"); }
   }
 
@@ -304,7 +304,7 @@ export class Bridge {
    * be read is read again on the next poll with a new reader, which starts over. Until then the server is told
    * to hold nothing of this session: what it has may be of a branch the session has left. The inbox and the
    * prompts of the session do not depend on any of it. */
-  private read(link: Link): { readonly frames: string[]; readonly failed: boolean } {
+  private read(link: Link): { readonly frames: Uint8Array[]; readonly failed: boolean } {
     // Nothing is read while the socket has not drained: what was known of the journal stands.
     if (link.socket.buffered() > DRAINED_BYTES) return { frames: [], failed: link.unread };
     const reading = link.tail !== null;
@@ -336,10 +336,10 @@ export class Bridge {
     return this.inbox.execute(command);
   }
 
-  private receive(link: Link, text: string): void {
+  private receive(link: Link, data: Uint8Array): void {
     if (!link.socket.isOpen() || link.presence === null || this.ports.clock.now() >= link.expires) { this.retry("disconnected"); return; }
     let request;
-    try { request = dispatch(text, link.ticket); } catch { this.retry("protocol-error"); return; }
+    try { request = dispatch(data, link.ticket); } catch { this.retry("protocol-error"); return; }
     link.ticket = request.ticket;
     const current = this.access();
     if (current === null || this.link !== link) return;

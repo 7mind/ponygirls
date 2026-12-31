@@ -9,6 +9,8 @@ export * from './DomainReinsApiFacade.js';
 export * from './Entry.js';
 export * from './EntryKind.js';
 export * from './Failure.js';
+export * from './GatewayReply.js';
+export * from './GatewayRequest.js';
 export * from './Item.js';
 export * from './ItemStatus.js';
 export * from './NetworkFailure.js';

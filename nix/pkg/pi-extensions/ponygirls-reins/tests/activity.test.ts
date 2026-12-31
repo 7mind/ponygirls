@@ -8,6 +8,8 @@ import { ProjectInbox } from "../src/inbox.ts";
 import { MemoryClock, MemoryPreferences, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { permission, ReinsSettings } from "../src/settings.ts";
 import { presentation } from "../src/status.ts";
+import { ClientFrame_Finish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { readFrame, wire } from "./wire.ts";
 
 test("a saved change still has exactly one local receipt when the socket closes before the reply", t => {
   const session = new MemorySession(), clock = new MemoryClock(), transport = new MemoryTransport();
@@ -36,14 +38,14 @@ test("a saved change still has exactly one local receipt when the socket closes 
   const socket = transport.sockets[0];
   socket.accept();
   const at = clock.timestamp();
-  const payload = JSON.stringify({ Dispatch: { ticket: "9", command: { UpdateItem: {
+  const payload = wire("9", { UpdateItem: {
     id: item.id, revision: item.revision, change: { Answer: { text: "private answer" } },
-  } } } });
+  } });
   socket.events.received(payload);
   socket.events.received(payload);
   assert.equal(bridge.connection().presence, null);
   assert.equal(bridge.connection().retryMs, TIMING.retryMs);
-  assert.ok(socket.sent.every(frame => !("Finish" in JSON.parse(frame))));
+  assert.ok(socket.sent.every(frame => !(readFrame(frame) instanceof ClientFrame_Finish)));
   assert.equal(store.get(session.cwd, item.id).revision, item.revision + 1);
   assert.deepEqual(session.activity, [{ kind: "answer", id: item.id, at }]);
 });

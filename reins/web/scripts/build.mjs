@@ -22,5 +22,5 @@ cpSync(join(web, 'src/reins.css'), join(assets, 'reins.css'));
 cpSync(join(web, 'public/favicon.svg'), join(assets, 'favicon.svg'));
 cpSync(join(ui, 'theme-init.js'), join(assets, 'theme.js'));
 for (const name of ['tokens.css', 'components.css', 'icons.js', 'query-combobox.js', 'overlay-menu.js', 'fonts/InterVariable.woff2', 'fonts/LICENSE.txt']) cpSync(join(ui, name), join(assets, 'ui', name));
-for (const name of ['account.js', 'account-client.js', 'account.css']) cpSync(join(account, name), join(assets, 'account', name));
+for (const name of ['account.js', 'account-client.js', 'account-ueba.js', 'account.css']) cpSync(join(account, name), join(assets, 'account', name));
 console.log(`built ${out}`);

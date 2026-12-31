@@ -1,11 +1,11 @@
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { account, body, HTTP_MS } from './http.js';
 import * as api from '../../generated/typescript/reins/api/index.js';
 import type { Link, Listener } from './link.js';
 import type { Answer, Network, NetworkAction, NetworkFailure, User } from './model.js';
 
-const protocol = `reins.${api.ClientFrame.BaboonDomainVersion}`;
-const codec = BaboonCodecContext.Default;
-const HTTP_MS = 15_000;
+const protocol = `reins.ueba.${api.ClientFrame.BaboonDomainVersion}`;
+const MAX_HTTP_BYTES = 4096;
 const REPLY_MS = 45_000;
 const FIRST_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
@@ -62,10 +62,7 @@ export class BrowserLink implements Link {
   };
 
   private async validate(attempt: number): Promise<boolean> {
-    const response = await this.page.fetch('/api/account/v1', { headers: { 'X-Account-Request': '1' },
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(HTTP_MS) });
-    if (!response.ok && response.status !== 401) throw new Error('Account check unavailable');
-    const actor = response.ok ? (await response.json()).user.actor : null;
+    const actor = (await account(this.page))?.actor;
     if (this.attempt !== attempt) return false;
     if (actor === this.actor) return true;
     this.drop('signed-out');
@@ -77,24 +74,31 @@ export class BrowserLink implements Link {
     const attempt = ++this.attempt;
     try {
       if (!await this.validate(attempt)) return;
-      const response = await this.page.fetch('/api/versions', { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(HTTP_MS) });
+      const response = await this.page.fetch('/api/versions', { headers: { Accept: UEBA_MEDIA_TYPE },
+        cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(HTTP_MS) });
       if (!response.ok) throw new Error('Version check unavailable');
-      const versions = api.VersionInfo.jsonCodec().decode(codec, await response.json());
+      const versions = decodeUeba(api.VersionInfo.binCodec(), await body(response, MAX_HTTP_BYTES));
       if (attempt !== this.attempt) return;
       if (versions.current !== api.ClientFrame.BaboonDomainVersion) { this.drop('incompatible'); return; }
       const origin = this.page.location.origin.replace(/^http/, 'ws');
       const socket = new this.page.WebSocket(`${origin}/api/v1/browser`, [protocol, `actor.${this.actor}`]);
       this.socket = socket;
+      socket.binaryType = 'arraybuffer';
       this.timeout = this.page.setTimeout(() => this.drop('lost'), HTTP_MS);
       const lost = () => { if (socket === this.socket) this.drop('lost'); };
       socket.onclose = lost;
       socket.onerror = lost;
       socket.onmessage = ({ data }) => {
         if (socket !== this.socket) return;
+        if (socket.protocol !== protocol || !(data instanceof ArrayBuffer)) {
+          socket.close(4003, 'Expected binary UEBA');
+          this.drop('incompatible');
+          return;
+        }
         let frame: api.ServerFrame;
         try {
-          if (socket.protocol !== protocol || typeof data !== 'string' || data.length > MAX_BYTES) throw new Error('Invalid wire');
-          frame = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+          if (data.byteLength > MAX_BYTES) throw new Error('Oversized frame');
+          frame = decodeUeba(api.ServerFrame.binCodec(), new Uint8Array(data));
         } catch { this.drop('lost'); return; }
         if (frame instanceof api.ServerFrame_Roster) {
           this.page.clearTimeout(this.timeout);
@@ -147,8 +151,11 @@ export class BrowserLink implements Link {
   watch(route: string | null): void {
     const socket = this.socket;
     if (!socket || !this.ready || socket.readyState !== this.page.WebSocket.OPEN) return;
-    try { socket.send(JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, new api.ClientFrame_Watch(route ?? undefined)))); }
-    catch { this.drop('lost'); }
+    try {
+      const frame = encodeUeba(api.ClientFrame.binCodec(), new api.ClientFrame_Watch(route ?? undefined));
+      if (frame.byteLength > MAX_BYTES) throw new Error('Oversized frame');
+      socket.send(frame);
+    } catch { this.drop('lost'); }
   }
   close(): void {
     this.listener = null;
@@ -165,8 +172,10 @@ export class BrowserLink implements Link {
     if (this.calls.size >= MAX_PENDING || socket.bufferedAmount > MAX_BYTES) return { ok: false, error: 'busy' };
     const id = ++this.request;
     const write = command instanceof api.Command_Prompt || command instanceof api.Command_UpdateItem || command instanceof api.Command_Rename;
-    const raw = JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, new api.ClientFrame_Call(id, target, command)));
-    if (new TextEncoder().encode(raw).length > MAX_BYTES) return { ok: false, error: 'invalid' };
+    let raw: Uint8Array<ArrayBuffer>;
+    try { raw = encodeUeba(api.ClientFrame.binCodec(), new api.ClientFrame_Call(id, target, command)); }
+    catch { return { ok: false, error: 'invalid' }; }
+    if (raw.byteLength > MAX_BYTES) return { ok: false, error: 'invalid' };
     return new Promise(resolve => {
       const timer = this.page.setTimeout(() => this.drop('lost'), REPLY_MS);
       this.calls.set(id, { write, timer, finish: resolve });
@@ -180,10 +189,16 @@ export class BrowserLink implements Link {
     const failed = operation === 'status' ? 'unavailable' : 'uncertain';
     const request = operation === 'status' ? new api.NetworkRequest_Status() : operation === 'disconnect'
       ? new api.NetworkRequest_Disconnect() : new api.NetworkRequest_Connect(operation.authKey);
+    let encoded: Uint8Array<ArrayBuffer>;
+    try { encoded = encodeUeba(api.NetworkRequest.binCodec(), request); }
+    catch { return { ok: false, error: 'invalid' }; }
+    if (encoded.byteLength > MAX_HTTP_BYTES) return { ok: false, error: 'invalid' };
     try {
       const response = await this.page.fetch('/api/v1/network', { method: 'POST', redirect: 'error', cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', 'X-Account-Actor': this.actor },
-        body: JSON.stringify(api.NetworkRequest.jsonCodec().encode(codec, request)), signal: AbortSignal.timeout(HTTP_MS) });
+        headers: { Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE, 'X-Account-Actor': this.actor },
+        body: encoded, signal: AbortSignal.timeout(HTTP_MS) });
+      // Network failures are status-only. Never interpret a proxy's body as a service refusal.
+      if (!response.ok) await body(response, 0);
       if (attempt !== this.attempt) return { ok: false, error: failed };
       if (response.status === 401) this.drop('signed-out');
       if (response.status === 409) {
@@ -191,7 +206,7 @@ export class BrowserLink implements Link {
         return { ok: false, error: 'conflict' };
       }
       if (!response.ok) return { ok: false, error: response.status === 400 ? 'invalid' : failed };
-      const result = api.NetworkStatus.jsonCodec().decode(codec, await response.json());
+      const result = decodeUeba(api.NetworkStatus.binCodec(), await body(response, MAX_HTTP_BYTES));
       if (attempt !== this.attempt || !states[result.state] || typeof result.url !== 'string' ||
           (result.state === api.NetworkState.Online ? !/^https:\/\/[a-z\d.-]+$/i.test(result.url) : result.url !== '')) {
         return { ok: false, error: failed };

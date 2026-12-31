@@ -20,26 +20,24 @@ A missing Origin stays missing.
 
 **The 0600 socket grants control of every enrollment.** The server derives
 `owner` (64 lowercase hex characters) from the authenticated user, never
-from browser input. One UTF-8 JSON line each way per connection, at most
-8192 bytes including LF:
+from browser input. Send one compact UEBA `GatewayRequest` (at most 8192
+bytes), then half-close the write side. The gateway waits for EOF before
+acting and returns one compact UEBA `GatewayReply` (at most 4096 bytes),
+then closes. A lost reply is not permission to repeat an enrollment.
+See [reins.baboon](../models/reins.baboon); both processes must be upgraded
+together. The old JSON line protocol is not supported.
 
-```json
-{"operation":"status","owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","authKey":""}
-{"state":"off","url":""}
-```
-
-- `connect`: enable MagicDNS and HTTPS first. Send a single-use Tailscale
+- `Connect`: enable MagicDNS and HTTPS first. Send a single-use Tailscale
   key (`tskey-auth-[A-Za-z0-9_-]{1,512}`) through the socket only. Public
   certificate transparency logs can disclose the node DNS name.
-- `status` and `disconnect`: empty key. Disconnect closes WebSockets and
+- `Status` and `Disconnect` carry no key. Disconnect closes WebSockets and
   forgets local state, not the device entry in the tailnet admin console.
   Restart uses only each enabled owner's tsnet state.
-- `connecting` has a two-minute setup deadline. Only `online` has a nonempty
+- `Connecting` has a two-minute setup deadline. Only `Online` has a nonempty
   URL. It means the listener opened, not that certificate issuance or ongoing
   reachability was verified. An expired or removed node can still show
-  `online` while the listener lives. Setup or listener failure gives `failed`.
-- `failed` carries a `reason`, and with `refused` a `detail`:
-  `{"state":"failed","url":"","reason":"unreachable"}`. Once published it
+  `Online` while the listener lives. Setup or listener failure gives `Failed`.
+- `Failed` carries a `reason`, and with `refused` a `detail`. Once published it
   stays until the owner disconnects or the gateway restarts.
 
   | `reason` | What the gateway established |
@@ -62,7 +60,7 @@ from browser input. One UTF-8 JSON line each way per connection, at most
   The Reins server passes `reason` and `detail` to its web view. It shows a
   reason it does not know as a failure without a reason, and does not accept
   a refusal whose `detail` breaks the bound above.
-- Errors: `{"error":"invalid"}`, `conflict` (already enabled), `unavailable`.
+- Error replies: `Invalid`, `Conflict` (already enabled), `Unavailable`.
   Disconnect before retrying. Failed nodes count toward `--max-nodes` (64 by
   default); startup refuses to restore more than the configured limit.
 

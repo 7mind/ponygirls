@@ -7,10 +7,13 @@ import distage.plugins.PluginConfig
 import izumi.distage.testkit.model.TestConfig
 import org.http4s.HttpApp
 import org.http4s.ember.server.EmberServerBuilder
+import ponygirls.wire.Ueba
 import reins.api.{ClientFrame, ServerFrame}
 import reins.http.{Boundary, HttpPlugin, Sockets}
 import zio.{IO, Scope, ZIO}
 
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.net.URI
 import java.net.http.{HttpClient, WebSocket, WebSocketHandshakeException}
 import java.util.concurrent.{CompletableFuture, CompletionStage, LinkedBlockingQueue}
@@ -30,16 +33,30 @@ final class SocketSpec extends Conversations {
       ZIO.scoped(for {
         scene <- factory.start
         wrongAccount <- scene.connect(Side.Browser, Wire.Protocol, "different").either
-        wrongVersion <- scene.connect(Side.Bridge, "reins.unknown", scene.actor).either
+        wrongVersion <- scene.connect(Side.Bridge, "reins.ueba.unknown", scene.actor).either
+        legacy <- scene.connect(Side.Bridge, s"reins.${Wire.Version}", scene.actor).either
         browser <- scene.browser
         _ <- browser.read
         _ <- ZIO.succeed(scene.allowed.set(false))
         _ <- browser.send(Examples.ask)
         status <- browser.read.either
         _ <- ZIO.succeed {
-          assert(List(wrongAccount, wrongVersion).forall(_.left.exists(_.isInstanceOf[WebSocketHandshakeException])))
+          assert(List(wrongAccount, wrongVersion, legacy).forall(_.left.exists(_.isInstanceOf[WebSocketHandshakeException])))
           assert(status.left.exists { case SocketClosed(4401) => true; case _ => false })
         }
+      } yield ()).timeoutFail(new AssertionError("socket not closed"))(zio.Duration.fromSeconds(10))
+    }
+    "accept a fragmented binary command but terminate on text even with a current handshake" in { (factory: SocketScene) =>
+      ZIO.scoped(for {
+        scene <- factory.start
+        browser <- scene.connect(Side.Browser, Wire.Protocol, scene.actor)
+        _ <- browser.read
+        _ <- browser.fragmented(Examples.ask)
+        result <- browser.read
+        _ <- ZIO.succeed(assert(result == ServerFrame.Reply(Examples.ask.id, api.Result.Refused(api.Failure.Offline))))
+        _ <- browser.text("""{"Watch":{"route":null}}""")
+        status <- browser.read.either
+        _ <- ZIO.succeed(assert(status == Left(SocketClosed(1003))))
       } yield ()).timeoutFail(new AssertionError("socket not closed"))(zio.Duration.fromSeconds(10))
     }
   }
@@ -61,19 +78,29 @@ final class SocketScene(boundary: Boundary[IO], sockets: Sockets) extends SceneF
 }
 
 final case class SocketClosed(code: Int) extends Exception
+trait SocketClient extends Client {
+  def text(raw: String): IO[Throwable, Unit]
+  def fragmented(frame: ClientFrame): IO[Throwable, Unit]
+}
 final class Running(port: Int, scope: Scope, http: HttpClient, val actor: String, val allowed: AtomicBoolean) extends Scene {
   def browser = connect(Side.Browser, Wire.Protocol, actor)
   def bridge = connect(Side.Bridge, Wire.Protocol, actor)
-  def connect(side: Side, protocol: String, account: String): IO[Throwable, Client] = {
+  def connect(side: Side, protocol: String, account: String): IO[Throwable, SocketClient] = {
     val path = if (side == Side.Browser) "browser" else "bridge"
     val builder = http.newWebSocketBuilder()
     if (side == Side.Browser) builder.subprotocols(protocol, s"actor.$account") else builder.subprotocols(protocol)
-    val frames = new LinkedBlockingQueue[Either[Throwable, String]]
+    val frames = new LinkedBlockingQueue[Either[Throwable, Array[Byte]]]
     val listener = new WebSocket.Listener {
-      private val buffer = new StringBuilder
+      private val buffer = new ByteArrayOutputStream
       override def onText(socket: WebSocket, data: CharSequence, last: Boolean): CompletionStage[?] = {
-        buffer.append(data.toString)
-        if (last) { frames.add(Right(buffer.result())); buffer.clear() }
+        frames.add(Left(new AssertionError("unexpected text frame")))
+        CompletableFuture.completedFuture(())
+      }
+      override def onBinary(socket: WebSocket, data: ByteBuffer, last: Boolean): CompletionStage[?] = {
+        val chunk = new Array[Byte](data.remaining())
+        data.get(chunk)
+        buffer.write(chunk)
+        if (last) { frames.add(Right(buffer.toByteArray)); buffer.reset() }
         socket.request(1)
         CompletableFuture.completedFuture(())
       }
@@ -87,11 +114,17 @@ final class Running(port: Int, scope: Scope, http: HttpClient, val actor: String
       socket <- ZIO.fromCompletionStage(builder.buildAsync(URI.create(s"ws://127.0.0.1:$port/$path"), listener))
       _ <- scope.addFinalizer(ZIO.succeed(socket.abort()))
       _ <- ZIO.succeed(assert(socket.getSubprotocol == protocol))
-    } yield new Client {
-      def send(frame: ClientFrame) = ZIO.fromCompletionStage(socket.sendText(Wire.encode(ClientFrame.codecJson, frame), true)).unit
+    } yield new SocketClient {
+      def text(raw: String) = ZIO.fromCompletionStage(socket.sendText(raw, true)).unit
+      private def binary(bytes: Array[Byte], last: Boolean) = ZIO.fromCompletionStage(socket.sendBinary(ByteBuffer.wrap(bytes), last)).unit
+      def send(frame: ClientFrame) = binary(Ueba.encode(ClientFrame.codecUeba, frame), true)
+      def fragmented(frame: ClientFrame) = {
+        val bytes = Ueba.encode(ClientFrame.codecUeba, frame)
+        binary(bytes.take(1), false) *> binary(bytes.drop(1), true)
+      }
       def read = for {
-        text <- ZIO.attemptBlockingInterrupt(frames.take()).flatMap(ZIO.fromEither(_))
-        frame <- ZIO.fromEither(Wire.decode(ServerFrame.codecJson, text)).mapError(e => new IllegalArgumentException(e.toString))
+        bytes <- ZIO.attemptBlockingInterrupt(frames.take()).flatMap(ZIO.fromEither(_))
+        frame <- ZIO.fromEither(Ueba.decode(ServerFrame.codecUeba, bytes))
       } yield frame
       def close = ZIO.fromCompletionStage(socket.sendClose(1000, "")).unit
     }

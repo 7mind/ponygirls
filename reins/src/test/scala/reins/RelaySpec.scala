@@ -4,6 +4,7 @@ import distage.ModuleDef
 import distage.plugins.PluginConfig
 import izumi.distage.testkit.model.TestConfig
 import izumi.distage.testkit.scalatest.Spec2
+import ponygirls.wire.Ueba
 import reins.api.*
 import reins.api.ClientFrame.*
 import reins.api.ServerFrame.*
@@ -344,14 +345,14 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
       val held = sent(send(level, reset = true, large), "user")._1.flatMap(_.entries)
       assert(held == large.takeRight(held.size) && held.size < large.size)
       assert(held.map(_.text.length).sum <= Room.MaxTailSize && (held.size + 1) * Room.MaxEntryText > Room.MaxTailSize)
-      // A whole tail is one frame in both directions, so its largest forms have to pass: every character three
-      // bytes long on the way in, where the frame is measured in bytes; every character an escape on the way out,
-      // where the browser counts characters.
+      // A whole tail is one frame in both directions, even with three UTF-8 bytes per unit.
       def full(char: String): List[Entry] = List.fill(Room.MaxTailEntries)(said(char * (Room.MaxTailSize / Room.MaxTailEntries - Time.length)))
-      val wide = Wire.encode(ClientFrame.codecJson, ClientFrame.Transcript(reset = true, full("語")))
-      assert(wide.getBytes("UTF-8").length < Wire.FrameBytes && Wire.decode(ClientFrame.codecJson, wide) == Right(ClientFrame.Transcript(reset = true, full("語"))))
-      val escaped = sent(send(level, reset = true, full("\"")), "user")._1
-      assert(escaped == List(ServerFrame.Transcript("pi", reset = true, full("\""))) && Wire.encode(ServerFrame.codecJson, escaped.head).length < Wire.FrameBytes)
+      val wide = Ueba.encode(ClientFrame.codecUeba, ClientFrame.Transcript(reset = true, full("語")))
+      assert(wide.length < Wire.FrameBytes && Wire.decode(ClientFrame.codecUeba, wide) == Right(ClientFrame.Transcript(reset = true, full("語"))))
+      for (char <- List("\"", "語")) {
+        val delivered = sent(send(level, reset = true, full(char)), "user")._1
+        assert(delivered == List(ServerFrame.Transcript("pi", reset = true, full(char))) && Ueba.encode(ServerFrame.codecUeba, delivered.head).length < Wire.FrameBytes)
+      }
       // An entry over a limit is a protocol fault of the bridge, not something to cut silently. So is a control
       // character: tab and line feed are text, the rest is what a bridge removes.
       assert(level.receive("pi", ClientFrame.Transcript(reset = false, List(said("a\tb\nc"))), 0L).isRight)

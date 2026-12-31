@@ -7,6 +7,8 @@ import org.http4s.{Header, Headers, Request, Response, Status}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
+import ponygirls.wire.Ueba
+import scodec.bits.ByteVector
 import reins.{Owner, Peer, Relay, Side, Wire}
 import reins.api.{ClientFrame, ServerFrame}
 import scala.concurrent.duration.*
@@ -45,16 +47,20 @@ object Sockets {
       // or a dropped response never runs the WebSocket's finalizer.
       Stream.bracket(acquire)(peer => boundary.serve(relay.close(peer))).flatMap { peer =>
         val read = incoming.evalMap {
-          case text: WebSocketFrame.Text if text.last && text.length <= Wire.FrameBytes =>
-            val decoded = text.data.decodeUtf8.toOption.flatMap(raw => Wire.decode(ClientFrame.codecJson, raw).toOption)
-            decoded match {
-              case None => IO.raiseError[Unit](Invalid)
-              case Some(frame) => authorize *> boundary.serve(relay.receive(peer, frame).attempt).flatMap(r => IO.raiseWhen(r.isLeft)(Invalid))
+          case binary: WebSocketFrame.Binary if binary.last && binary.length <= Wire.FrameBytes =>
+            Wire.decode(ClientFrame.codecUeba, binary.data.toArray) match {
+              case Left(_) => IO.raiseError[Unit](Invalid)
+              case Right(frame) => authorize *> boundary.serve(relay.receive(peer, frame).attempt).flatMap(r => IO.raiseWhen(r.isLeft)(Invalid))
             }
+          case _: WebSocketFrame.Text => IO.raiseError[Unit](End(1003))
           case _ => IO.raiseError[Unit](Invalid)
         }.drain
         val write = Stream.repeatEval(boundary.serve(relay.next(peer))).unNoneTerminate.evalMap { frame =>
-          authorize.as[WebSocketFrame](WebSocketFrame.Text(Wire.encode(ServerFrame.codecJson, frame)))
+          authorize *> IO.defer {
+            val bytes = Ueba.encode(ServerFrame.codecUeba, frame)
+            if (bytes.length > Wire.FrameBytes) IO.raiseError[WebSocketFrame](End(1009))
+            else IO.pure[WebSocketFrame](WebSocketFrame.Binary(ByteVector.view(bytes)))
+          }
         }
         val check = Stream.awakeEvery[IO](Heartbeat).evalMap(_ => authorize *> boundary.serve(relay.pulse(peer)))
         write.mergeHaltBoth(read).concurrently(check)
