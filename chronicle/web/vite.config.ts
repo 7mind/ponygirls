@@ -15,6 +15,7 @@ function sharedAssets(): Plugin {
   const account = sharedRoot('ACCOUNT_WEB_ROOT', '../../shared/account-web/'), models = sharedRoot('MODELS_WEB_ROOT', '../../shared/models-web/'), ui = sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/');
   const file = (root: string, path: string, name: string, contentType: string): SharedAsset => ({ name, contentType, read: async () => readFileSync(join(root, path)) });
   const assets: readonly SharedAsset[] = [
+    file(account, 'account-ueba.js', 'account-ueba.js', 'text/javascript'), file(models, 'models-ueba.js', 'models-ueba.js', 'text/javascript'),
     file(account, 'account.js', 'account.js', 'text/javascript'), file(account, 'account-client.js', 'account-client.js', 'text/javascript'), file(account, 'account.css', 'account.css', 'text/css'),
     file(models, 'models.js', 'models.js', 'text/javascript'), file(models, 'models-client.js', 'models-client.js', 'text/javascript'), file(models, 'models.css', 'models.css', 'text/css'),
     file(ui, 'tokens.css', 'ui/tokens.css', 'text/css'), file(ui, 'components.css', 'ui/components.css', 'text/css'), file(ui, 'theme-init.js', 'ui/theme-init.js', 'text/javascript'),
@@ -26,6 +27,8 @@ function sharedAssets(): Plugin {
     name: 'shared-assets',
     resolveId(source, importer) {
       if (source === MODELS_CLIENT) return LOADED_MODELS_CLIENT;
+      if (source === 'account-web/account-ueba.js') return join(account, 'account-ueba.js');
+      if (source === 'models-web/models-ueba.js' || (importer === LOADED_MODELS_CLIENT && source === './models-ueba.js')) return join(models, 'models-ueba.js');
       if (source.startsWith('ui-web/')) return join(ui, source.slice('ui-web/'.length));
       if (importer && importer.startsWith(ui) && (source === 'react' || source.startsWith('react/'))) {
         return this.resolve(source, APP_ENTRY, { skipSelf: true });
@@ -78,5 +81,5 @@ export default defineConfig({
   optimizeDeps: bundle === undefined ? { include: PREBUNDLED_DEPENDENCIES } : { noDiscovery: true, include: [] },
   plugins: bundle === undefined ? [react(), sharedAssets()] : [prebuiltBundle(bundle), react(), sharedAssets()],
   resolve: { dedupe: ['react', 'react-dom'] },
-  server: { fs: { allow: ['..', sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/')] } },
+  server: { fs: { allow: ['..', sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/'), join(sharedRoot('ACCOUNT_WEB_ROOT', '../../shared/account-web/'), 'account-ueba.js'), join(sharedRoot('MODELS_WEB_ROOT', '../../shared/models-web/'), 'models-ueba.js')] } },
 });
