@@ -54,8 +54,17 @@ import { FacetsResult, FacetsResult_JsonCodec, FacetsResult_UEBACodec } from './
 import { Failure, Failure_JsonCodec, Failure_UEBACodec } from './Failure.js';
 import { GroupInfo, GroupInfo_JsonCodec, GroupInfo_UEBACodec } from './GroupInfo.js';
 import { GroupsResult, GroupsResult_JsonCodec, GroupsResult_UEBACodec } from './GroupsResult.js';
+import { IndexingActiveJob, IndexingActiveJob_JsonCodec, IndexingActiveJob_UEBACodec } from './IndexingActiveJob.js';
+import { IndexingAnnotation, IndexingAnnotation_JsonCodec, IndexingAnnotation_UEBACodec } from './IndexingAnnotation.js';
+import { IndexingEmbedding, IndexingEmbedding_JsonCodec, IndexingEmbedding_UEBACodec } from './IndexingEmbedding.js';
+import { IndexingFailureGroup, IndexingFailureGroup_JsonCodec, IndexingFailureGroup_UEBACodec } from './IndexingFailureGroup.js';
 import { IndexingFailureStage, IndexingFailureStage_JsonCodec, IndexingFailureStage_UEBACodec } from './IndexingFailureStage.js';
+import { IndexingProgress, IndexingProgress_JsonCodec, IndexingProgress_UEBACodec } from './IndexingProgress.js';
+import { IndexingProvenance, IndexingProvenance_JsonCodec, IndexingProvenance_UEBACodec } from './IndexingProvenance.js';
+import { IndexingSessions, IndexingSessions_JsonCodec, IndexingSessions_UEBACodec } from './IndexingSessions.js';
 import { IndexingSettings, IndexingSettings_JsonCodec, IndexingSettings_UEBACodec } from './IndexingSettings.js';
+import { IndexingTagging, IndexingTagging_JsonCodec, IndexingTagging_UEBACodec } from './IndexingTagging.js';
+import { IndexingWindowBucket, IndexingWindowBucket_JsonCodec, IndexingWindowBucket_UEBACodec } from './IndexingWindowBucket.js';
 import { IngestReceipt, IngestReceipt_JsonCodec, IngestReceipt_UEBACodec } from './IngestReceipt.js';
 import { IngestRequest, IngestRequest_JsonCodec, IngestRequest_UEBACodec } from './IngestRequest.js';
 import { InviteInfo, InviteInfo_JsonCodec, InviteInfo_UEBACodec } from './InviteInfo.js';
@@ -65,6 +74,7 @@ import { JobState, JobState_JsonCodec, JobState_UEBACodec } from './JobState.js'
 import { ListedToken, ListedToken_JsonCodec, ListedToken_UEBACodec } from './ListedToken.js';
 import { LoginRequest, LoginRequest_JsonCodec, LoginRequest_UEBACodec } from './LoginRequest.js';
 import { LoginResponse, LoginResponse_JsonCodec, LoginResponse_UEBACodec } from './LoginResponse.js';
+import { LogoutAck, LogoutAck_JsonCodec, LogoutAck_UEBACodec } from './LogoutAck.js';
 import { MassRetryCounts, MassRetryCounts_JsonCodec, MassRetryCounts_UEBACodec } from './MassRetryCounts.js';
 import { MassRetryPlan, MassRetryPlan_JsonCodec, MassRetryPlan_UEBACodec } from './MassRetryPlan.js';
 import { MassRetryResult, MassRetryResult_JsonCodec, MassRetryResult_UEBACodec } from './MassRetryResult.js';
@@ -95,6 +105,9 @@ import { PassagePoint, PassagePoint_JsonCodec, PassagePoint_UEBACodec } from './
 import { PassageSourceSpan, PassageSourceSpan_JsonCodec, PassageSourceSpan_UEBACodec } from './PassageSourceSpan.js';
 import { PassageSpansResult, PassageSpansResult_JsonCodec, PassageSpansResult_UEBACodec } from './PassageSpansResult.js';
 import { PassagesResult, PassagesResult_JsonCodec, PassagesResult_UEBACodec } from './PassagesResult.js';
+import { ProfileSwitchPreview, ProfileSwitchPreview_JsonCodec, ProfileSwitchPreview_UEBACodec } from './ProfileSwitchPreview.js';
+import { ProfileSwitchReceipt, ProfileSwitchReceipt_JsonCodec, ProfileSwitchReceipt_UEBACodec } from './ProfileSwitchReceipt.js';
+import { ProfileSwitchRequest, ProfileSwitchRequest_JsonCodec, ProfileSwitchRequest_UEBACodec } from './ProfileSwitchRequest.js';
 import { RawFile, RawFile_JsonCodec, RawFile_UEBACodec } from './RawFile.js';
 import { RawFileInfo, RawFileInfo_JsonCodec, RawFileInfo_UEBACodec } from './RawFileInfo.js';
 import { RawManifest, RawManifest_JsonCodec, RawManifest_UEBACodec } from './RawManifest.js';
@@ -190,8 +203,17 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(Failure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Failure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(GroupInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => GroupInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(GroupsResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => GroupsResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingActiveJob_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingActiveJob_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingAnnotation_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingAnnotation_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingEmbedding_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingEmbedding_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingFailureGroup_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingFailureGroup_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(IndexingFailureStage_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingFailureStage_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingProgress_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingProgress_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingProvenance_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingProvenance_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingSessions_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingSessions_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(IndexingSettings_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingSettings_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingTagging_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingTagging_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(IndexingWindowBucket_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IndexingWindowBucket_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(IngestReceipt_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IngestReceipt_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(IngestRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => IngestRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(InviteInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => InviteInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -201,6 +223,7 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ListedToken_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ListedToken_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LoginRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LoginRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LoginResponse_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LoginResponse_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(LogoutAck_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LogoutAck_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(MassRetryCounts_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryCounts_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(MassRetryPlan_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryPlan_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(MassRetryResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -231,6 +254,9 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(PassageSourceSpan_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => PassageSourceSpan_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(PassageSpansResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => PassageSpansResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(PassagesResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => PassagesResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ProfileSwitchPreview_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ProfileSwitchPreview_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ProfileSwitchReceipt_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ProfileSwitchReceipt_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ProfileSwitchRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ProfileSwitchRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(RawFile_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => RawFile_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(RawFileInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => RawFileInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(RawManifest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => RawManifest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -328,8 +354,17 @@ class DomainChronicleApiV1_9_0UebaCodecs extends AbstractBaboonUebaCodecs {
         this.register(Failure_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => Failure_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(GroupInfo_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => GroupInfo_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(GroupsResult_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => GroupsResult_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingActiveJob_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingActiveJob_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingAnnotation_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingAnnotation_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingEmbedding_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingEmbedding_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingFailureGroup_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingFailureGroup_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(IndexingFailureStage_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingFailureStage_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingProgress_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingProgress_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingProvenance_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingProvenance_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingSessions_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingSessions_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(IndexingSettings_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingSettings_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingTagging_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingTagging_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(IndexingWindowBucket_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IndexingWindowBucket_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(IngestReceipt_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IngestReceipt_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(IngestRequest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => IngestRequest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(InviteInfo_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => InviteInfo_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
@@ -339,6 +374,7 @@ class DomainChronicleApiV1_9_0UebaCodecs extends AbstractBaboonUebaCodecs {
         this.register(ListedToken_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ListedToken_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(LoginRequest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => LoginRequest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(LoginResponse_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => LoginResponse_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(LogoutAck_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => LogoutAck_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(MassRetryCounts_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => MassRetryCounts_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(MassRetryPlan_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => MassRetryPlan_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(MassRetryResult_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => MassRetryResult_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
@@ -369,6 +405,9 @@ class DomainChronicleApiV1_9_0UebaCodecs extends AbstractBaboonUebaCodecs {
         this.register(PassageSourceSpan_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => PassageSourceSpan_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(PassageSpansResult_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => PassageSpansResult_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(PassagesResult_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => PassagesResult_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(ProfileSwitchPreview_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ProfileSwitchPreview_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(ProfileSwitchReceipt_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ProfileSwitchReceipt_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(ProfileSwitchRequest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ProfileSwitchRequest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(RawFile_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RawFile_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(RawFileInfo_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RawFileInfo_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
         this.register(RawManifest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RawManifest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
@@ -470,8 +509,17 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#Failure": ['1.9.0'],
         "chronicle.api/:#GroupInfo": ['1.9.0'],
         "chronicle.api/:#GroupsResult": ['1.9.0'],
+        "chronicle.api/:#IndexingActiveJob": ['1.9.0'],
+        "chronicle.api/:#IndexingAnnotation": ['1.9.0'],
+        "chronicle.api/:#IndexingEmbedding": ['1.9.0'],
+        "chronicle.api/:#IndexingFailureGroup": ['1.9.0'],
         "chronicle.api/:#IndexingFailureStage": ['1.9.0'],
+        "chronicle.api/:#IndexingProgress": ['1.9.0'],
+        "chronicle.api/:#IndexingProvenance": ['1.9.0'],
+        "chronicle.api/:#IndexingSessions": ['1.9.0'],
         "chronicle.api/:#IndexingSettings": ['1.9.0'],
+        "chronicle.api/:#IndexingTagging": ['1.9.0'],
+        "chronicle.api/:#IndexingWindowBucket": ['1.9.0'],
         "chronicle.api/:#IngestReceipt": ['1.9.0'],
         "chronicle.api/:#IngestRequest": ['1.9.0'],
         "chronicle.api/:#InviteInfo": ['1.9.0'],
@@ -481,6 +529,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ListedToken": ['1.9.0'],
         "chronicle.api/:#LoginRequest": ['1.9.0'],
         "chronicle.api/:#LoginResponse": ['1.9.0'],
+        "chronicle.api/:#LogoutAck": ['1.9.0'],
         "chronicle.api/:#MassRetryCounts": ['1.9.0'],
         "chronicle.api/:#MassRetryPlan": ['1.9.0'],
         "chronicle.api/:#MassRetryResult": ['1.9.0'],
@@ -511,6 +560,9 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#PassageSourceSpan": ['1.9.0'],
         "chronicle.api/:#PassageSpansResult": ['1.9.0'],
         "chronicle.api/:#PassagesResult": ['1.9.0'],
+        "chronicle.api/:#ProfileSwitchPreview": ['1.9.0'],
+        "chronicle.api/:#ProfileSwitchReceipt": ['1.9.0'],
+        "chronicle.api/:#ProfileSwitchRequest": ['1.9.0'],
         "chronicle.api/:#RawFile": ['1.9.0'],
         "chronicle.api/:#RawFileInfo": ['1.9.0'],
         "chronicle.api/:#RawManifest": ['1.9.0'],
@@ -715,8 +767,17 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#Failure": { '1.9.0': 'identical' },
         "chronicle.api/:#GroupInfo": { '1.9.0': 'identical' },
         "chronicle.api/:#GroupsResult": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingActiveJob": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingAnnotation": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingEmbedding": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingFailureGroup": { '1.9.0': 'identical' },
         "chronicle.api/:#IndexingFailureStage": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingProgress": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingProvenance": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingSessions": { '1.9.0': 'identical' },
         "chronicle.api/:#IndexingSettings": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingTagging": { '1.9.0': 'identical' },
+        "chronicle.api/:#IndexingWindowBucket": { '1.9.0': 'identical' },
         "chronicle.api/:#IngestReceipt": { '1.9.0': 'identical' },
         "chronicle.api/:#IngestRequest": { '1.9.0': 'identical' },
         "chronicle.api/:#InviteInfo": { '1.9.0': 'identical' },
@@ -726,6 +787,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ListedToken": { '1.9.0': 'identical' },
         "chronicle.api/:#LoginRequest": { '1.9.0': 'identical' },
         "chronicle.api/:#LoginResponse": { '1.9.0': 'identical' },
+        "chronicle.api/:#LogoutAck": { '1.9.0': 'identical' },
         "chronicle.api/:#MassRetryCounts": { '1.9.0': 'identical' },
         "chronicle.api/:#MassRetryPlan": { '1.9.0': 'identical' },
         "chronicle.api/:#MassRetryResult": { '1.9.0': 'identical' },
@@ -756,6 +818,9 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#PassageSourceSpan": { '1.9.0': 'identical' },
         "chronicle.api/:#PassageSpansResult": { '1.9.0': 'identical' },
         "chronicle.api/:#PassagesResult": { '1.9.0': 'identical' },
+        "chronicle.api/:#ProfileSwitchPreview": { '1.9.0': 'identical' },
+        "chronicle.api/:#ProfileSwitchReceipt": { '1.9.0': 'identical' },
+        "chronicle.api/:#ProfileSwitchRequest": { '1.9.0': 'identical' },
         "chronicle.api/:#RawFile": { '1.9.0': 'identical' },
         "chronicle.api/:#RawFileInfo": { '1.9.0': 'identical' },
         "chronicle.api/:#RawManifest": { '1.9.0': 'identical' },
