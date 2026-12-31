@@ -114,7 +114,7 @@ final class MemoryRepositoryMirror extends RepositoryMirror[CheckedIO] {
     for {
       before <- lookup(repository, base)
       tree = applyChanges(before.tree, changes)
-      _ <- changes.check(delta(before.tree, tree).map(p => p -> !tree.contains(p)))
+      _ <- changes.check(delta(before.tree, tree).map(p => p.getBytes(UTF_8) -> !tree.contains(p)))
     } yield {
       val snapshot = Snapshot(Some(base), tree)
       val id = idOf(snapshot, meta)

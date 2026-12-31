@@ -1,5 +1,7 @@
 package rites.repo
 
+import java.nio.charset.StandardCharsets.UTF_8
+
 enum Change(val path: RepoPath) {
   case Put(override val path: RepoPath, mode: FileMode, content: Vector[Byte]) extends Change(path)
   case Delete(override val path: RepoPath) extends Change(path)
@@ -11,12 +13,17 @@ final class ChangeSet private (val changes: Vector[Change]) {
   val deletes: Vector[Change.Delete] = changes.collect { case d: Change.Delete => d }
   val puts: Vector[Change.Put] = changes.collect { case p: Change.Put => p }
 
-  private[repo] def check(difference: Iterator[(String, Boolean)]): Either[MirrorFailure, Unit] = {
-    val expected = changes.iterator.map(c => c.path.value -> c.isInstanceOf[Change.Delete]).toMap
-    val actual = difference.toSet
-    val extra = actual.filterNot((path, removed) => expected.get(path).contains(removed)).map(_._1)
-    val missing = expected.iterator.filterNot(actual.contains).map(_._1).toSet
-    Either.cond(extra.isEmpty && missing.isEmpty, (), MirrorFailure.NotTheDifference(extra, missing))
+  private[repo] def check(difference: Iterator[(Array[Byte], Boolean)]): Either[MirrorFailure, Unit] = {
+    val missing = scala.collection.mutable.Map.from(changes.map(c => c.path.value -> c.isInstanceOf[Change.Delete]))
+    val extra = Set.newBuilder[String]
+    difference.foreach { (raw, removed) =>
+      val path = new String(raw, UTF_8)
+      // A malformed name must not satisfy an edit of a literal U+FFFD.
+      if (missing.get(path).contains(removed) && raw.sameElements(path.getBytes(UTF_8))) missing.remove(path)
+      else extra += path
+    }
+    val unexpected = extra.result()
+    Either.cond(unexpected.isEmpty && missing.isEmpty, (), MirrorFailure.NotTheDifference(unexpected, missing.keySet.toSet))
   }
 }
 object ChangeSet {
