@@ -21,6 +21,8 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
     locks.getOrElseUpdate(repository, new Object).synchronized(work(mirrors.resolve(repository.value + ".git")))
   }
 
+  // Git only observes a ceiling when it is a proper ancestor of the working directory.
+  private def commandDir: Path = Files.createDirectories(mirrors.resolve("commands"))
   private def success(operation: Operation)(out: Output): Either[MirrorFailure, Output] =
     Either.cond(out.code == 0, out, RemoteFailed(operation))
   private def origin(remote: Remote) = List("-c", "remote.origin.url=" + remote.url)
@@ -28,7 +30,7 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
 
   def head(remote: Remote, branch: BranchName): CheckedIO[MirrorFailure, Option[CommitId]] = IO.blocking {
     val target = ref(branch)
-    git.contact(remote, Head, Files.createDirectories(mirrors), List("ls-remote", "--heads", "--exit-code", "--", remote.url, target)).flatMap {
+    git.contact(remote, Head, commandDir, List("ls-remote", "--heads", "--exit-code", "--", remote.url, target)).flatMap {
       case out if out.code == 2 => Right(None)
       case out if out.code == 0 =>
         // ls-remote matches suffixes as well as full ref names.
@@ -43,7 +45,7 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
   // Git otherwise silently ignores --filter. Examine only incoming capability packets, not remote ref names.
   private def probe(remote: Remote): Either[MirrorFailure, String] = {
     val incoming = """.*packet:\s+\S+< (.*)""".r
-    git.contact(remote, Fetch, Files.createDirectories(mirrors), List("ls-remote", "--", remote.url, "HEAD"), probe = true)
+    git.contact(remote, Fetch, commandDir, List("ls-remote", "--", remote.url, "HEAD"), probe = true)
       .flatMap(success(Fetch)).flatMap { out =>
         // The trace is prefix-bounded; never accept a token cut short at the byte limit.
         val trace = text(out.stderr)
@@ -59,7 +61,7 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
   }
 
   private def initialize(dir: Path, format: String): Unit = if (Files.notExists(dir)) {
-    git.local(mirrors, List("init", "-q", "--bare", s"--object-format=$format", "--", dir.toString))
+    git.local(commandDir, List("init", "-q", "--bare", s"--object-format=$format", "--", dir.toString))
     Files.writeString(dir.resolve("config"), """
       |[remote "origin"]
       |    promisor = true

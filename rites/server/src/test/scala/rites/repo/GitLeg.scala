@@ -36,6 +36,16 @@ final class GitFixture(val root: Path, format: String) extends MirrorFixture {
   run(root, List("init", "-q", "--bare", s"--object-format=$format", dir.toString))
   run(dir, List("config", "uploadpack.allowAnySHA1InWant", "true"))
   setFilter(true)
+  def enclosingRewrite(other: String): Unit = {
+    run(root, List("init", "-q"))
+    run(root, List("config", s"url.$other.insteadOf", url))
+  }
+  // Without the option terminator Git takes the refspec for an SSH URL. Keep even that regression local.
+  def localPushFallback(commit: CommitId, branch: BranchName): Unit = {
+    run(local, List("config", "protocol.ssh.allow", "never"))
+    run(local, List("config", s"url.$url.insteadOf", s"${commit.value}:refs/heads/${branch.value}"))
+    run(local, List("config", "push.default", "matching"))
+  }
   def index(names: Vector[String]): (Set[String], String) = {
     run(root, List("init", "-q"))
     val blob = parse(run(root, List("hash-object", "-w", "--stdin")).stdout)

@@ -17,6 +17,17 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     new GitRepositoryMirror(f.mirrors, f.temp, CommandSeconds, timeout, file.toString)
   }
 
+  check("an enclosing work tree cannot redirect head to another remote") { f =>
+    GitLeg.fresh("sha1") { other =>
+      val target = branch("main")
+      val expected = f.base(Map("real" -> regular("one")))
+      f.setBranch(target, expected)
+      other.setBranch(target, other.base(Map("rewritten" -> regular("two"))))
+      f.enclosingRewrite(other.url)
+      assertEquals(ok(f.mirror.head(f.remote, target)), Some(expected))
+    }
+  }
+
   check("every accepted Git lookalike is actually recorded by update-index") { f =>
     val candidates = Vector(".git:x", "git~1.", ".git\\x", "a\\.GIT \\b", "x/.Git.. :x", "dir/Git~1 .:x/y",
       "a\\..\\b", "a\\.\\b", ".github", ".gitignore", ".git.x", "git~10", "dir\\.git.x", "git~1x:y")
@@ -24,6 +35,26 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     val (indexed, diagnostic) = f.index(accepted)
     assert(!diagnostic.contains("Ignoring path"), diagnostic)
     assertEquals(indexed, accepted.toSet)
+  }
+
+  check("option-shaped URLs cannot select an upload or receive command") { f =>
+    import f.*
+    val a = base(Map("file" -> regular("before")))
+    setBranch(proposal.branch, a)
+    ok(mirror.fetch(remote, a))
+    val b = ok(mirror.commit(repository, a, edits(put("file", "after")), meta))
+    localPushFallback(b, proposal.branch)
+    val marker = root.resolve("executed")
+    val command = Files.writeString(root.resolve("command"), s"#!/bin/sh\n: > '$marker'\nexit 1\n")
+    require(command.toFile.setExecutable(true))
+    val upload = remote.copy(url = s"--upload-pack=$command")
+    val receive = remote.copy(url = s"--receive-pack=$command")
+    refused(mirror.head(upload, proposal.branch), RemoteFailed(Operation.Head))
+    assert(Files.notExists(marker), "head executed the URL option")
+    refused(mirror.fetch(upload, a), RemoteFailed(Operation.Fetch))
+    assert(Files.notExists(marker), "fetch executed the URL option")
+    refused(mirror.push(receive, b, proposal), RemoteFailed(Operation.Push))
+    assert(Files.notExists(marker), "push executed the URL option")
   }
 
   check("no objects are received when the server would ignore the filter") { f =>
