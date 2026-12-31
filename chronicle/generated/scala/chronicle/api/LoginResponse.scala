@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class LoginResponse(
@@ -25,6 +27,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[LoginResponse] = LoginResponse_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[LoginResponse] = LoginResponse_UEBACodec.instance
   }
   
   object LoginResponse_JsonCodec extends BaboonJsonCodec.BaseGenerated[LoginResponse, BaboonJsonCodec[LoginResponse]] {
@@ -62,5 +65,94 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[LoginResponse]] = Lazy(LoginResponse_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[LoginResponse]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[LoginResponse] = LazyInstance.value
+  }
+  
+  
+  object LoginResponse_UEBACodec extends BaboonBinCodec.BaseGenerated[LoginResponse, BaboonBinCodec[LoginResponse]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: LoginResponse): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // user: chronicle.api/:#UserInfo
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              UserInfo_UEBACodec.instance.encode(ctx, fakeWriter, value.user)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // versions: chronicle.api/:#VersionInfo
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              VersionInfo_UEBACodec.instance.encode(ctx, fakeWriter, value.versions)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        UserInfo_UEBACodec.instance.encode(ctx, writer, value.user)
+        VersionInfo_UEBACodec.instance.encode(ctx, writer, value.versions)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, LoginResponse] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          LoginResponse(
+            user = UserInfo_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            versions = VersionInfo_UEBACodec.instance.decode(ctx, wire).toTry.get
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // user: chronicle.api/:#UserInfo
+      // versions: chronicle.api/:#VersionInfo
+      2
+    }
+  
+    def baboonDomainVersion: String = LoginResponse.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = LoginResponse.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = LoginResponse.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[LoginResponse]] = Lazy(LoginResponse_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[LoginResponse]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[LoginResponse] = LazyInstance.value
   }
 }

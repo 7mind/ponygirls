@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package rites.api {
   sealed trait RefreshHealth
@@ -61,5 +61,53 @@ package rites.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[RefreshHealth]] = Lazy(RefreshHealth_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[RefreshHealth]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[RefreshHealth] = LazyInstance.value
+  }
+  
+  
+  object RefreshHealth_UEBACodec extends BaboonBinCodec.Base[RefreshHealth, BaboonBinCodec[RefreshHealth]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: RefreshHealth): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case RefreshHealth.Healthy => writer.writeByte(0)
+        case RefreshHealth.Due => writer.writeByte(1)
+        case RefreshHealth.Uncertain => writer.writeByte(2)
+        case RefreshHealth.Failed => writer.writeByte(3)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, RefreshHealth] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(RefreshHealth.Healthy)
+        case 1 => Right(RefreshHealth.Due)
+        case 2 => Right(RefreshHealth.Uncertain)
+        case 3 => Right(RefreshHealth.Failed)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to RefreshHealth: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.2.0"
+    
+    def baboonDomainIdentifier: String = "rites.api"
+    
+    def baboonTypeIdentifier: String = "rites.api/:#RefreshHealth"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[RefreshHealth]] = Lazy(RefreshHealth_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[RefreshHealth]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[RefreshHealth] = LazyInstance.value
   }
 }

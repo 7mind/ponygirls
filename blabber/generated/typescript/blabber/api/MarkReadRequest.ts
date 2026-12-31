@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class MarkReadRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
@@ -65,6 +65,9 @@ export class MarkReadRequest implements BaboonGeneratedLatest {
     public static jsonCodec(): MarkReadRequest_JsonCodec {
         return MarkReadRequest_JsonCodec.instance
     }
+    public static binCodec(): MarkReadRequest_UEBACodec {
+        return MarkReadRequest_UEBACodec.instance
+    }
 }
 
 export class MarkReadRequest_JsonCodec {
@@ -106,5 +109,76 @@ export class MarkReadRequest_JsonCodec {
     public static lazyInstance = new Lazy(() => new MarkReadRequest_JsonCodec())
     public static get instance(): MarkReadRequest_JsonCodec {
         return MarkReadRequest_JsonCodec.lazyInstance.value
+    }
+}
+
+export class MarkReadRequest_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: MarkReadRequest, writer: BaboonBinWriter): void {
+        if (this !== MarkReadRequest_UEBACodec.lazyInstance.value) {
+            MarkReadRequest_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.room);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.seq);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.room);
+            BinTools.writeI32(writer, value.seq);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): MarkReadRequest {
+        if (this !== MarkReadRequest_UEBACodec .lazyInstance.value) {
+            return MarkReadRequest_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const room = BinTools.readString(reader);
+        const seq = BinTools.readI32(reader);
+        return new MarkReadRequest(
+            room,
+            seq,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return MarkReadRequest_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'blabber.api'
+    public baboonDomainIdentifier() {
+        return MarkReadRequest_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'blabber.api/:#MarkReadRequest'
+    public baboonTypeIdentifier() {
+        return MarkReadRequest_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new MarkReadRequest_UEBACodec())
+    public static get instance(): MarkReadRequest_UEBACodec {
+        return MarkReadRequest_UEBACodec.lazyInstance.value
     }
 }

@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum SourceFormat {
     Claude = "Claude",
@@ -56,5 +56,56 @@ export class SourceFormat_JsonCodec {
     public static lazyInstance = new Lazy(() => new SourceFormat_JsonCodec())
     public static get instance(): SourceFormat_JsonCodec {
         return SourceFormat_JsonCodec.lazyInstance.value
+    }
+}
+
+export class SourceFormat_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: SourceFormat, writer: BaboonBinWriter): void {
+        if (this !== SourceFormat_UEBACodec.lazyInstance.value) {
+            SourceFormat_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "Claude": BinTools.writeByte(writer, 0); break;
+                case "Codex": BinTools.writeByte(writer, 1); break;
+                case "Pi": BinTools.writeByte(writer, 2); break;
+                case "Historian": BinTools.writeByte(writer, 3); break;
+                case "AntigravityCli": BinTools.writeByte(writer, 4); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): SourceFormat {
+        if (this !== SourceFormat_UEBACodec .lazyInstance.value) {
+            return SourceFormat_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Claude" as SourceFormat;
+                case 1: return "Codex" as SourceFormat;
+                case 2: return "Pi" as SourceFormat;
+                case 3: return "Historian" as SourceFormat;
+                case 4: return "AntigravityCli" as SourceFormat;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return SourceFormat_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return SourceFormat_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#SourceFormat'
+    public baboonTypeIdentifier() {
+        return SourceFormat_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new SourceFormat_UEBACodec())
+    public static get instance(): SourceFormat_UEBACodec {
+        return SourceFormat_UEBACodec.lazyInstance.value
     }
 }

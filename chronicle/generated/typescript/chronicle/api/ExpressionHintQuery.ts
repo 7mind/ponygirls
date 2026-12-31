@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {ExpressionHintTarget, ExpressionHintTarget_JsonCodec} from './ExpressionHintTarget.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ExpressionHintTarget, ExpressionHintTarget_JsonCodec, ExpressionHintTarget_UEBACodec} from './ExpressionHintTarget.js'
 
 export class ExpressionHintQuery implements BaboonGeneratedLatest {
     private readonly _target: ExpressionHintTarget;
@@ -82,6 +82,9 @@ export class ExpressionHintQuery implements BaboonGeneratedLatest {
     public static jsonCodec(): ExpressionHintQuery_JsonCodec {
         return ExpressionHintQuery_JsonCodec.instance
     }
+    public static binCodec(): ExpressionHintQuery_UEBACodec {
+        return ExpressionHintQuery_UEBACodec.instance
+    }
 }
 
 export class ExpressionHintQuery_JsonCodec {
@@ -127,5 +130,102 @@ export class ExpressionHintQuery_JsonCodec {
     public static lazyInstance = new Lazy(() => new ExpressionHintQuery_JsonCodec())
     public static get instance(): ExpressionHintQuery_JsonCodec {
         return ExpressionHintQuery_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ExpressionHintQuery_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ExpressionHintQuery, writer: BaboonBinWriter): void {
+        if (this !== ExpressionHintQuery_UEBACodec.lazyInstance.value) {
+            ExpressionHintQuery_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                ExpressionHintTarget_UEBACodec.instance.encode(ctx, value.target, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.expression);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.caretUtf16);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.limit);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            ExpressionHintTarget_UEBACodec.instance.encode(ctx, value.target, writer);
+            BinTools.writeString(writer, value.expression);
+            BinTools.writeI32(writer, value.caretUtf16);
+            BinTools.writeI32(writer, value.limit);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ExpressionHintQuery {
+        if (this !== ExpressionHintQuery_UEBACodec .lazyInstance.value) {
+            return ExpressionHintQuery_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const target = ExpressionHintTarget_UEBACodec.instance.decode(ctx, reader);
+        const expression = BinTools.readString(reader);
+        const caretUtf16 = BinTools.readI32(reader);
+        const limit = BinTools.readI32(reader);
+        return new ExpressionHintQuery(
+            target,
+            expression,
+            caretUtf16,
+            limit,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ExpressionHintQuery_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ExpressionHintQuery_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ExpressionHintQuery'
+    public baboonTypeIdentifier() {
+        return ExpressionHintQuery_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ExpressionHintQuery_UEBACodec())
+    public static get instance(): ExpressionHintQuery_UEBACodec {
+        return ExpressionHintQuery_UEBACodec.lazyInstance.value
     }
 }

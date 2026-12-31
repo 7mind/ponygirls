@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ArchiveRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
@@ -65,6 +65,9 @@ export class ArchiveRequest implements BaboonGeneratedLatest {
     public static jsonCodec(): ArchiveRequest_JsonCodec {
         return ArchiveRequest_JsonCodec.instance
     }
+    public static binCodec(): ArchiveRequest_UEBACodec {
+        return ArchiveRequest_UEBACodec.instance
+    }
 }
 
 export class ArchiveRequest_JsonCodec {
@@ -106,5 +109,76 @@ export class ArchiveRequest_JsonCodec {
     public static lazyInstance = new Lazy(() => new ArchiveRequest_JsonCodec())
     public static get instance(): ArchiveRequest_JsonCodec {
         return ArchiveRequest_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ArchiveRequest_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ArchiveRequest, writer: BaboonBinWriter): void {
+        if (this !== ArchiveRequest_UEBACodec.lazyInstance.value) {
+            ArchiveRequest_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.room);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeBool(buffer, value.archived);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.room);
+            BinTools.writeBool(writer, value.archived);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ArchiveRequest {
+        if (this !== ArchiveRequest_UEBACodec .lazyInstance.value) {
+            return ArchiveRequest_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const room = BinTools.readString(reader);
+        const archived = BinTools.readBool(reader);
+        return new ArchiveRequest(
+            room,
+            archived,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return ArchiveRequest_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'blabber.api'
+    public baboonDomainIdentifier() {
+        return ArchiveRequest_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'blabber.api/:#ArchiveRequest'
+    public baboonTypeIdentifier() {
+        return ArchiveRequest_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ArchiveRequest_UEBACodec())
+    public static get instance(): ArchiveRequest_UEBACodec {
+        return ArchiveRequest_UEBACodec.lazyInstance.value
     }
 }

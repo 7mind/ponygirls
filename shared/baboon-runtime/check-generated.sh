@@ -8,7 +8,7 @@ trap 'rm -rf "$base"' EXIT
 # Regenerate canonical runtime independently; pinned runtime-only is model-agnostic.
 "$BABOON" --model-dir chronicle/models :scala --output "$base/only" --runtime only \
   --omit-most-recent-version-suffix-from-paths --omit-most-recent-version-suffix-from-namespaces \
-  --generate-ueba-codecs=false --generate-json-codecs-by-default=true
+  --generate-ueba-codecs=true --generate-ueba-codecs-by-default=true --generate-json-codecs-by-default=true
 python3 - "$base/only" "$@" <<'PY'
 import hashlib
 import pathlib

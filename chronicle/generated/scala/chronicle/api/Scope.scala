@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package chronicle.api {
   sealed trait Scope
@@ -58,5 +58,51 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Scope]] = Lazy(Scope_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Scope]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Scope] = LazyInstance.value
+  }
+  
+  
+  object Scope_UEBACodec extends BaboonBinCodec.Base[Scope, BaboonBinCodec[Scope]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Scope): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case Scope.Ingest => writer.writeByte(0)
+        case Scope.Read => writer.writeByte(1)
+        case Scope.Raw => writer.writeByte(2)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Scope] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(Scope.Ingest)
+        case 1 => Right(Scope.Read)
+        case 2 => Right(Scope.Raw)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to Scope: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.9.0"
+    
+    def baboonDomainIdentifier: String = "chronicle.api"
+    
+    def baboonTypeIdentifier: String = "chronicle.api/:#Scope"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Scope]] = Lazy(Scope_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Scope]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Scope] = LazyInstance.value
   }
 }

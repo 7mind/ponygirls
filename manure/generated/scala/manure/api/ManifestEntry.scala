@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeString
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonAdtMemberMeta, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonAdtMemberMeta, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 
 package manure.api {
@@ -42,6 +44,7 @@ package manure.api {
       def baboonAdtTypeIdentifier: String = "manure.api/:#ManifestEntry"
       def baboonAdtType: _root_.java.lang.Class[?] = ManifestEntry.getClass
       def codecJson: BaboonJsonCodec[ManifestEntry.File] = ManifestEntry.File_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[ManifestEntry.File] = ManifestEntry.File_UEBACodec.instance
     }
     
     object File_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ManifestEntry.File, BaboonJsonCodec[ManifestEntry.File]] {
@@ -88,6 +91,109 @@ package manure.api {
     }
     
     
+    object File_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[ManifestEntry.File, BaboonBinCodec[ManifestEntry.File]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ManifestEntry.File): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // path: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.path)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+              {
+                // size: #i64
+                val before = writeMemoryStream.size()
+                fakeWriter.writeLong(value.size)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 8, "Invalid UEBA field length: " + length)
+              }
+              {
+                // sha256: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.sha256)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          BaboonBinTools.writeString(writer, value.path)
+          writer.writeLong(value.size)
+          BaboonBinTools.writeString(writer, value.sha256)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ManifestEntry.File] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            ManifestEntry.File(
+              path = _root_.ponygirls.wire.Ueba.string(wire),
+              size = wire.readLong(),
+              sha256 = _root_.ponygirls.wire.Ueba.string(wire)
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        // path: #str
+        // sha256: #str
+        2
+      }
+    
+      def baboonDomainVersion: String = ManifestEntry.File.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ManifestEntry.File.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ManifestEntry.File.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ManifestEntry.File.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ManifestEntry.File.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ManifestEntry.File]] = Lazy(ManifestEntry.File_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[ManifestEntry.File]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[ManifestEntry.File] = LazyInstance.value
+    }
+         
+    
     final case class Directory(
       path: String
     ) extends ManifestEntry with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -114,6 +220,7 @@ package manure.api {
       def baboonAdtTypeIdentifier: String = "manure.api/:#ManifestEntry"
       def baboonAdtType: _root_.java.lang.Class[?] = ManifestEntry.getClass
       def codecJson: BaboonJsonCodec[ManifestEntry.Directory] = ManifestEntry.Directory_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[ManifestEntry.Directory] = ManifestEntry.Directory_UEBACodec.instance
     }
     
     object Directory_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ManifestEntry.Directory, BaboonJsonCodec[ManifestEntry.Directory]] {
@@ -154,6 +261,85 @@ package manure.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[ManifestEntry.Directory]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[ManifestEntry.Directory] = LazyInstance.value
     }
+    
+    
+    object Directory_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[ManifestEntry.Directory, BaboonBinCodec[ManifestEntry.Directory]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ManifestEntry.Directory): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // path: #str
+                val before = writeMemoryStream.size()
+                writer.writeInt(before)
+                BaboonBinTools.writeString(fakeWriter, value.path)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                writer.writeInt(length)
+                require(length >= 1, "Invalid UEBA field length: " + length)
+                require(length <= 2147483647, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          BaboonBinTools.writeString(writer, value.path)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ManifestEntry.Directory] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            ManifestEntry.Directory(
+              path = _root_.ponygirls.wire.Ueba.string(wire)
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        // path: #str
+        1
+      }
+    
+      def baboonDomainVersion: String = ManifestEntry.Directory.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ManifestEntry.Directory.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ManifestEntry.Directory.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ManifestEntry.Directory.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ManifestEntry.Directory.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ManifestEntry.Directory]] = Lazy(ManifestEntry.Directory_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[ManifestEntry.Directory]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[ManifestEntry.Directory] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "1.0.0"
     def baboonDomainIdentifier: String = "manure.api"
     def baboonTypeIdentifier: String = "manure.api/:#ManifestEntry"
@@ -164,6 +350,7 @@ package manure.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ManifestEntry] = ManifestEntry_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ManifestEntry] = ManifestEntry_UEBACodec.instance
   }
   
   object ManifestEntry_JsonCodec extends BaboonJsonCodec.BaseGenerated[ManifestEntry, BaboonJsonCodec[ManifestEntry]] {
@@ -214,5 +401,52 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ManifestEntry]] = Lazy(ManifestEntry_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ManifestEntry]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ManifestEntry] = LazyInstance.value
+  }
+  
+  
+  object ManifestEntry_UEBACodec extends BaboonBinCodec.BaseGenerated[ManifestEntry, BaboonBinCodec[ManifestEntry]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ManifestEntry): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case file: ManifestEntry.File => writer.writeByte(0)
+          ManifestEntry.File_UEBACodec.instance.encode(ctx, writer, file)
+        case directory: ManifestEntry.Directory => writer.writeByte(1)
+          ManifestEntry.Directory_UEBACodec.instance.encode(ctx, writer, directory)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ManifestEntry] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte();
+      
+      asByte match {
+        case 0 => ManifestEntry.File_UEBACodec.instance.decode(ctx, wire)
+        case 1 => ManifestEntry.Directory_UEBACodec.instance.decode(ctx, wire)
+      
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ManifestEntry: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = ManifestEntry.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ManifestEntry.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ManifestEntry.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ManifestEntry]] = Lazy(ManifestEntry_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ManifestEntry]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ManifestEntry] = LazyInstance.value
   }
 }

@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait Gate
@@ -55,5 +55,49 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Gate]] = Lazy(Gate_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Gate]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Gate] = LazyInstance.value
+  }
+  
+  
+  object Gate_UEBACodec extends BaboonBinCodec.Base[Gate, BaboonBinCodec[Gate]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Gate): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case Gate.Completion => writer.writeByte(0)
+        case Gate.Fulfillment => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Gate] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(Gate.Completion)
+        case 1 => Right(Gate.Fulfillment)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to Gate: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#Gate"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Gate]] = Lazy(Gate_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Gate]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Gate] = LazyInstance.value
   }
 }

@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package blabber.api {
   sealed trait Presence
@@ -58,5 +58,51 @@ package blabber.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Presence]] = Lazy(Presence_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Presence]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Presence] = LazyInstance.value
+  }
+  
+  
+  object Presence_UEBACodec extends BaboonBinCodec.Base[Presence, BaboonBinCodec[Presence]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Presence): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case Presence.Online => writer.writeByte(0)
+        case Presence.Away => writer.writeByte(1)
+        case Presence.Left => writer.writeByte(2)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Presence] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(Presence.Online)
+        case 1 => Right(Presence.Away)
+        case 2 => Right(Presence.Left)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to Presence: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.2.0"
+    
+    def baboonDomainIdentifier: String = "blabber.api"
+    
+    def baboonTypeIdentifier: String = "blabber.api/:#Presence"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Presence]] = Lazy(Presence_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Presence]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Presence] = LazyInstance.value
   }
 }

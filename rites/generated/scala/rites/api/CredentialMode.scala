@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package rites.api {
   sealed trait CredentialMode
@@ -55,5 +55,49 @@ package rites.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[CredentialMode]] = Lazy(CredentialMode_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[CredentialMode]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[CredentialMode] = LazyInstance.value
+  }
+  
+  
+  object CredentialMode_UEBACodec extends BaboonBinCodec.Base[CredentialMode, BaboonBinCodec[CredentialMode]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: CredentialMode): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case CredentialMode.Token => writer.writeByte(0)
+        case CredentialMode.Oauth => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, CredentialMode] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(CredentialMode.Token)
+        case 1 => Right(CredentialMode.Oauth)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to CredentialMode: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.2.0"
+    
+    def baboonDomainIdentifier: String = "rites.api"
+    
+    def baboonTypeIdentifier: String = "rites.api/:#CredentialMode"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[CredentialMode]] = Lazy(CredentialMode_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[CredentialMode]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[CredentialMode] = LazyInstance.value
   }
 }

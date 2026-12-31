@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package blabber.api {
   sealed trait Activity
@@ -70,5 +70,59 @@ package blabber.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Activity]] = Lazy(Activity_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Activity]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Activity] = LazyInstance.value
+  }
+  
+  
+  object Activity_UEBACodec extends BaboonBinCodec.Base[Activity, BaboonBinCodec[Activity]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Activity): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case Activity.Unknown => writer.writeByte(0)
+        case Activity.Busy => writer.writeByte(1)
+        case Activity.Idle => writer.writeByte(2)
+        case Activity.IdleNoWake => writer.writeByte(3)
+        case Activity.IdleBudgetSpent => writer.writeByte(4)
+        case Activity.IdleHeld => writer.writeByte(5)
+        case Activity.BlockedOnUser => writer.writeByte(6)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Activity] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(Activity.Unknown)
+        case 1 => Right(Activity.Busy)
+        case 2 => Right(Activity.Idle)
+        case 3 => Right(Activity.IdleNoWake)
+        case 4 => Right(Activity.IdleBudgetSpent)
+        case 5 => Right(Activity.IdleHeld)
+        case 6 => Right(Activity.BlockedOnUser)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to Activity: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.2.0"
+    
+    def baboonDomainIdentifier: String = "blabber.api"
+    
+    def baboonTypeIdentifier: String = "blabber.api/:#Activity"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Activity]] = Lazy(Activity_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Activity]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Activity] = LazyInstance.value
   }
 }

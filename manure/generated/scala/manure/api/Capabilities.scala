@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeBoolean, decodeList, decodeString}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package manure.api {
   final case class Capabilities(
@@ -35,6 +37,7 @@ package manure.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[Capabilities] = Capabilities_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[Capabilities] = Capabilities_UEBACodec.instance
   }
   
   object Capabilities_JsonCodec extends BaboonJsonCodec.BaseGenerated[Capabilities, BaboonJsonCodec[Capabilities]] {
@@ -90,5 +93,192 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Capabilities]] = Lazy(Capabilities_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Capabilities]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Capabilities] = LazyInstance.value
+  }
+  
+  
+  object Capabilities_UEBACodec extends BaboonBinCodec.BaseGenerated[Capabilities, BaboonBinCodec[Capabilities]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Capabilities): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // contentMode: manure.api/:#ContentMode
+              val before = writeMemoryStream.size()
+              ContentMode_UEBACodec.instance.encode(ctx, fakeWriter, value.contentMode)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // searchModes: #lst[manure.api/:#SearchMode]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.searchModes.size)
+              value.searchModes.foreach {
+                i =>
+                  SearchMode_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // metadataOnlySearch: #bit
+              val before = writeMemoryStream.size()
+              fakeWriter.writeBoolean(value.metadataOnlySearch)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // chunkBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.chunkBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxListLimit: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maxListLimit)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxRequestBodyBytes: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.maxRequestBodyBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxFileBytes: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.maxFileBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxArtifactBytes: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.maxArtifactBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxFilesPerArtifact: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maxFilesPerArtifact)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maxTtlSeconds: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maxTtlSeconds)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // cataloguePolicy: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.cataloguePolicy)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        ContentMode_UEBACodec.instance.encode(ctx, writer, value.contentMode)
+        writer.writeInt(value.searchModes.size)
+        value.searchModes.foreach {
+          i =>
+            SearchMode_UEBACodec.instance.encode(ctx, writer, i)
+        }
+        writer.writeBoolean(value.metadataOnlySearch)
+        writer.writeInt(value.chunkBytes)
+        writer.writeInt(value.maxListLimit)
+        writer.writeLong(value.maxRequestBodyBytes)
+        writer.writeLong(value.maxFileBytes)
+        writer.writeLong(value.maxArtifactBytes)
+        writer.writeInt(value.maxFilesPerArtifact)
+        writer.writeInt(value.maxTtlSeconds)
+        BaboonBinTools.writeString(writer, value.cataloguePolicy)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Capabilities] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          Capabilities(
+            contentMode = ContentMode_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            searchModes = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => SearchMode_UEBACodec.instance.decode(ctx, wire).toTry.get).toList,
+            metadataOnlySearch = _root_.ponygirls.wire.Ueba.flag(wire),
+            chunkBytes = wire.readInt(),
+            maxListLimit = wire.readInt(),
+            maxRequestBodyBytes = wire.readLong(),
+            maxFileBytes = wire.readLong(),
+            maxArtifactBytes = wire.readLong(),
+            maxFilesPerArtifact = wire.readInt(),
+            maxTtlSeconds = wire.readInt(),
+            cataloguePolicy = _root_.ponygirls.wire.Ueba.string(wire)
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // searchModes: #lst[manure.api/:#SearchMode]
+      // cataloguePolicy: #str
+      2
+    }
+  
+    def baboonDomainVersion: String = Capabilities.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = Capabilities.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = Capabilities.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Capabilities]] = Lazy(Capabilities_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Capabilities]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Capabilities] = LazyInstance.value
   }
 }

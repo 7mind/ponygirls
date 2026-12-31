@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {MassRetryCounts, MassRetryCounts_JsonCodec} from './MassRetryCounts.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {MassRetryCounts, MassRetryCounts_JsonCodec, MassRetryCounts_UEBACodec} from './MassRetryCounts.js'
 
 export class MassRetryPlan implements BaboonGeneratedLatest {
     private readonly _targetProfile: string;
@@ -74,6 +74,9 @@ export class MassRetryPlan implements BaboonGeneratedLatest {
     public static jsonCodec(): MassRetryPlan_JsonCodec {
         return MassRetryPlan_JsonCodec.instance
     }
+    public static binCodec(): MassRetryPlan_UEBACodec {
+        return MassRetryPlan_UEBACodec.instance
+    }
 }
 
 export class MassRetryPlan_JsonCodec {
@@ -117,5 +120,90 @@ export class MassRetryPlan_JsonCodec {
     public static lazyInstance = new Lazy(() => new MassRetryPlan_JsonCodec())
     public static get instance(): MassRetryPlan_JsonCodec {
         return MassRetryPlan_JsonCodec.lazyInstance.value
+    }
+}
+
+export class MassRetryPlan_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: MassRetryPlan, writer: BaboonBinWriter): void {
+        if (this !== MassRetryPlan_UEBACodec.lazyInstance.value) {
+            MassRetryPlan_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.targetProfile);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.selectionHash);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                MassRetryCounts_UEBACodec.instance.encode(ctx, value.counts, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 90)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.targetProfile);
+            BinTools.writeString(writer, value.selectionHash);
+            MassRetryCounts_UEBACodec.instance.encode(ctx, value.counts, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): MassRetryPlan {
+        if (this !== MassRetryPlan_UEBACodec .lazyInstance.value) {
+            return MassRetryPlan_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const targetProfile = BinTools.readString(reader);
+        const selectionHash = BinTools.readString(reader);
+        const counts = MassRetryCounts_UEBACodec.instance.decode(ctx, reader);
+        return new MassRetryPlan(
+            targetProfile,
+            selectionHash,
+            counts,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return MassRetryPlan_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return MassRetryPlan_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#MassRetryPlan'
+    public baboonTypeIdentifier() {
+        return MassRetryPlan_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new MassRetryPlan_UEBACodec())
+    public static get instance(): MassRetryPlan_UEBACodec {
+        return MassRetryPlan_UEBACodec.lazyInstance.value
     }
 }

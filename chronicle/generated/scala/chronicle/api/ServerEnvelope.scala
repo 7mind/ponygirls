@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeUUID
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package chronicle.api {
@@ -27,6 +29,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ServerEnvelope] = ServerEnvelope_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ServerEnvelope] = ServerEnvelope_UEBACodec.instance
   }
   
   object ServerEnvelope_JsonCodec extends BaboonJsonCodec.BaseGenerated[ServerEnvelope, BaboonJsonCodec[ServerEnvelope]] {
@@ -64,5 +67,90 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ServerEnvelope]] = Lazy(ServerEnvelope_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ServerEnvelope]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ServerEnvelope] = LazyInstance.value
+  }
+  
+  
+  object ServerEnvelope_UEBACodec extends BaboonBinCodec.BaseGenerated[ServerEnvelope, BaboonBinCodec[ServerEnvelope]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ServerEnvelope): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // requestId: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.requestId)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // result: chronicle.api/:#Result
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              Result_UEBACodec.instance.encode(ctx, fakeWriter, value.result)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 2, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeUid(writer, value.requestId)
+        Result_UEBACodec.instance.encode(ctx, writer, value.result)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ServerEnvelope] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          ServerEnvelope(
+            requestId = BaboonBinTools.readUid(wire),
+            result = Result_UEBACodec.instance.decode(ctx, wire).toTry.get
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // result: chronicle.api/:#Result
+      1
+    }
+  
+    def baboonDomainVersion: String = ServerEnvelope.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ServerEnvelope.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ServerEnvelope.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ServerEnvelope]] = Lazy(ServerEnvelope_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ServerEnvelope]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ServerEnvelope] = LazyInstance.value
   }
 }

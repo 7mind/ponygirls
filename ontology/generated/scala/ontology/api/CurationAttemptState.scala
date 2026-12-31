@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait CurationAttemptState
@@ -70,5 +70,59 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[CurationAttemptState]] = Lazy(CurationAttemptState_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[CurationAttemptState]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[CurationAttemptState] = LazyInstance.value
+  }
+  
+  
+  object CurationAttemptState_UEBACodec extends BaboonBinCodec.Base[CurationAttemptState, BaboonBinCodec[CurationAttemptState]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: CurationAttemptState): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case CurationAttemptState.Claimed => writer.writeByte(0)
+        case CurationAttemptState.InputSealed => writer.writeByte(1)
+        case CurationAttemptState.Running => writer.writeByte(2)
+        case CurationAttemptState.Published => writer.writeByte(3)
+        case CurationAttemptState.Failed => writer.writeByte(4)
+        case CurationAttemptState.Stale => writer.writeByte(5)
+        case CurationAttemptState.Interrupted => writer.writeByte(6)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, CurationAttemptState] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(CurationAttemptState.Claimed)
+        case 1 => Right(CurationAttemptState.InputSealed)
+        case 2 => Right(CurationAttemptState.Running)
+        case 3 => Right(CurationAttemptState.Published)
+        case 4 => Right(CurationAttemptState.Failed)
+        case 5 => Right(CurationAttemptState.Stale)
+        case 6 => Right(CurationAttemptState.Interrupted)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to CurationAttemptState: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#CurationAttemptState"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[CurationAttemptState]] = Lazy(CurationAttemptState_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[CurationAttemptState]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[CurationAttemptState] = LazyInstance.value
   }
 }

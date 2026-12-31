@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Presence, Presence_JsonCodec} from './Presence.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Presence, Presence_JsonCodec, Presence_UEBACodec} from './Presence.js'
 
 export class Session implements BaboonGeneratedLatest {
     private readonly _route: string;
@@ -66,6 +66,9 @@ export class Session implements BaboonGeneratedLatest {
     public static jsonCodec(): Session_JsonCodec {
         return Session_JsonCodec.instance
     }
+    public static binCodec(): Session_UEBACodec {
+        return Session_UEBACodec.instance
+    }
 }
 
 export class Session_JsonCodec {
@@ -107,5 +110,78 @@ export class Session_JsonCodec {
     public static lazyInstance = new Lazy(() => new Session_JsonCodec())
     public static get instance(): Session_JsonCodec {
         return Session_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Session_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: Session, writer: BaboonBinWriter): void {
+        if (this !== Session_UEBACodec.lazyInstance.value) {
+            Session_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.route);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Presence_UEBACodec.instance.encode(ctx, value.presence, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.route);
+            Presence_UEBACodec.instance.encode(ctx, value.presence, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): Session {
+        if (this !== Session_UEBACodec .lazyInstance.value) {
+            return Session_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const route = BinTools.readString(reader);
+        const presence = Presence_UEBACodec.instance.decode(ctx, reader);
+        return new Session(
+            route,
+            presence,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Session_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Session_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#Session'
+    public baboonTypeIdentifier() {
+        return Session_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Session_UEBACodec())
+    public static get instance(): Session_UEBACodec {
+        return Session_UEBACodec.lazyInstance.value
     }
 }

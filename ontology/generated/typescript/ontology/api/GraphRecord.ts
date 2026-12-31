@@ -1,12 +1,12 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {ActorRecord, ActorRecord_JsonCodec} from './ActorRecord.js'
-import {Binding, Binding_JsonCodec} from './Binding.js'
-import {BindingSelection, BindingSelection_JsonCodec} from './BindingSelection.js'
-import {Definition, Definition_JsonCodec} from './Definition.js'
-import {InputReceipt, InputReceipt_JsonCodec} from './InputReceipt.js'
-import {Relation, Relation_JsonCodec} from './Relation.js'
-import {StateEvent, StateEvent_JsonCodec} from './StateEvent.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ActorRecord, ActorRecord_JsonCodec, ActorRecord_UEBACodec} from './ActorRecord.js'
+import {Binding, Binding_JsonCodec, Binding_UEBACodec} from './Binding.js'
+import {BindingSelection, BindingSelection_JsonCodec, BindingSelection_UEBACodec} from './BindingSelection.js'
+import {Definition, Definition_JsonCodec, Definition_UEBACodec} from './Definition.js'
+import {InputReceipt, InputReceipt_JsonCodec, InputReceipt_UEBACodec} from './InputReceipt.js'
+import {Relation, Relation_JsonCodec, Relation_UEBACodec} from './Relation.js'
+import {StateEvent, StateEvent_JsonCodec, StateEvent_UEBACodec} from './StateEvent.js'
 
 export type GraphRecord = GraphRecord_Input | GraphRecord_Person | GraphRecord_Node | GraphRecord_Edge | GraphRecord_Contract | GraphRecord_Progress | GraphRecord_Selection
 
@@ -20,6 +20,9 @@ export const GraphRecord = {
     BaboonAdtTypeIdentifier: 'ontology.api/:#GraphRecord',
     jsonCodec(): GraphRecord_JsonCodec {
         return GraphRecord_JsonCodec.instance
+    },
+    binCodec(): GraphRecord_UEBACodec {
+        return GraphRecord_UEBACodec.instance
     }
 } as const
 
@@ -85,6 +88,9 @@ export class GraphRecord_Input implements BaboonAdtMemberMeta, BaboonGeneratedLa
     public static jsonCodec(): GraphRecord_Input_JsonCodec {
         return GraphRecord_Input_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Input_UEBACodec {
+        return GraphRecord_Input_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Input_JsonCodec {
@@ -128,6 +134,69 @@ export class GraphRecord_Input_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Input_JsonCodec())
     public static get instance(): GraphRecord_Input_JsonCodec {
         return GraphRecord_Input_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Input_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Input, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Input_UEBACodec.lazyInstance.value) {
+            GraphRecord_Input_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                InputReceipt_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            InputReceipt_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Input {
+        if (this !== GraphRecord_Input_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Input_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = InputReceipt_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Input(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Input_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Input_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Input'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Input_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Input_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Input_UEBACodec())
+    public static get instance(): GraphRecord_Input_UEBACodec {
+        return GraphRecord_Input_UEBACodec.lazyInstance.value
     }
 }
 
@@ -193,6 +262,9 @@ export class GraphRecord_Person implements BaboonAdtMemberMeta, BaboonGeneratedL
     public static jsonCodec(): GraphRecord_Person_JsonCodec {
         return GraphRecord_Person_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Person_UEBACodec {
+        return GraphRecord_Person_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Person_JsonCodec {
@@ -236,6 +308,69 @@ export class GraphRecord_Person_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Person_JsonCodec())
     public static get instance(): GraphRecord_Person_JsonCodec {
         return GraphRecord_Person_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Person_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Person, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Person_UEBACodec.lazyInstance.value) {
+            GraphRecord_Person_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                ActorRecord_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            ActorRecord_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Person {
+        if (this !== GraphRecord_Person_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Person_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = ActorRecord_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Person(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Person_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Person_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Person'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Person_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Person_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Person_UEBACodec())
+    public static get instance(): GraphRecord_Person_UEBACodec {
+        return GraphRecord_Person_UEBACodec.lazyInstance.value
     }
 }
 
@@ -301,6 +436,9 @@ export class GraphRecord_Node implements BaboonAdtMemberMeta, BaboonGeneratedLat
     public static jsonCodec(): GraphRecord_Node_JsonCodec {
         return GraphRecord_Node_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Node_UEBACodec {
+        return GraphRecord_Node_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Node_JsonCodec {
@@ -344,6 +482,69 @@ export class GraphRecord_Node_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Node_JsonCodec())
     public static get instance(): GraphRecord_Node_JsonCodec {
         return GraphRecord_Node_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Node_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Node, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Node_UEBACodec.lazyInstance.value) {
+            GraphRecord_Node_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Definition_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Definition_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Node {
+        if (this !== GraphRecord_Node_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Node_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = Definition_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Node(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Node_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Node_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Node'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Node_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Node_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Node_UEBACodec())
+    public static get instance(): GraphRecord_Node_UEBACodec {
+        return GraphRecord_Node_UEBACodec.lazyInstance.value
     }
 }
 
@@ -409,6 +610,9 @@ export class GraphRecord_Edge implements BaboonAdtMemberMeta, BaboonGeneratedLat
     public static jsonCodec(): GraphRecord_Edge_JsonCodec {
         return GraphRecord_Edge_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Edge_UEBACodec {
+        return GraphRecord_Edge_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Edge_JsonCodec {
@@ -452,6 +656,69 @@ export class GraphRecord_Edge_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Edge_JsonCodec())
     public static get instance(): GraphRecord_Edge_JsonCodec {
         return GraphRecord_Edge_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Edge_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Edge, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Edge_UEBACodec.lazyInstance.value) {
+            GraphRecord_Edge_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Relation_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Relation_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Edge {
+        if (this !== GraphRecord_Edge_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Edge_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = Relation_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Edge(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Edge_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Edge_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Edge'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Edge_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Edge_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Edge_UEBACodec())
+    public static get instance(): GraphRecord_Edge_UEBACodec {
+        return GraphRecord_Edge_UEBACodec.lazyInstance.value
     }
 }
 
@@ -517,6 +784,9 @@ export class GraphRecord_Contract implements BaboonAdtMemberMeta, BaboonGenerate
     public static jsonCodec(): GraphRecord_Contract_JsonCodec {
         return GraphRecord_Contract_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Contract_UEBACodec {
+        return GraphRecord_Contract_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Contract_JsonCodec {
@@ -560,6 +830,69 @@ export class GraphRecord_Contract_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Contract_JsonCodec())
     public static get instance(): GraphRecord_Contract_JsonCodec {
         return GraphRecord_Contract_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Contract_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Contract, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Contract_UEBACodec.lazyInstance.value) {
+            GraphRecord_Contract_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Binding_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Binding_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Contract {
+        if (this !== GraphRecord_Contract_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Contract_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = Binding_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Contract(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Contract_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Contract_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Contract'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Contract_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Contract_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Contract_UEBACodec())
+    public static get instance(): GraphRecord_Contract_UEBACodec {
+        return GraphRecord_Contract_UEBACodec.lazyInstance.value
     }
 }
 
@@ -625,6 +958,9 @@ export class GraphRecord_Progress implements BaboonAdtMemberMeta, BaboonGenerate
     public static jsonCodec(): GraphRecord_Progress_JsonCodec {
         return GraphRecord_Progress_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Progress_UEBACodec {
+        return GraphRecord_Progress_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Progress_JsonCodec {
@@ -668,6 +1004,69 @@ export class GraphRecord_Progress_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Progress_JsonCodec())
     public static get instance(): GraphRecord_Progress_JsonCodec {
         return GraphRecord_Progress_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Progress_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Progress, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Progress_UEBACodec.lazyInstance.value) {
+            GraphRecord_Progress_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                StateEvent_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            StateEvent_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Progress {
+        if (this !== GraphRecord_Progress_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Progress_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = StateEvent_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Progress(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Progress_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Progress_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Progress'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Progress_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Progress_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Progress_UEBACodec())
+    public static get instance(): GraphRecord_Progress_UEBACodec {
+        return GraphRecord_Progress_UEBACodec.lazyInstance.value
     }
 }
 
@@ -733,6 +1132,9 @@ export class GraphRecord_Selection implements BaboonAdtMemberMeta, BaboonGenerat
     public static jsonCodec(): GraphRecord_Selection_JsonCodec {
         return GraphRecord_Selection_JsonCodec.instance
     }
+    public static binCodec(): GraphRecord_Selection_UEBACodec {
+        return GraphRecord_Selection_UEBACodec.instance
+    }
 }
 
 export class GraphRecord_Selection_JsonCodec {
@@ -776,6 +1178,69 @@ export class GraphRecord_Selection_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_Selection_JsonCodec())
     public static get instance(): GraphRecord_Selection_JsonCodec {
         return GraphRecord_Selection_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_Selection_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord_Selection, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_Selection_UEBACodec.lazyInstance.value) {
+            GraphRecord_Selection_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BindingSelection_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BindingSelection_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord_Selection {
+        if (this !== GraphRecord_Selection_UEBACodec .lazyInstance.value) {
+            return GraphRecord_Selection_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const value = BindingSelection_UEBACodec.instance.decode(ctx, reader);
+        return new GraphRecord_Selection(
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_Selection_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_Selection_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#GraphRecord]#Selection'
+    public baboonTypeIdentifier() {
+        return GraphRecord_Selection_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_Selection_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_Selection_UEBACodec())
+    public static get instance(): GraphRecord_Selection_UEBACodec {
+        return GraphRecord_Selection_UEBACodec.lazyInstance.value
     }
 }
 
@@ -848,5 +1313,90 @@ export class GraphRecord_JsonCodec {
     public static lazyInstance = new Lazy(() => new GraphRecord_JsonCodec())
     public static get instance(): GraphRecord_JsonCodec {
         return GraphRecord_JsonCodec.lazyInstance.value
+    }
+}
+
+export class GraphRecord_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: GraphRecord, writer: BaboonBinWriter): void {
+        if (this !== GraphRecord_UEBACodec.lazyInstance.value) {
+            GraphRecord_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof GraphRecord_Input) {
+                BinTools.writeByte(writer, 0);
+                GraphRecord_Input_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Person) {
+                BinTools.writeByte(writer, 1);
+                GraphRecord_Person_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Node) {
+                BinTools.writeByte(writer, 2);
+                GraphRecord_Node_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Edge) {
+                BinTools.writeByte(writer, 3);
+                GraphRecord_Edge_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Contract) {
+                BinTools.writeByte(writer, 4);
+                GraphRecord_Contract_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Progress) {
+                BinTools.writeByte(writer, 5);
+                GraphRecord_Progress_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof GraphRecord_Selection) {
+                BinTools.writeByte(writer, 6);
+                GraphRecord_Selection_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): GraphRecord {
+        if (this !== GraphRecord_UEBACodec .lazyInstance.value) {
+            return GraphRecord_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return GraphRecord_Input_UEBACodec.instance.decode(ctx, reader)
+                case 1: return GraphRecord_Person_UEBACodec.instance.decode(ctx, reader)
+                case 2: return GraphRecord_Node_UEBACodec.instance.decode(ctx, reader)
+                case 3: return GraphRecord_Edge_UEBACodec.instance.decode(ctx, reader)
+                case 4: return GraphRecord_Contract_UEBACodec.instance.decode(ctx, reader)
+                case 5: return GraphRecord_Progress_UEBACodec.instance.decode(ctx, reader)
+                case 6: return GraphRecord_Selection_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return GraphRecord_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return GraphRecord_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonTypeIdentifier() {
+        return GraphRecord_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#GraphRecord'
+    public baboonAdtTypeIdentifier() {
+        return GraphRecord_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new GraphRecord_UEBACodec())
+    public static get instance(): GraphRecord_UEBACodec {
+        return GraphRecord_UEBACodec.lazyInstance.value
     }
 }

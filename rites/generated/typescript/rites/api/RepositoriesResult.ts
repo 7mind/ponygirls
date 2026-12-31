@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {RepositoryInfo, RepositoryInfo_JsonCodec} from './RepositoryInfo.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {RepositoryInfo, RepositoryInfo_JsonCodec, RepositoryInfo_UEBACodec} from './RepositoryInfo.js'
 
 export class RepositoriesResult implements BaboonGeneratedLatest {
     private readonly _items: Array<RepositoryInfo>;
@@ -58,6 +58,9 @@ export class RepositoriesResult implements BaboonGeneratedLatest {
     public static jsonCodec(): RepositoriesResult_JsonCodec {
         return RepositoriesResult_JsonCodec.instance
     }
+    public static binCodec(): RepositoriesResult_UEBACodec {
+        return RepositoriesResult_UEBACodec.instance
+    }
 }
 
 export class RepositoriesResult_JsonCodec {
@@ -97,5 +100,70 @@ export class RepositoriesResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new RepositoriesResult_JsonCodec())
     public static get instance(): RepositoriesResult_JsonCodec {
         return RepositoriesResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RepositoriesResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RepositoriesResult, writer: BaboonBinWriter): void {
+        if (this !== RepositoriesResult_UEBACodec.lazyInstance.value) {
+            RepositoriesResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.items).length);
+            for (const item of value.items) {
+                RepositoryInfo_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.items).length);
+            for (const item of value.items) {
+                RepositoryInfo_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RepositoriesResult {
+        if (this !== RepositoriesResult_UEBACodec .lazyInstance.value) {
+            return RepositoriesResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const items = Array.from({ length: BinTools.readCount(reader) }, () => RepositoryInfo_UEBACodec.instance.decode(ctx, reader));
+        return new RepositoriesResult(
+            items,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return RepositoriesResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'rites.api'
+    public baboonDomainIdentifier() {
+        return RepositoriesResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'rites.api/:#RepositoriesResult'
+    public baboonTypeIdentifier() {
+        return RepositoriesResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RepositoriesResult_UEBACodec())
+    public static get instance(): RepositoriesResult_UEBACodec {
+        return RepositoriesResult_UEBACodec.lazyInstance.value
     }
 }

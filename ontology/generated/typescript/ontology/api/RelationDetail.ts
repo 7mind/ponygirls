@@ -1,12 +1,12 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {AdoptionOrigin, AdoptionOrigin_JsonCodec} from './AdoptionOrigin.js'
-import {AssessmentUseDisposition, AssessmentUseDisposition_JsonCodec} from './AssessmentUseDisposition.js'
-import {Consumption, Consumption_JsonCodec} from './Consumption.js'
-import {Gate, Gate_JsonCodec} from './Gate.js'
-import {Grouping, Grouping_JsonCodec} from './Grouping.js'
-import {PresentedSelection, PresentedSelection_JsonCodec} from './PresentedSelection.js'
-import {Ref, Ref_JsonCodec} from './Ref.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {AdoptionOrigin, AdoptionOrigin_JsonCodec, AdoptionOrigin_UEBACodec} from './AdoptionOrigin.js'
+import {AssessmentUseDisposition, AssessmentUseDisposition_JsonCodec, AssessmentUseDisposition_UEBACodec} from './AssessmentUseDisposition.js'
+import {Consumption, Consumption_JsonCodec, Consumption_UEBACodec} from './Consumption.js'
+import {Gate, Gate_JsonCodec, Gate_UEBACodec} from './Gate.js'
+import {Grouping, Grouping_JsonCodec, Grouping_UEBACodec} from './Grouping.js'
+import {PresentedSelection, PresentedSelection_JsonCodec, PresentedSelection_UEBACodec} from './PresentedSelection.js'
+import {Ref, Ref_JsonCodec, Ref_UEBACodec} from './Ref.js'
 
 export type RelationDetail = RelationDetail_Empty | RelationDetail_Dependency | RelationDetail_PlanRequirement | RelationDetail_Decomposition | RelationDetail_Delegation | RelationDetail_Adoption | RelationDetail_AssessmentUse
 
@@ -20,6 +20,9 @@ export const RelationDetail = {
     BaboonAdtTypeIdentifier: 'ontology.api/:#RelationDetail',
     jsonCodec(): RelationDetail_JsonCodec {
         return RelationDetail_JsonCodec.instance
+    },
+    binCodec(): RelationDetail_UEBACodec {
+        return RelationDetail_UEBACodec.instance
     }
 } as const
 
@@ -82,6 +85,9 @@ export class RelationDetail_Empty implements BaboonAdtMemberMeta, BaboonGenerate
     public static jsonCodec(): RelationDetail_Empty_JsonCodec {
         return RelationDetail_Empty_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_Empty_UEBACodec {
+        return RelationDetail_Empty_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_Empty_JsonCodec {
@@ -125,6 +131,58 @@ export class RelationDetail_Empty_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_Empty_JsonCodec())
     public static get instance(): RelationDetail_Empty_JsonCodec {
         return RelationDetail_Empty_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_Empty_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_Empty, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_Empty_UEBACodec.lazyInstance.value) {
+            RelationDetail_Empty_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_Empty {
+        if (this !== RelationDetail_Empty_UEBACodec .lazyInstance.value) {
+            return RelationDetail_Empty_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        
+        return new RelationDetail_Empty(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_Empty_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_Empty_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#Empty'
+    public baboonTypeIdentifier() {
+        return RelationDetail_Empty_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_Empty_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_Empty_UEBACodec())
+    public static get instance(): RelationDetail_Empty_UEBACodec {
+        return RelationDetail_Empty_UEBACodec.lazyInstance.value
     }
 }
 
@@ -214,6 +272,9 @@ export class RelationDetail_Dependency implements BaboonAdtMemberMeta, BaboonGen
     public static jsonCodec(): RelationDetail_Dependency_JsonCodec {
         return RelationDetail_Dependency_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_Dependency_UEBACodec {
+        return RelationDetail_Dependency_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_Dependency_JsonCodec {
@@ -263,6 +324,117 @@ export class RelationDetail_Dependency_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_Dependency_JsonCodec())
     public static get instance(): RelationDetail_Dependency_JsonCodec {
         return RelationDetail_Dependency_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_Dependency_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_Dependency, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_Dependency_UEBACodec.lazyInstance.value) {
+            RelationDetail_Dependency_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Gate_UEBACodec.instance.encode(ctx, value.gate, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                Consumption_UEBACodec.instance.encode(ctx, value.consumption, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.event === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                Ref_UEBACodec.instance.encode(ctx, value.event, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!([22, 1].includes(length))) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.applicability);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Gate_UEBACodec.instance.encode(ctx, value.gate, writer);
+            Consumption_UEBACodec.instance.encode(ctx, value.consumption, writer);
+            if (value.event === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                Ref_UEBACodec.instance.encode(ctx, value.event, writer);
+            }
+            BinTools.writeString(writer, value.applicability);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_Dependency {
+        if (this !== RelationDetail_Dependency_UEBACodec .lazyInstance.value) {
+            return RelationDetail_Dependency_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const gate = Gate_UEBACodec.instance.decode(ctx, reader);
+        const consumption = Consumption_UEBACodec.instance.decode(ctx, reader);
+        const event = (!BinTools.readBool(reader) ? undefined : Ref_UEBACodec.instance.decode(ctx, reader));
+        const applicability = BinTools.readString(reader);
+        return new RelationDetail_Dependency(
+            gate,
+            consumption,
+            event,
+            applicability,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_Dependency_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_Dependency_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#Dependency'
+    public baboonTypeIdentifier() {
+        return RelationDetail_Dependency_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_Dependency_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_Dependency_UEBACodec())
+    public static get instance(): RelationDetail_Dependency_UEBACodec {
+        return RelationDetail_Dependency_UEBACodec.lazyInstance.value
     }
 }
 
@@ -328,6 +500,9 @@ export class RelationDetail_PlanRequirement implements BaboonAdtMemberMeta, Babo
     public static jsonCodec(): RelationDetail_PlanRequirement_JsonCodec {
         return RelationDetail_PlanRequirement_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_PlanRequirement_UEBACodec {
+        return RelationDetail_PlanRequirement_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_PlanRequirement_JsonCodec {
@@ -371,6 +546,69 @@ export class RelationDetail_PlanRequirement_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_PlanRequirement_JsonCodec())
     public static get instance(): RelationDetail_PlanRequirement_JsonCodec {
         return RelationDetail_PlanRequirement_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_PlanRequirement_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_PlanRequirement, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_PlanRequirement_UEBACodec.lazyInstance.value) {
+            RelationDetail_PlanRequirement_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.workContext);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.workContext);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_PlanRequirement {
+        if (this !== RelationDetail_PlanRequirement_UEBACodec .lazyInstance.value) {
+            return RelationDetail_PlanRequirement_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const workContext = BinTools.readString(reader);
+        return new RelationDetail_PlanRequirement(
+            workContext,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_PlanRequirement_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_PlanRequirement_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#PlanRequirement'
+    public baboonTypeIdentifier() {
+        return RelationDetail_PlanRequirement_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_PlanRequirement_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_PlanRequirement_UEBACodec())
+    public static get instance(): RelationDetail_PlanRequirement_UEBACodec {
+        return RelationDetail_PlanRequirement_UEBACodec.lazyInstance.value
     }
 }
 
@@ -436,6 +674,9 @@ export class RelationDetail_Decomposition implements BaboonAdtMemberMeta, Baboon
     public static jsonCodec(): RelationDetail_Decomposition_JsonCodec {
         return RelationDetail_Decomposition_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_Decomposition_UEBACodec {
+        return RelationDetail_Decomposition_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_Decomposition_JsonCodec {
@@ -479,6 +720,67 @@ export class RelationDetail_Decomposition_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_Decomposition_JsonCodec())
     public static get instance(): RelationDetail_Decomposition_JsonCodec {
         return RelationDetail_Decomposition_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_Decomposition_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_Decomposition, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_Decomposition_UEBACodec.lazyInstance.value) {
+            RelationDetail_Decomposition_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Grouping_UEBACodec.instance.encode(ctx, value.grouping, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Grouping_UEBACodec.instance.encode(ctx, value.grouping, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_Decomposition {
+        if (this !== RelationDetail_Decomposition_UEBACodec .lazyInstance.value) {
+            return RelationDetail_Decomposition_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const grouping = Grouping_UEBACodec.instance.decode(ctx, reader);
+        return new RelationDetail_Decomposition(
+            grouping,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_Decomposition_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_Decomposition_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#Decomposition'
+    public baboonTypeIdentifier() {
+        return RelationDetail_Decomposition_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_Decomposition_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_Decomposition_UEBACodec())
+    public static get instance(): RelationDetail_Decomposition_UEBACodec {
+        return RelationDetail_Decomposition_UEBACodec.lazyInstance.value
     }
 }
 
@@ -560,6 +862,9 @@ export class RelationDetail_Delegation implements BaboonAdtMemberMeta, BaboonGen
     public static jsonCodec(): RelationDetail_Delegation_JsonCodec {
         return RelationDetail_Delegation_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_Delegation_UEBACodec {
+        return RelationDetail_Delegation_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_Delegation_JsonCodec {
@@ -607,6 +912,115 @@ export class RelationDetail_Delegation_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_Delegation_JsonCodec())
     public static get instance(): RelationDetail_Delegation_JsonCodec {
         return RelationDetail_Delegation_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_Delegation_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_Delegation, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_Delegation_UEBACodec.lazyInstance.value) {
+            RelationDetail_Delegation_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.actors).length);
+            for (const item of value.actors) {
+                BinTools.writeString(buffer, item);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.operations).length);
+            for (const item of value.operations) {
+                BinTools.writeString(buffer, item);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.outcomes).length);
+            for (const item of value.outcomes) {
+                Ref_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.actors).length);
+            for (const item of value.actors) {
+                BinTools.writeString(writer, item);
+            }
+            BinTools.writeI32(writer, Array.from(value.operations).length);
+            for (const item of value.operations) {
+                BinTools.writeString(writer, item);
+            }
+            BinTools.writeI32(writer, Array.from(value.outcomes).length);
+            for (const item of value.outcomes) {
+                Ref_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_Delegation {
+        if (this !== RelationDetail_Delegation_UEBACodec .lazyInstance.value) {
+            return RelationDetail_Delegation_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const actors = Array.from({ length: BinTools.readCount(reader) }, () => BinTools.readString(reader));
+        const operations = Array.from({ length: BinTools.readCount(reader) }, () => BinTools.readString(reader));
+        const outcomes = Array.from({ length: BinTools.readCount(reader) }, () => Ref_UEBACodec.instance.decode(ctx, reader));
+        return new RelationDetail_Delegation(
+            actors,
+            operations,
+            outcomes,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_Delegation_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_Delegation_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#Delegation'
+    public baboonTypeIdentifier() {
+        return RelationDetail_Delegation_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_Delegation_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_Delegation_UEBACodec())
+    public static get instance(): RelationDetail_Delegation_UEBACodec {
+        return RelationDetail_Delegation_UEBACodec.lazyInstance.value
     }
 }
 
@@ -696,6 +1110,9 @@ export class RelationDetail_Adoption implements BaboonAdtMemberMeta, BaboonGener
     public static jsonCodec(): RelationDetail_Adoption_JsonCodec {
         return RelationDetail_Adoption_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_Adoption_UEBACodec {
+        return RelationDetail_Adoption_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_Adoption_JsonCodec {
@@ -745,6 +1162,105 @@ export class RelationDetail_Adoption_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_Adoption_JsonCodec())
     public static get instance(): RelationDetail_Adoption_JsonCodec {
         return RelationDetail_Adoption_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_Adoption_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_Adoption, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_Adoption_UEBACodec.lazyInstance.value) {
+            RelationDetail_Adoption_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.presentationId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                AdoptionOrigin_UEBACodec.instance.encode(ctx, value.origin, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.response, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                PresentedSelection_UEBACodec.instance.encode(ctx, value.selection, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.presentationId);
+            AdoptionOrigin_UEBACodec.instance.encode(ctx, value.origin, writer);
+            Ref_UEBACodec.instance.encode(ctx, value.response, writer);
+            PresentedSelection_UEBACodec.instance.encode(ctx, value.selection, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_Adoption {
+        if (this !== RelationDetail_Adoption_UEBACodec .lazyInstance.value) {
+            return RelationDetail_Adoption_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const presentationId = BinTools.readUuid(reader);
+        const origin = AdoptionOrigin_UEBACodec.instance.decode(ctx, reader);
+        const response = Ref_UEBACodec.instance.decode(ctx, reader);
+        const selection = PresentedSelection_UEBACodec.instance.decode(ctx, reader);
+        return new RelationDetail_Adoption(
+            presentationId,
+            origin,
+            response,
+            selection,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_Adoption_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_Adoption_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#Adoption'
+    public baboonTypeIdentifier() {
+        return RelationDetail_Adoption_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_Adoption_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_Adoption_UEBACodec())
+    public static get instance(): RelationDetail_Adoption_UEBACodec {
+        return RelationDetail_Adoption_UEBACodec.lazyInstance.value
     }
 }
 
@@ -826,6 +1342,9 @@ export class RelationDetail_AssessmentUse implements BaboonAdtMemberMeta, Baboon
     public static jsonCodec(): RelationDetail_AssessmentUse_JsonCodec {
         return RelationDetail_AssessmentUse_JsonCodec.instance
     }
+    public static binCodec(): RelationDetail_AssessmentUse_UEBACodec {
+        return RelationDetail_AssessmentUse_UEBACodec.instance
+    }
 }
 
 export class RelationDetail_AssessmentUse_JsonCodec {
@@ -873,6 +1392,99 @@ export class RelationDetail_AssessmentUse_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_AssessmentUse_JsonCodec())
     public static get instance(): RelationDetail_AssessmentUse_JsonCodec {
         return RelationDetail_AssessmentUse_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_AssessmentUse_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail_AssessmentUse, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_AssessmentUse_UEBACodec.lazyInstance.value) {
+            RelationDetail_AssessmentUse_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.requirement, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                AssessmentUseDisposition_UEBACodec.instance.encode(ctx, value.disposition, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.basis).length);
+            for (const item of value.basis) {
+                Ref_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.requirement, writer);
+            AssessmentUseDisposition_UEBACodec.instance.encode(ctx, value.disposition, writer);
+            BinTools.writeI32(writer, Array.from(value.basis).length);
+            for (const item of value.basis) {
+                Ref_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail_AssessmentUse {
+        if (this !== RelationDetail_AssessmentUse_UEBACodec .lazyInstance.value) {
+            return RelationDetail_AssessmentUse_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const requirement = Ref_UEBACodec.instance.decode(ctx, reader);
+        const disposition = AssessmentUseDisposition_UEBACodec.instance.decode(ctx, reader);
+        const basis = Array.from({ length: BinTools.readCount(reader) }, () => Ref_UEBACodec.instance.decode(ctx, reader));
+        return new RelationDetail_AssessmentUse(
+            requirement,
+            disposition,
+            basis,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_AssessmentUse_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_AssessmentUse_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#RelationDetail]#AssessmentUse'
+    public baboonTypeIdentifier() {
+        return RelationDetail_AssessmentUse_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_AssessmentUse_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_AssessmentUse_UEBACodec())
+    public static get instance(): RelationDetail_AssessmentUse_UEBACodec {
+        return RelationDetail_AssessmentUse_UEBACodec.lazyInstance.value
     }
 }
 
@@ -945,5 +1557,90 @@ export class RelationDetail_JsonCodec {
     public static lazyInstance = new Lazy(() => new RelationDetail_JsonCodec())
     public static get instance(): RelationDetail_JsonCodec {
         return RelationDetail_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RelationDetail_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RelationDetail, writer: BaboonBinWriter): void {
+        if (this !== RelationDetail_UEBACodec.lazyInstance.value) {
+            RelationDetail_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof RelationDetail_Empty) {
+                BinTools.writeByte(writer, 0);
+                RelationDetail_Empty_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_Dependency) {
+                BinTools.writeByte(writer, 1);
+                RelationDetail_Dependency_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_PlanRequirement) {
+                BinTools.writeByte(writer, 2);
+                RelationDetail_PlanRequirement_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_Decomposition) {
+                BinTools.writeByte(writer, 3);
+                RelationDetail_Decomposition_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_Delegation) {
+                BinTools.writeByte(writer, 4);
+                RelationDetail_Delegation_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_Adoption) {
+                BinTools.writeByte(writer, 5);
+                RelationDetail_Adoption_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof RelationDetail_AssessmentUse) {
+                BinTools.writeByte(writer, 6);
+                RelationDetail_AssessmentUse_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RelationDetail {
+        if (this !== RelationDetail_UEBACodec .lazyInstance.value) {
+            return RelationDetail_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return RelationDetail_Empty_UEBACodec.instance.decode(ctx, reader)
+                case 1: return RelationDetail_Dependency_UEBACodec.instance.decode(ctx, reader)
+                case 2: return RelationDetail_PlanRequirement_UEBACodec.instance.decode(ctx, reader)
+                case 3: return RelationDetail_Decomposition_UEBACodec.instance.decode(ctx, reader)
+                case 4: return RelationDetail_Delegation_UEBACodec.instance.decode(ctx, reader)
+                case 5: return RelationDetail_Adoption_UEBACodec.instance.decode(ctx, reader)
+                case 6: return RelationDetail_AssessmentUse_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return RelationDetail_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return RelationDetail_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonTypeIdentifier() {
+        return RelationDetail_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#RelationDetail'
+    public baboonAdtTypeIdentifier() {
+        return RelationDetail_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RelationDetail_UEBACodec())
+    public static get instance(): RelationDetail_UEBACodec {
+        return RelationDetail_UEBACodec.lazyInstance.value
     }
 }

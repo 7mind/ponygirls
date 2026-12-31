@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {PassagePoint, PassagePoint_JsonCodec} from './PassagePoint.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {PassagePoint, PassagePoint_JsonCodec, PassagePoint_UEBACodec} from './PassagePoint.js'
 
 export class PassageInfo implements BaboonGeneratedLatest {
     private readonly _id: string;
@@ -122,6 +122,9 @@ export class PassageInfo implements BaboonGeneratedLatest {
     public static jsonCodec(): PassageInfo_JsonCodec {
         return PassageInfo_JsonCodec.instance
     }
+    public static binCodec(): PassageInfo_UEBACodec {
+        return PassageInfo_UEBACodec.instance
+    }
 }
 
 export class PassageInfo_JsonCodec {
@@ -177,5 +180,172 @@ export class PassageInfo_JsonCodec {
     public static lazyInstance = new Lazy(() => new PassageInfo_JsonCodec())
     public static get instance(): PassageInfo_JsonCodec {
         return PassageInfo_JsonCodec.lazyInstance.value
+    }
+}
+
+export class PassageInfo_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: PassageInfo, writer: BaboonBinWriter): void {
+        if (this !== PassageInfo_UEBACodec.lazyInstance.value) {
+            PassageInfo_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.id);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.ordinal);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.summary);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.tags).length);
+            for (const item of value.tags) {
+                BinTools.writeString(buffer, item);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                PassagePoint_UEBACodec.instance.encode(ctx, value.start, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                PassagePoint_UEBACodec.instance.encode(ctx, value.end, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.sourceBytes);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.spanCount);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.pieceCount);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.id);
+            BinTools.writeI32(writer, value.ordinal);
+            BinTools.writeString(writer, value.summary);
+            BinTools.writeI32(writer, Array.from(value.tags).length);
+            for (const item of value.tags) {
+                BinTools.writeString(writer, item);
+            }
+            PassagePoint_UEBACodec.instance.encode(ctx, value.start, writer);
+            PassagePoint_UEBACodec.instance.encode(ctx, value.end, writer);
+            BinTools.writeI64(writer, value.sourceBytes);
+            BinTools.writeI64(writer, value.spanCount);
+            BinTools.writeI64(writer, value.pieceCount);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): PassageInfo {
+        if (this !== PassageInfo_UEBACodec .lazyInstance.value) {
+            return PassageInfo_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 4);
+        if (ctx.useIndices && indexCount !== 4) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const id = BinTools.readUuid(reader);
+        const ordinal = BinTools.readI32(reader);
+        const summary = BinTools.readString(reader);
+        const tags = Array.from({ length: BinTools.readCount(reader) }, () => BinTools.readString(reader));
+        const start = PassagePoint_UEBACodec.instance.decode(ctx, reader);
+        const end = PassagePoint_UEBACodec.instance.decode(ctx, reader);
+        const sourceBytes = BinTools.readI64(reader);
+        const spanCount = BinTools.readI64(reader);
+        const pieceCount = BinTools.readI64(reader);
+        return new PassageInfo(
+            id,
+            ordinal,
+            summary,
+            tags,
+            start,
+            end,
+            sourceBytes,
+            spanCount,
+            pieceCount,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return PassageInfo_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return PassageInfo_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#PassageInfo'
+    public baboonTypeIdentifier() {
+        return PassageInfo_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new PassageInfo_UEBACodec())
+    public static get instance(): PassageInfo_UEBACodec {
+        return PassageInfo_UEBACodec.lazyInstance.value
     }
 }

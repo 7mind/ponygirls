@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package chronicle.api {
   sealed trait ModelPurpose
@@ -61,5 +61,53 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ModelPurpose]] = Lazy(ModelPurpose_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ModelPurpose]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ModelPurpose] = LazyInstance.value
+  }
+  
+  
+  object ModelPurpose_UEBACodec extends BaboonBinCodec.Base[ModelPurpose, BaboonBinCodec[ModelPurpose]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ModelPurpose): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ModelPurpose.Annotation => writer.writeByte(0)
+        case ModelPurpose.DocumentEmbedding => writer.writeByte(1)
+        case ModelPurpose.QueryEmbedding => writer.writeByte(2)
+        case ModelPurpose.McpTest => writer.writeByte(3)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ModelPurpose] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ModelPurpose.Annotation)
+        case 1 => Right(ModelPurpose.DocumentEmbedding)
+        case 2 => Right(ModelPurpose.QueryEmbedding)
+        case 3 => Right(ModelPurpose.McpTest)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ModelPurpose: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.9.0"
+    
+    def baboonDomainIdentifier: String = "chronicle.api"
+    
+    def baboonTypeIdentifier: String = "chronicle.api/:#ModelPurpose"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ModelPurpose]] = Lazy(ModelPurpose_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ModelPurpose]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ModelPurpose] = LazyInstance.value
   }
 }

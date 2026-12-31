@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum RunTrigger {
     Schedule = "Schedule",
@@ -50,5 +50,50 @@ export class RunTrigger_JsonCodec {
     public static lazyInstance = new Lazy(() => new RunTrigger_JsonCodec())
     public static get instance(): RunTrigger_JsonCodec {
         return RunTrigger_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RunTrigger_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RunTrigger, writer: BaboonBinWriter): void {
+        if (this !== RunTrigger_UEBACodec.lazyInstance.value) {
+            RunTrigger_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "Schedule": BinTools.writeByte(writer, 0); break;
+                case "Manual": BinTools.writeByte(writer, 1); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RunTrigger {
+        if (this !== RunTrigger_UEBACodec .lazyInstance.value) {
+            return RunTrigger_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Schedule" as RunTrigger;
+                case 1: return "Manual" as RunTrigger;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return RunTrigger_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'rites.api'
+    public baboonDomainIdentifier() {
+        return RunTrigger_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'rites.api/:#RunTrigger'
+    public baboonTypeIdentifier() {
+        return RunTrigger_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RunTrigger_UEBACodec())
+    public static get instance(): RunTrigger_UEBACodec {
+        return RunTrigger_UEBACodec.lazyInstance.value
     }
 }

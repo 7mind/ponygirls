@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {ProjectionIssuedBatch, ProjectionIssuedBatch_JsonCodec} from './ProjectionIssuedBatch.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ProjectionIssuedBatch, ProjectionIssuedBatch_JsonCodec, ProjectionIssuedBatch_UEBACodec} from './ProjectionIssuedBatch.js'
 
 export class ProjectionProgress implements BaboonGeneratedLatest {
     private readonly _issuedThrough: number;
@@ -66,6 +66,9 @@ export class ProjectionProgress implements BaboonGeneratedLatest {
     public static jsonCodec(): ProjectionProgress_JsonCodec {
         return ProjectionProgress_JsonCodec.instance
     }
+    public static binCodec(): ProjectionProgress_UEBACodec {
+        return ProjectionProgress_UEBACodec.instance
+    }
 }
 
 export class ProjectionProgress_JsonCodec {
@@ -107,5 +110,86 @@ export class ProjectionProgress_JsonCodec {
     public static lazyInstance = new Lazy(() => new ProjectionProgress_JsonCodec())
     public static get instance(): ProjectionProgress_JsonCodec {
         return ProjectionProgress_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ProjectionProgress_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ProjectionProgress, writer: BaboonBinWriter): void {
+        if (this !== ProjectionProgress_UEBACodec.lazyInstance.value) {
+            ProjectionProgress_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.issuedThrough);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.batch === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                ProjectionIssuedBatch_UEBACodec.instance.encode(ctx, value.batch, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, value.issuedThrough);
+            if (value.batch === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                ProjectionIssuedBatch_UEBACodec.instance.encode(ctx, value.batch, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ProjectionProgress {
+        if (this !== ProjectionProgress_UEBACodec .lazyInstance.value) {
+            return ProjectionProgress_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const issuedThrough = BinTools.readI32(reader);
+        const batch = (!BinTools.readBool(reader) ? undefined : ProjectionIssuedBatch_UEBACodec.instance.decode(ctx, reader));
+        return new ProjectionProgress(
+            issuedThrough,
+            batch,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ProjectionProgress_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return ProjectionProgress_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#ProjectionProgress'
+    public baboonTypeIdentifier() {
+        return ProjectionProgress_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ProjectionProgress_UEBACodec())
+    public static get instance(): ProjectionProgress_UEBACodec {
+        return ProjectionProgress_UEBACodec.lazyInstance.value
     }
 }

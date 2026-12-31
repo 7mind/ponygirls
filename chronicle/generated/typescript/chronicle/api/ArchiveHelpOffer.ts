@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Operation, Operation_JsonCodec} from './Operation.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Operation, Operation_JsonCodec, Operation_UEBACodec} from './Operation.js'
 
 export class ArchiveHelpOffer implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -74,6 +74,9 @@ export class ArchiveHelpOffer implements BaboonGeneratedLatest {
     public static jsonCodec(): ArchiveHelpOffer_JsonCodec {
         return ArchiveHelpOffer_JsonCodec.instance
     }
+    public static binCodec(): ArchiveHelpOffer_UEBACodec {
+        return ArchiveHelpOffer_UEBACodec.instance
+    }
 }
 
 export class ArchiveHelpOffer_JsonCodec {
@@ -117,5 +120,88 @@ export class ArchiveHelpOffer_JsonCodec {
     public static lazyInstance = new Lazy(() => new ArchiveHelpOffer_JsonCodec())
     public static get instance(): ArchiveHelpOffer_JsonCodec {
         return ArchiveHelpOffer_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ArchiveHelpOffer_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ArchiveHelpOffer, writer: BaboonBinWriter): void {
+        if (this !== ArchiveHelpOffer_UEBACodec.lazyInstance.value) {
+            ArchiveHelpOffer_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.requestId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Operation_UEBACodec.instance.encode(ctx, value.operation, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeBool(buffer, value.wantArchiveReader);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.requestId);
+            Operation_UEBACodec.instance.encode(ctx, value.operation, writer);
+            BinTools.writeBool(writer, value.wantArchiveReader);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ArchiveHelpOffer {
+        if (this !== ArchiveHelpOffer_UEBACodec .lazyInstance.value) {
+            return ArchiveHelpOffer_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const requestId = BinTools.readUuid(reader);
+        const operation = Operation_UEBACodec.instance.decode(ctx, reader);
+        const wantArchiveReader = BinTools.readBool(reader);
+        return new ArchiveHelpOffer(
+            requestId,
+            operation,
+            wantArchiveReader,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ArchiveHelpOffer_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ArchiveHelpOffer_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ArchiveHelpOffer'
+    public baboonTypeIdentifier() {
+        return ArchiveHelpOffer_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ArchiveHelpOffer_UEBACodec())
+    public static get instance(): ArchiveHelpOffer_UEBACodec {
+        return ArchiveHelpOffer_UEBACodec.lazyInstance.value
     }
 }

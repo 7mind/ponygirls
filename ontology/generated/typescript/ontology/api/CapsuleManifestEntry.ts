@@ -1,8 +1,8 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {CapsulePartition, CapsulePartition_JsonCodec} from './CapsulePartition.js'
-import {CapsuleRole, CapsuleRole_JsonCodec} from './CapsuleRole.js'
-import {Ref, Ref_JsonCodec} from './Ref.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {CapsulePartition, CapsulePartition_JsonCodec, CapsulePartition_UEBACodec} from './CapsulePartition.js'
+import {CapsuleRole, CapsuleRole_JsonCodec, CapsuleRole_UEBACodec} from './CapsuleRole.js'
+import {Ref, Ref_JsonCodec, Ref_UEBACodec} from './Ref.js'
 
 export class CapsuleManifestEntry implements BaboonGeneratedLatest {
     private readonly _ref: Ref;
@@ -84,6 +84,9 @@ export class CapsuleManifestEntry implements BaboonGeneratedLatest {
     public static jsonCodec(): CapsuleManifestEntry_JsonCodec {
         return CapsuleManifestEntry_JsonCodec.instance
     }
+    public static binCodec(): CapsuleManifestEntry_UEBACodec {
+        return CapsuleManifestEntry_UEBACodec.instance
+    }
 }
 
 export class CapsuleManifestEntry_JsonCodec {
@@ -129,5 +132,114 @@ export class CapsuleManifestEntry_JsonCodec {
     public static lazyInstance = new Lazy(() => new CapsuleManifestEntry_JsonCodec())
     public static get instance(): CapsuleManifestEntry_JsonCodec {
         return CapsuleManifestEntry_JsonCodec.lazyInstance.value
+    }
+}
+
+export class CapsuleManifestEntry_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: CapsuleManifestEntry, writer: BaboonBinWriter): void {
+        if (this !== CapsuleManifestEntry_UEBACodec.lazyInstance.value) {
+            CapsuleManifestEntry_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.ref, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                CapsulePartition_UEBACodec.instance.encode(ctx, value.partition, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.roles).length);
+            for (const item of value.roles) {
+                CapsuleRole_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.evidence).length);
+            for (const item of value.evidence) {
+                Ref_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.ref, writer);
+            CapsulePartition_UEBACodec.instance.encode(ctx, value.partition, writer);
+            BinTools.writeI32(writer, Array.from(value.roles).length);
+            for (const item of value.roles) {
+                CapsuleRole_UEBACodec.instance.encode(ctx, item, writer);
+            }
+            BinTools.writeI32(writer, Array.from(value.evidence).length);
+            for (const item of value.evidence) {
+                Ref_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): CapsuleManifestEntry {
+        if (this !== CapsuleManifestEntry_UEBACodec .lazyInstance.value) {
+            return CapsuleManifestEntry_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const ref = Ref_UEBACodec.instance.decode(ctx, reader);
+        const partition = CapsulePartition_UEBACodec.instance.decode(ctx, reader);
+        const roles = Array.from({ length: BinTools.readCount(reader) }, () => CapsuleRole_UEBACodec.instance.decode(ctx, reader));
+        const evidence = Array.from({ length: BinTools.readCount(reader) }, () => Ref_UEBACodec.instance.decode(ctx, reader));
+        return new CapsuleManifestEntry(
+            ref,
+            partition,
+            roles,
+            evidence,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return CapsuleManifestEntry_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return CapsuleManifestEntry_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#CapsuleManifestEntry'
+    public baboonTypeIdentifier() {
+        return CapsuleManifestEntry_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new CapsuleManifestEntry_UEBACodec())
+    public static get instance(): CapsuleManifestEntry_UEBACodec {
+        return CapsuleManifestEntry_UEBACodec.lazyInstance.value
     }
 }

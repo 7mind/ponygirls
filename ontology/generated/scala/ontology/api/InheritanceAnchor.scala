@@ -1,7 +1,9 @@
+import scala.util.Try
 import io.circe.Decoder.decodeUUID
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonAdtMemberMeta, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonAdtMemberMeta, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
 
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package ontology.api {
@@ -42,6 +44,7 @@ package ontology.api {
       def baboonAdtTypeIdentifier: String = "ontology.api/:#InheritanceAnchor"
       def baboonAdtType: _root_.java.lang.Class[?] = InheritanceAnchor.getClass
       def codecJson: BaboonJsonCodec[InheritanceAnchor.ReportedEpoch] = InheritanceAnchor.ReportedEpoch_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[InheritanceAnchor.ReportedEpoch] = InheritanceAnchor.ReportedEpoch_UEBACodec.instance
     }
     
     object ReportedEpoch_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[InheritanceAnchor.ReportedEpoch, BaboonJsonCodec[InheritanceAnchor.ReportedEpoch]] {
@@ -86,6 +89,91 @@ package ontology.api {
     }
     
     
+    object ReportedEpoch_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[InheritanceAnchor.ReportedEpoch, BaboonBinCodec[InheritanceAnchor.ReportedEpoch]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: InheritanceAnchor.ReportedEpoch): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // source: ontology.api/:#Ref
+                val before = writeMemoryStream.size()
+                Ref_UEBACodec.instance.encode(ctx, fakeWriter, value.source)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 21, "Invalid UEBA field length: " + length)
+              }
+              {
+                // epoch: #uid
+                val before = writeMemoryStream.size()
+                BaboonBinTools.writeUid(fakeWriter, value.epoch)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 16, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          Ref_UEBACodec.instance.encode(ctx, writer, value.source)
+          BaboonBinTools.writeUid(writer, value.epoch)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, InheritanceAnchor.ReportedEpoch] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            InheritanceAnchor.ReportedEpoch(
+              source = Ref_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              epoch = BaboonBinTools.readUid(wire)
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        0
+      }
+    
+      def baboonDomainVersion: String = InheritanceAnchor.ReportedEpoch.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = InheritanceAnchor.ReportedEpoch.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = InheritanceAnchor.ReportedEpoch.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = InheritanceAnchor.ReportedEpoch.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = InheritanceAnchor.ReportedEpoch.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor.ReportedEpoch]] = Lazy(InheritanceAnchor.ReportedEpoch_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor.ReportedEpoch]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[InheritanceAnchor.ReportedEpoch] = LazyInstance.value
+    }
+         
+    
     final case class ReportedParent(
       source: Ref,
       epoch: UUID
@@ -113,6 +201,7 @@ package ontology.api {
       def baboonAdtTypeIdentifier: String = "ontology.api/:#InheritanceAnchor"
       def baboonAdtType: _root_.java.lang.Class[?] = InheritanceAnchor.getClass
       def codecJson: BaboonJsonCodec[InheritanceAnchor.ReportedParent] = InheritanceAnchor.ReportedParent_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[InheritanceAnchor.ReportedParent] = InheritanceAnchor.ReportedParent_UEBACodec.instance
     }
     
     object ReportedParent_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[InheritanceAnchor.ReportedParent, BaboonJsonCodec[InheritanceAnchor.ReportedParent]] {
@@ -155,6 +244,91 @@ package ontology.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[InheritanceAnchor.ReportedParent]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[InheritanceAnchor.ReportedParent] = LazyInstance.value
     }
+    
+    
+    object ReportedParent_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[InheritanceAnchor.ReportedParent, BaboonBinCodec[InheritanceAnchor.ReportedParent]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: InheritanceAnchor.ReportedParent): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // source: ontology.api/:#Ref
+                val before = writeMemoryStream.size()
+                Ref_UEBACodec.instance.encode(ctx, fakeWriter, value.source)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 21, "Invalid UEBA field length: " + length)
+              }
+              {
+                // epoch: #uid
+                val before = writeMemoryStream.size()
+                BaboonBinTools.writeUid(fakeWriter, value.epoch)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 16, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          Ref_UEBACodec.instance.encode(ctx, writer, value.source)
+          BaboonBinTools.writeUid(writer, value.epoch)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, InheritanceAnchor.ReportedParent] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            InheritanceAnchor.ReportedParent(
+              source = Ref_UEBACodec.instance.decode(ctx, wire).toTry.get,
+              epoch = BaboonBinTools.readUid(wire)
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        0
+      }
+    
+      def baboonDomainVersion: String = InheritanceAnchor.ReportedParent.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = InheritanceAnchor.ReportedParent.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = InheritanceAnchor.ReportedParent.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = InheritanceAnchor.ReportedParent.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = InheritanceAnchor.ReportedParent.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor.ReportedParent]] = Lazy(InheritanceAnchor.ReportedParent_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor.ReportedParent]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[InheritanceAnchor.ReportedParent] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "0.1.0"
     def baboonDomainIdentifier: String = "ontology.api"
     def baboonTypeIdentifier: String = "ontology.api/:#InheritanceAnchor"
@@ -165,6 +339,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[InheritanceAnchor] = InheritanceAnchor_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[InheritanceAnchor] = InheritanceAnchor_UEBACodec.instance
   }
   
   object InheritanceAnchor_JsonCodec extends BaboonJsonCodec.BaseGenerated[InheritanceAnchor, BaboonJsonCodec[InheritanceAnchor]] {
@@ -215,5 +390,52 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[InheritanceAnchor]] = Lazy(InheritanceAnchor_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[InheritanceAnchor]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[InheritanceAnchor] = LazyInstance.value
+  }
+  
+  
+  object InheritanceAnchor_UEBACodec extends BaboonBinCodec.BaseGenerated[InheritanceAnchor, BaboonBinCodec[InheritanceAnchor]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: InheritanceAnchor): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case reportedepoch: InheritanceAnchor.ReportedEpoch => writer.writeByte(0)
+          InheritanceAnchor.ReportedEpoch_UEBACodec.instance.encode(ctx, writer, reportedepoch)
+        case reportedparent: InheritanceAnchor.ReportedParent => writer.writeByte(1)
+          InheritanceAnchor.ReportedParent_UEBACodec.instance.encode(ctx, writer, reportedparent)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, InheritanceAnchor] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte();
+      
+      asByte match {
+        case 0 => InheritanceAnchor.ReportedEpoch_UEBACodec.instance.decode(ctx, wire)
+        case 1 => InheritanceAnchor.ReportedParent_UEBACodec.instance.decode(ctx, wire)
+      
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to InheritanceAnchor: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = InheritanceAnchor.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = InheritanceAnchor.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = InheritanceAnchor.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor]] = Lazy(InheritanceAnchor_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[InheritanceAnchor]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[InheritanceAnchor] = LazyInstance.value
   }
 }

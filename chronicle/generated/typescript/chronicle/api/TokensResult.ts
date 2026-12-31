@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {ListedToken, ListedToken_JsonCodec} from './ListedToken.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ListedToken, ListedToken_JsonCodec, ListedToken_UEBACodec} from './ListedToken.js'
 
 export class TokensResult implements BaboonGeneratedLatest {
     private readonly _tokens: Array<ListedToken>;
@@ -58,6 +58,9 @@ export class TokensResult implements BaboonGeneratedLatest {
     public static jsonCodec(): TokensResult_JsonCodec {
         return TokensResult_JsonCodec.instance
     }
+    public static binCodec(): TokensResult_UEBACodec {
+        return TokensResult_UEBACodec.instance
+    }
 }
 
 export class TokensResult_JsonCodec {
@@ -97,5 +100,70 @@ export class TokensResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new TokensResult_JsonCodec())
     public static get instance(): TokensResult_JsonCodec {
         return TokensResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class TokensResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: TokensResult, writer: BaboonBinWriter): void {
+        if (this !== TokensResult_UEBACodec.lazyInstance.value) {
+            TokensResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.tokens).length);
+            for (const item of value.tokens) {
+                ListedToken_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeI32(writer, Array.from(value.tokens).length);
+            for (const item of value.tokens) {
+                ListedToken_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): TokensResult {
+        if (this !== TokensResult_UEBACodec .lazyInstance.value) {
+            return TokensResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const tokens = Array.from({ length: BinTools.readCount(reader) }, () => ListedToken_UEBACodec.instance.decode(ctx, reader));
+        return new TokensResult(
+            tokens,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return TokensResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return TokensResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#TokensResult'
+    public baboonTypeIdentifier() {
+        return TokensResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new TokensResult_UEBACodec())
+    public static get instance(): TokensResult_UEBACodec {
+        return TokensResult_UEBACodec.lazyInstance.value
     }
 }

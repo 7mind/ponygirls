@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait SourceRepresentation
@@ -64,5 +64,55 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[SourceRepresentation]] = Lazy(SourceRepresentation_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[SourceRepresentation]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[SourceRepresentation] = LazyInstance.value
+  }
+  
+  
+  object SourceRepresentation_UEBACodec extends BaboonBinCodec.Base[SourceRepresentation, BaboonBinCodec[SourceRepresentation]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: SourceRepresentation): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case SourceRepresentation.Text => writer.writeByte(0)
+        case SourceRepresentation.PiTranscript => writer.writeByte(1)
+        case SourceRepresentation.HostReceipt => writer.writeByte(2)
+        case SourceRepresentation.GraphCommand => writer.writeByte(3)
+        case SourceRepresentation.HumanJudgment => writer.writeByte(4)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, SourceRepresentation] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(SourceRepresentation.Text)
+        case 1 => Right(SourceRepresentation.PiTranscript)
+        case 2 => Right(SourceRepresentation.HostReceipt)
+        case 3 => Right(SourceRepresentation.GraphCommand)
+        case 4 => Right(SourceRepresentation.HumanJudgment)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to SourceRepresentation: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#SourceRepresentation"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[SourceRepresentation]] = Lazy(SourceRepresentation_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[SourceRepresentation]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[SourceRepresentation] = LazyInstance.value
   }
 }

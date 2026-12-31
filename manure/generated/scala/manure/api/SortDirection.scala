@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package manure.api {
   sealed trait SortDirection
@@ -55,5 +55,49 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[SortDirection]] = Lazy(SortDirection_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[SortDirection]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[SortDirection] = LazyInstance.value
+  }
+  
+  
+  object SortDirection_UEBACodec extends BaboonBinCodec.Base[SortDirection, BaboonBinCodec[SortDirection]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: SortDirection): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case SortDirection.Asc => writer.writeByte(0)
+        case SortDirection.Desc => writer.writeByte(1)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, SortDirection] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(SortDirection.Asc)
+        case 1 => Right(SortDirection.Desc)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to SortDirection: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.0.0"
+    
+    def baboonDomainIdentifier: String = "manure.api"
+    
+    def baboonTypeIdentifier: String = "manure.api/:#SortDirection"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[SortDirection]] = Lazy(SortDirection_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[SortDirection]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[SortDirection] = LazyInstance.value
   }
 }

@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum DeliveryBoundary {
     ClientContext = "ClientContext",
@@ -50,5 +50,50 @@ export class DeliveryBoundary_JsonCodec {
     public static lazyInstance = new Lazy(() => new DeliveryBoundary_JsonCodec())
     public static get instance(): DeliveryBoundary_JsonCodec {
         return DeliveryBoundary_JsonCodec.lazyInstance.value
+    }
+}
+
+export class DeliveryBoundary_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: DeliveryBoundary, writer: BaboonBinWriter): void {
+        if (this !== DeliveryBoundary_UEBACodec.lazyInstance.value) {
+            DeliveryBoundary_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "ClientContext": BinTools.writeByte(writer, 0); break;
+                case "ExtensionContext": BinTools.writeByte(writer, 1); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): DeliveryBoundary {
+        if (this !== DeliveryBoundary_UEBACodec .lazyInstance.value) {
+            return DeliveryBoundary_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "ClientContext" as DeliveryBoundary;
+                case 1: return "ExtensionContext" as DeliveryBoundary;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return DeliveryBoundary_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return DeliveryBoundary_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#DeliveryBoundary'
+    public baboonTypeIdentifier() {
+        return DeliveryBoundary_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new DeliveryBoundary_UEBACodec())
+    public static get instance(): DeliveryBoundary_UEBACodec {
+        return DeliveryBoundary_UEBACodec.lazyInstance.value
     }
 }

@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Participant, Participant_JsonCodec} from './Participant.js'
-import {RoomInfo, RoomInfo_JsonCodec} from './RoomInfo.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Participant, Participant_JsonCodec, Participant_UEBACodec} from './Participant.js'
+import {RoomInfo, RoomInfo_JsonCodec, RoomInfo_UEBACodec} from './RoomInfo.js'
 
 export class RosterResult implements BaboonGeneratedLatest {
     private readonly _room: RoomInfo;
@@ -67,6 +67,9 @@ export class RosterResult implements BaboonGeneratedLatest {
     public static jsonCodec(): RosterResult_JsonCodec {
         return RosterResult_JsonCodec.instance
     }
+    public static binCodec(): RosterResult_UEBACodec {
+        return RosterResult_UEBACodec.instance
+    }
 }
 
 export class RosterResult_JsonCodec {
@@ -108,5 +111,84 @@ export class RosterResult_JsonCodec {
     public static lazyInstance = new Lazy(() => new RosterResult_JsonCodec())
     public static get instance(): RosterResult_JsonCodec {
         return RosterResult_JsonCodec.lazyInstance.value
+    }
+}
+
+export class RosterResult_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: RosterResult, writer: BaboonBinWriter): void {
+        if (this !== RosterResult_UEBACodec.lazyInstance.value) {
+            RosterResult_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                RoomInfo_UEBACodec.instance.encode(ctx, value.room, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.participants).length);
+            for (const item of value.participants) {
+                Participant_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            RoomInfo_UEBACodec.instance.encode(ctx, value.room, writer);
+            BinTools.writeI32(writer, Array.from(value.participants).length);
+            for (const item of value.participants) {
+                Participant_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): RosterResult {
+        if (this !== RosterResult_UEBACodec .lazyInstance.value) {
+            return RosterResult_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const room = RoomInfo_UEBACodec.instance.decode(ctx, reader);
+        const participants = Array.from({ length: BinTools.readCount(reader) }, () => Participant_UEBACodec.instance.decode(ctx, reader));
+        return new RosterResult(
+            room,
+            participants,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return RosterResult_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'blabber.api'
+    public baboonDomainIdentifier() {
+        return RosterResult_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'blabber.api/:#RosterResult'
+    public baboonTypeIdentifier() {
+        return RosterResult_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new RosterResult_UEBACodec())
+    public static get instance(): RosterResult_UEBACodec {
+        return RosterResult_UEBACodec.lazyInstance.value
     }
 }

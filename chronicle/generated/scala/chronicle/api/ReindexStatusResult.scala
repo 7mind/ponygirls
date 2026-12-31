@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeString, decodeUUID}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package chronicle.api {
@@ -32,6 +34,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ReindexStatusResult] = ReindexStatusResult_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ReindexStatusResult] = ReindexStatusResult_UEBACodec.instance
   }
   
   object ReindexStatusResult_JsonCodec extends BaboonJsonCodec.BaseGenerated[ReindexStatusResult, BaboonJsonCodec[ReindexStatusResult]] {
@@ -79,5 +82,140 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ReindexStatusResult]] = Lazy(ReindexStatusResult_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ReindexStatusResult]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ReindexStatusResult] = LazyInstance.value
+  }
+  
+  
+  object ReindexStatusResult_UEBACodec extends BaboonBinCodec.BaseGenerated[ReindexStatusResult, BaboonBinCodec[ReindexStatusResult]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ReindexStatusResult): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // requestId: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.requestId)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // targetProfile: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.targetProfile)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // total: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.total)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // complete: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.complete)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // superseded: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.superseded)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // failed: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.failed)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // pending: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.pending)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeUid(writer, value.requestId)
+        BaboonBinTools.writeString(writer, value.targetProfile)
+        writer.writeLong(value.total)
+        writer.writeLong(value.complete)
+        writer.writeLong(value.superseded)
+        writer.writeLong(value.failed)
+        writer.writeLong(value.pending)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ReindexStatusResult] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          ReindexStatusResult(
+            requestId = BaboonBinTools.readUid(wire),
+            targetProfile = _root_.ponygirls.wire.Ueba.string(wire),
+            total = wire.readLong(),
+            complete = wire.readLong(),
+            superseded = wire.readLong(),
+            failed = wire.readLong(),
+            pending = wire.readLong()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // targetProfile: #str
+      1
+    }
+  
+    def baboonDomainVersion: String = ReindexStatusResult.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ReindexStatusResult.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ReindexStatusResult.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ReindexStatusResult]] = Lazy(ReindexStatusResult_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ReindexStatusResult]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ReindexStatusResult] = LazyInstance.value
   }
 }

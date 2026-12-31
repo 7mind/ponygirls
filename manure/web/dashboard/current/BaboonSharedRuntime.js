@@ -178,6 +178,8 @@ export class BaboonBinReader {
         return v;
     }
     readBytes(length) {
+        if (length < 0 || length > this.remaining())
+            throw new BaboonDecoderFailure("invalid UEBA byte length");
         const slice = this.buf.slice(this.pos, this.pos + length);
         this.pos += length;
         if (Object.getPrototypeOf(this.buf) === Uint8Array.prototype && this.buf.slice === Uint8Array.prototype.slice) {
@@ -347,7 +349,7 @@ export class BaboonDateTimeOffset {
 // --- BinTools ---
 const DOTNET_EPOCH_OFFSET_MS = 62135596800000n;
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /// 64-bit integer reading from JSON.
 ///
 /// Backends disagree about how i64/u64 reach the wire: C#/Java/Kotlin/Rust write JSON numbers,
@@ -454,6 +456,8 @@ export class BaboonJsonDecode {
 export class BinTools {
     static consumeIndex(reader, expectedElements) {
         const header = reader.readByte();
+        if (header !== 0)
+            throw new BaboonDecoderFailure("expected compact UEBA");
         if ((header & 1) === 0)
             return 0;
         let previousEnd = 0;
@@ -588,7 +592,16 @@ export class BinTools {
     }
     // --- Readers ---
     static readBool(reader) {
-        return reader.readByte() !== 0;
+        const flag = reader.readByte();
+        if (flag > 1)
+            throw new BaboonDecoderFailure("invalid UEBA flag");
+        return flag === 1;
+    }
+    static readCount(reader) {
+        const length = reader.readI32();
+        if (length < 0 || length > reader.remaining())
+            throw new BaboonDecoderFailure("invalid UEBA collection length");
+        return length;
     }
     static readByte(reader) {
         return reader.readByte();
@@ -652,6 +665,8 @@ export class BinTools {
         let shift = 0;
         while (true) {
             const byteRead = reader.readByte();
+            if ((shift === 28 && byteRead > 7) || (shift > 0 && byteRead === 0))
+                throw new BaboonDecoderFailure("invalid UEBA length");
             length |= (byteRead & 0x7F) << shift;
             shift += 7;
             if ((byteRead & 0x80) === 0)
@@ -1339,4 +1354,18 @@ export function unmodifiedSinceVersion(meta, typeId) {
         throw new BaboonException(`sameInVersions() is empty for typeId ${typeId}`);
     }
     return versions[0];
+}
+// One compact Baboon value per already size-bounded transport frame.
+export const UEBA_MEDIA_TYPE = 'application/x-baboon-ueba';
+export function encodeUeba(codec, value) {
+    const writer = new BaboonBinWriter();
+    codec.encode(BaboonCodecContext.Compact, value, writer);
+    return writer.toBytes();
+}
+export function decodeUeba(codec, bytes) {
+    const reader = new BaboonBinReader(bytes);
+    const result = codec.decode(BaboonCodecContext.Compact, reader);
+    if (reader.remaining() !== 0)
+        throw new BaboonDecoderFailure('trailing UEBA bytes');
+    return result;
 }

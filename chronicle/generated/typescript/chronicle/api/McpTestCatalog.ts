@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {McpTestLimits, McpTestLimits_JsonCodec} from './McpTestLimits.js'
-import {McpToolDefinition, McpToolDefinition_JsonCodec} from './McpToolDefinition.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {McpTestLimits, McpTestLimits_JsonCodec, McpTestLimits_UEBACodec} from './McpTestLimits.js'
+import {McpToolDefinition, McpToolDefinition_JsonCodec, McpToolDefinition_UEBACodec} from './McpToolDefinition.js'
 
 export class McpTestCatalog implements BaboonGeneratedLatest {
     private readonly _instanceId: string;
@@ -107,6 +107,9 @@ export class McpTestCatalog implements BaboonGeneratedLatest {
     public static jsonCodec(): McpTestCatalog_JsonCodec {
         return McpTestCatalog_JsonCodec.instance
     }
+    public static binCodec(): McpTestCatalog_UEBACodec {
+        return McpTestCatalog_UEBACodec.instance
+    }
 }
 
 export class McpTestCatalog_JsonCodec {
@@ -158,5 +161,148 @@ export class McpTestCatalog_JsonCodec {
     public static lazyInstance = new Lazy(() => new McpTestCatalog_JsonCodec())
     public static get instance(): McpTestCatalog_JsonCodec {
         return McpTestCatalog_JsonCodec.lazyInstance.value
+    }
+}
+
+export class McpTestCatalog_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: McpTestCatalog, writer: BaboonBinWriter): void {
+        if (this !== McpTestCatalog_UEBACodec.lazyInstance.value) {
+            McpTestCatalog_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.instanceId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.model);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.modelRevision);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.maximumOutputTokens);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.reasoningPolicy);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                McpTestLimits_UEBACodec.instance.encode(ctx, value.limits, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 45)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.tools).length);
+            for (const item of value.tools) {
+                McpToolDefinition_UEBACodec.instance.encode(ctx, item, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.instanceId);
+            BinTools.writeString(writer, value.model);
+            BinTools.writeString(writer, value.modelRevision);
+            BinTools.writeI32(writer, value.maximumOutputTokens);
+            BinTools.writeString(writer, value.reasoningPolicy);
+            McpTestLimits_UEBACodec.instance.encode(ctx, value.limits, writer);
+            BinTools.writeI32(writer, Array.from(value.tools).length);
+            for (const item of value.tools) {
+                McpToolDefinition_UEBACodec.instance.encode(ctx, item, writer);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): McpTestCatalog {
+        if (this !== McpTestCatalog_UEBACodec .lazyInstance.value) {
+            return McpTestCatalog_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 4);
+        if (ctx.useIndices && indexCount !== 4) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const instanceId = BinTools.readUuid(reader);
+        const model = BinTools.readString(reader);
+        const modelRevision = BinTools.readString(reader);
+        const maximumOutputTokens = BinTools.readI32(reader);
+        const reasoningPolicy = BinTools.readString(reader);
+        const limits = McpTestLimits_UEBACodec.instance.decode(ctx, reader);
+        const tools = Array.from({ length: BinTools.readCount(reader) }, () => McpToolDefinition_UEBACodec.instance.decode(ctx, reader));
+        return new McpTestCatalog(
+            instanceId,
+            model,
+            modelRevision,
+            maximumOutputTokens,
+            reasoningPolicy,
+            limits,
+            tools,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return McpTestCatalog_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return McpTestCatalog_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#McpTestCatalog'
+    public baboonTypeIdentifier() {
+        return McpTestCatalog_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new McpTestCatalog_UEBACodec())
+    public static get instance(): McpTestCatalog_UEBACodec {
+        return McpTestCatalog_UEBACodec.lazyInstance.value
     }
 }

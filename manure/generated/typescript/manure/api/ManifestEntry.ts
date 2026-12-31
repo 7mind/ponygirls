@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type ManifestEntry = ManifestEntry_File | ManifestEntry_Directory
 
@@ -13,6 +13,9 @@ export const ManifestEntry = {
     BaboonAdtTypeIdentifier: 'manure.api/:#ManifestEntry',
     jsonCodec(): ManifestEntry_JsonCodec {
         return ManifestEntry_JsonCodec.instance
+    },
+    binCodec(): ManifestEntry_UEBACodec {
+        return ManifestEntry_UEBACodec.instance
     }
 } as const
 
@@ -94,6 +97,9 @@ export class ManifestEntry_File implements BaboonAdtMemberMeta, BaboonGeneratedL
     public static jsonCodec(): ManifestEntry_File_JsonCodec {
         return ManifestEntry_File_JsonCodec.instance
     }
+    public static binCodec(): ManifestEntry_File_UEBACodec {
+        return ManifestEntry_File_UEBACodec.instance
+    }
 }
 
 export class ManifestEntry_File_JsonCodec {
@@ -141,6 +147,95 @@ export class ManifestEntry_File_JsonCodec {
     public static lazyInstance = new Lazy(() => new ManifestEntry_File_JsonCodec())
     public static get instance(): ManifestEntry_File_JsonCodec {
         return ManifestEntry_File_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ManifestEntry_File_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ManifestEntry_File, writer: BaboonBinWriter): void {
+        if (this !== ManifestEntry_File_UEBACodec.lazyInstance.value) {
+            ManifestEntry_File_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.path);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI64(buffer, value.size);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 8)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.sha256);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.path);
+            BinTools.writeI64(writer, value.size);
+            BinTools.writeString(writer, value.sha256);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ManifestEntry_File {
+        if (this !== ManifestEntry_File_UEBACodec .lazyInstance.value) {
+            return ManifestEntry_File_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 2);
+        if (ctx.useIndices && indexCount !== 2) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const path = BinTools.readString(reader);
+        const size = BinTools.readI64(reader);
+        const sha256 = BinTools.readString(reader);
+        return new ManifestEntry_File(
+            path,
+            size,
+            sha256,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ManifestEntry_File_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ManifestEntry_File_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ManifestEntry]#File'
+    public baboonTypeIdentifier() {
+        return ManifestEntry_File_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ManifestEntry'
+    public baboonAdtTypeIdentifier() {
+        return ManifestEntry_File_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ManifestEntry_File_UEBACodec())
+    public static get instance(): ManifestEntry_File_UEBACodec {
+        return ManifestEntry_File_UEBACodec.lazyInstance.value
     }
 }
 
@@ -206,6 +301,9 @@ export class ManifestEntry_Directory implements BaboonAdtMemberMeta, BaboonGener
     public static jsonCodec(): ManifestEntry_Directory_JsonCodec {
         return ManifestEntry_Directory_JsonCodec.instance
     }
+    public static binCodec(): ManifestEntry_Directory_UEBACodec {
+        return ManifestEntry_Directory_UEBACodec.instance
+    }
 }
 
 export class ManifestEntry_Directory_JsonCodec {
@@ -249,6 +347,69 @@ export class ManifestEntry_Directory_JsonCodec {
     public static lazyInstance = new Lazy(() => new ManifestEntry_Directory_JsonCodec())
     public static get instance(): ManifestEntry_Directory_JsonCodec {
         return ManifestEntry_Directory_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ManifestEntry_Directory_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ManifestEntry_Directory, writer: BaboonBinWriter): void {
+        if (this !== ManifestEntry_Directory_UEBACodec.lazyInstance.value) {
+            ManifestEntry_Directory_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.path);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.path);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ManifestEntry_Directory {
+        if (this !== ManifestEntry_Directory_UEBACodec .lazyInstance.value) {
+            return ManifestEntry_Directory_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const path = BinTools.readString(reader);
+        return new ManifestEntry_Directory(
+            path,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ManifestEntry_Directory_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ManifestEntry_Directory_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ManifestEntry]#Directory'
+    public baboonTypeIdentifier() {
+        return ManifestEntry_Directory_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ManifestEntry'
+    public baboonAdtTypeIdentifier() {
+        return ManifestEntry_Directory_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ManifestEntry_Directory_UEBACodec())
+    public static get instance(): ManifestEntry_Directory_UEBACodec {
+        return ManifestEntry_Directory_UEBACodec.lazyInstance.value
     }
 }
 
@@ -301,5 +462,60 @@ export class ManifestEntry_JsonCodec {
     public static lazyInstance = new Lazy(() => new ManifestEntry_JsonCodec())
     public static get instance(): ManifestEntry_JsonCodec {
         return ManifestEntry_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ManifestEntry_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ManifestEntry, writer: BaboonBinWriter): void {
+        if (this !== ManifestEntry_UEBACodec.lazyInstance.value) {
+            ManifestEntry_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof ManifestEntry_File) {
+                BinTools.writeByte(writer, 0);
+                ManifestEntry_File_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof ManifestEntry_Directory) {
+                BinTools.writeByte(writer, 1);
+                ManifestEntry_Directory_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ManifestEntry {
+        if (this !== ManifestEntry_UEBACodec .lazyInstance.value) {
+            return ManifestEntry_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return ManifestEntry_File_UEBACodec.instance.decode(ctx, reader)
+                case 1: return ManifestEntry_Directory_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ManifestEntry_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ManifestEntry_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/:#ManifestEntry'
+    public baboonTypeIdentifier() {
+        return ManifestEntry_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ManifestEntry'
+    public baboonAdtTypeIdentifier() {
+        return ManifestEntry_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ManifestEntry_UEBACodec())
+    public static get instance(): ManifestEntry_UEBACodec {
+        return ManifestEntry_UEBACodec.lazyInstance.value
     }
 }

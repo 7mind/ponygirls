@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package blabber.api {
   final case class Limits(
@@ -33,6 +35,7 @@ package blabber.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.2.0", "prefix-compact" -> "0.2.0", "prefix-any-mode" -> "0.2.0", "identical" -> "0.2.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[Limits] = Limits_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[Limits] = Limits_UEBACodec.instance
   }
   
   object Limits_JsonCodec extends BaboonJsonCodec.BaseGenerated[Limits, BaboonJsonCodec[Limits]] {
@@ -86,5 +89,166 @@ package blabber.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Limits]] = Lazy(Limits_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Limits]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Limits] = LazyInstance.value
+  }
+  
+  
+  object Limits_UEBACodec extends BaboonBinCodec.BaseGenerated[Limits, BaboonBinCodec[Limits]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Limits): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // bodyBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.bodyBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // recipients: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.recipients)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // postsPerMinute: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.postsPerMinute)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // duplicateWindowMs: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.duplicateWindowMs)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // participantsPerRoom: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.participantsPerRoom)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // aboutChars: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.aboutChars)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // topicChars: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.topicChars)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // pullLimit: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.pullLimit)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // pullWaitMs: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.pullWaitMs)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // historyLimit: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.historyLimit)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeInt(value.bodyBytes)
+        writer.writeInt(value.recipients)
+        writer.writeInt(value.postsPerMinute)
+        writer.writeInt(value.duplicateWindowMs)
+        writer.writeInt(value.participantsPerRoom)
+        writer.writeInt(value.aboutChars)
+        writer.writeInt(value.topicChars)
+        writer.writeInt(value.pullLimit)
+        writer.writeInt(value.pullWaitMs)
+        writer.writeInt(value.historyLimit)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Limits] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          Limits(
+            bodyBytes = wire.readInt(),
+            recipients = wire.readInt(),
+            postsPerMinute = wire.readInt(),
+            duplicateWindowMs = wire.readInt(),
+            participantsPerRoom = wire.readInt(),
+            aboutChars = wire.readInt(),
+            topicChars = wire.readInt(),
+            pullLimit = wire.readInt(),
+            pullWaitMs = wire.readInt(),
+            historyLimit = wire.readInt()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = Limits.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = Limits.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = Limits.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Limits]] = Lazy(Limits_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Limits]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Limits] = LazyInstance.value
   }
 }

@@ -1,6 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Ref, Ref_JsonCodec} from './Ref.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Ref, Ref_JsonCodec, Ref_UEBACodec} from './Ref.js'
 
 export class CurationRecordPin implements BaboonGeneratedLatest {
     private readonly _ref: Ref;
@@ -66,6 +66,9 @@ export class CurationRecordPin implements BaboonGeneratedLatest {
     public static jsonCodec(): CurationRecordPin_JsonCodec {
         return CurationRecordPin_JsonCodec.instance
     }
+    public static binCodec(): CurationRecordPin_UEBACodec {
+        return CurationRecordPin_UEBACodec.instance
+    }
 }
 
 export class CurationRecordPin_JsonCodec {
@@ -107,5 +110,76 @@ export class CurationRecordPin_JsonCodec {
     public static lazyInstance = new Lazy(() => new CurationRecordPin_JsonCodec())
     public static get instance(): CurationRecordPin_JsonCodec {
         return CurationRecordPin_JsonCodec.lazyInstance.value
+    }
+}
+
+export class CurationRecordPin_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: CurationRecordPin, writer: BaboonBinWriter): void {
+        if (this !== CurationRecordPin_UEBACodec.lazyInstance.value) {
+            CurationRecordPin_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.ref, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.digest);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.ref, writer);
+            BinTools.writeString(writer, value.digest);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): CurationRecordPin {
+        if (this !== CurationRecordPin_UEBACodec .lazyInstance.value) {
+            return CurationRecordPin_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const ref = Ref_UEBACodec.instance.decode(ctx, reader);
+        const digest = BinTools.readString(reader);
+        return new CurationRecordPin(
+            ref,
+            digest,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return CurationRecordPin_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return CurationRecordPin_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#CurationRecordPin'
+    public baboonTypeIdentifier() {
+        return CurationRecordPin_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new CurationRecordPin_UEBACodec())
+    public static get instance(): CurationRecordPin_UEBACodec {
+        return CurationRecordPin_UEBACodec.lazyInstance.value
     }
 }

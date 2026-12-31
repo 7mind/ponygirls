@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonAdtMemberMeta, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonAdtMemberMeta, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 
 package manure.api {
@@ -39,6 +41,7 @@ package manure.api {
       def baboonAdtTypeIdentifier: String = "manure.api/:#ExpiryChange"
       def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.getClass
       def codecJson: BaboonJsonCodec[ExpiryChange.Keep] = ExpiryChange.Keep_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[ExpiryChange.Keep] = ExpiryChange.Keep_UEBACodec.instance
     }
     
     object Keep_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ExpiryChange.Keep, BaboonJsonCodec[ExpiryChange.Keep]] {
@@ -79,6 +82,73 @@ package manure.api {
     }
     
     
+    object Keep_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[ExpiryChange.Keep, BaboonBinCodec[ExpiryChange.Keep]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ExpiryChange.Keep): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ExpiryChange.Keep] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            ExpiryChange.Keep(
+              
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        0
+      }
+    
+      def baboonDomainVersion: String = ExpiryChange.Keep.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ExpiryChange.Keep.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ExpiryChange.Keep.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ExpiryChange.Keep.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.Keep.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Keep]] = Lazy(ExpiryChange.Keep_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Keep]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[ExpiryChange.Keep] = LazyInstance.value
+    }
+         
+    
     final case class Clear(
       
     ) extends ExpiryChange with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -105,6 +175,7 @@ package manure.api {
       def baboonAdtTypeIdentifier: String = "manure.api/:#ExpiryChange"
       def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.getClass
       def codecJson: BaboonJsonCodec[ExpiryChange.Clear] = ExpiryChange.Clear_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[ExpiryChange.Clear] = ExpiryChange.Clear_UEBACodec.instance
     }
     
     object Clear_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ExpiryChange.Clear, BaboonJsonCodec[ExpiryChange.Clear]] {
@@ -145,6 +216,73 @@ package manure.api {
     }
     
     
+    object Clear_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[ExpiryChange.Clear, BaboonBinCodec[ExpiryChange.Clear]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ExpiryChange.Clear): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ExpiryChange.Clear] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            ExpiryChange.Clear(
+              
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        0
+      }
+    
+      def baboonDomainVersion: String = ExpiryChange.Clear.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ExpiryChange.Clear.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ExpiryChange.Clear.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ExpiryChange.Clear.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.Clear.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Clear]] = Lazy(ExpiryChange.Clear_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Clear]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[ExpiryChange.Clear] = LazyInstance.value
+    }
+         
+    
     final case class Set(
       seconds: Int
     ) extends ExpiryChange with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -171,6 +309,7 @@ package manure.api {
       def baboonAdtTypeIdentifier: String = "manure.api/:#ExpiryChange"
       def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.getClass
       def codecJson: BaboonJsonCodec[ExpiryChange.Set] = ExpiryChange.Set_JsonCodec.instance
+      def codecUeba: BaboonBinCodec[ExpiryChange.Set] = ExpiryChange.Set_UEBACodec.instance
     }
     
     object Set_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ExpiryChange.Set, BaboonJsonCodec[ExpiryChange.Set]] {
@@ -211,6 +350,81 @@ package manure.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[ExpiryChange.Set]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[ExpiryChange.Set] = LazyInstance.value
     }
+    
+    
+    object Set_UEBACodec extends BaboonBinCodec.BaseGeneratedAdt[ExpiryChange.Set, BaboonBinCodec[ExpiryChange.Set]] with BaboonBinCodecIndexed {
+      def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ExpiryChange.Set): Unit = {
+        if (this ne LazyInstance.value) {
+          LazyInstance.value.encode(ctx, writer, value)
+          return
+        }
+        
+        var header: Byte = 0b0000000;
+        
+        if (ctx.useIndices) {
+          header = (header | 0b0000001).toByte
+          writer.writeByte(header.toInt)
+          val writeMemoryStream = new ByteArrayOutputStream()
+          try  {
+            val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+            try {
+              {
+                // seconds: #i32
+                val before = writeMemoryStream.size()
+                fakeWriter.writeInt(value.seconds)
+                val after = writeMemoryStream.size()
+                val length = after - before
+                require(length == 4, "Invalid UEBA field length: " + length)
+              }
+            } finally {
+              fakeWriter.close()
+            }
+            writeMemoryStream.flush()
+            writer.write(writeMemoryStream.toByteArray)
+          } finally {
+              writeMemoryStream.close()
+          }
+        } else {
+          writer.writeByte(header.toInt)
+          writer.writeInt(value.seconds)
+        }
+      }
+      
+      
+      def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ExpiryChange.Set] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        for {
+          index  <- _root_.ponygirls.wire.Ueba.header(wire)
+          _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+          result <- Try {
+            ExpiryChange.Set(
+              seconds = wire.readInt()
+            )
+          }.toEither
+        } yield result
+      }
+      
+      def indexElementsCount(ctx: BaboonCodecContext): Short = {
+        0
+      }
+    
+      def baboonDomainVersion: String = ExpiryChange.Set.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ExpiryChange.Set.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ExpiryChange.Set.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ExpiryChange.Set.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ExpiryChange.Set.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Set]] = Lazy(ExpiryChange.Set_UEBACodec)
+      override protected def LazyInstance: Lazy[BaboonBinCodec[ExpiryChange.Set]] = cachedLazyInstance
+      override def instance: BaboonBinCodec[ExpiryChange.Set] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "1.0.0"
     def baboonDomainIdentifier: String = "manure.api"
     def baboonTypeIdentifier: String = "manure.api/:#ExpiryChange"
@@ -221,6 +435,7 @@ package manure.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ExpiryChange] = ExpiryChange_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ExpiryChange] = ExpiryChange_UEBACodec.instance
   }
   
   object ExpiryChange_JsonCodec extends BaboonJsonCodec.BaseGenerated[ExpiryChange, BaboonJsonCodec[ExpiryChange]] {
@@ -276,5 +491,55 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ExpiryChange]] = Lazy(ExpiryChange_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ExpiryChange]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ExpiryChange] = LazyInstance.value
+  }
+  
+  
+  object ExpiryChange_UEBACodec extends BaboonBinCodec.BaseGenerated[ExpiryChange, BaboonBinCodec[ExpiryChange]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ExpiryChange): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case keep: ExpiryChange.Keep => writer.writeByte(0)
+          ExpiryChange.Keep_UEBACodec.instance.encode(ctx, writer, keep)
+        case clear: ExpiryChange.Clear => writer.writeByte(1)
+          ExpiryChange.Clear_UEBACodec.instance.encode(ctx, writer, clear)
+        case set: ExpiryChange.Set => writer.writeByte(2)
+          ExpiryChange.Set_UEBACodec.instance.encode(ctx, writer, set)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ExpiryChange] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte();
+      
+      asByte match {
+        case 0 => ExpiryChange.Keep_UEBACodec.instance.decode(ctx, wire)
+        case 1 => ExpiryChange.Clear_UEBACodec.instance.decode(ctx, wire)
+        case 2 => ExpiryChange.Set_UEBACodec.instance.decode(ctx, wire)
+      
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ExpiryChange: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = ExpiryChange.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ExpiryChange.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ExpiryChange.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ExpiryChange]] = Lazy(ExpiryChange_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ExpiryChange]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ExpiryChange] = LazyInstance.value
   }
 }

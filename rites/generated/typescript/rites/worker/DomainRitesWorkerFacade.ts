@@ -3,11 +3,11 @@
 import { AbstractBaboonJsonCodecs, AbstractBaboonUebaCodecs, BaboonBinCodec, BaboonJsonCodec, BaboonDomainVersion, BaboonMeta, Lazy } from '../../BaboonSharedRuntime.js';
 import type { AbstractBaboonConversions } from '../../BaboonSharedRuntime.js';
 import { BaboonCodecsFacade } from '../../BaboonCodecsFacade.js';
-import { ModelSelection, ModelSelection_JsonCodec } from './ModelSelection.js';
-import { RunOutcome, RunOutcome_JsonCodec } from './RunOutcome.js';
-import { RunRequest, RunRequest_JsonCodec } from './RunRequest.js';
-import { RunResult, RunResult_JsonCodec } from './RunResult.js';
-import { VersionInfo, VersionInfo_JsonCodec } from './VersionInfo.js';
+import { ModelSelection, ModelSelection_JsonCodec, ModelSelection_UEBACodec } from './ModelSelection.js';
+import { RunOutcome, RunOutcome_JsonCodec, RunOutcome_UEBACodec } from './RunOutcome.js';
+import { RunRequest, RunRequest_JsonCodec, RunRequest_UEBACodec } from './RunRequest.js';
+import { RunResult, RunResult_JsonCodec, RunResult_UEBACodec } from './RunResult.js';
+import { VersionInfo, VersionInfo_JsonCodec, VersionInfo_UEBACodec } from './VersionInfo.js';
 
 class DomainRitesWorkerV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
     constructor() {
@@ -23,7 +23,11 @@ class DomainRitesWorkerV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
 class DomainRitesWorkerV0_1_0UebaCodecs extends AbstractBaboonUebaCodecs {
     constructor() {
         super();
-        
+        this.register(ModelSelection_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => ModelSelection_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(RunOutcome_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RunOutcome_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(RunRequest_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RunRequest_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(RunResult_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => RunResult_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
+        this.register(VersionInfo_UEBACodec.BaboonTypeIdentifier, new Lazy<BaboonBinCodec<unknown>>(() => VersionInfo_UEBACodec.instance as unknown as BaboonBinCodec<unknown>));
     }
 }
 

@@ -20,7 +20,7 @@ def main():
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         raise SystemExit("unexpected Baboon compiler")
     common = ["--omit-most-recent-version-suffix-from-paths", "--omit-most-recent-version-suffix-from-namespaces",
-              "--generate-ueba-codecs=false", "--generate-json-codecs-by-default=true"]
+              "--generate-ueba-codecs=true", "--generate-ueba-codecs-by-default=true", "--generate-json-codecs-by-default=true"]
     with tempfile.TemporaryDirectory(prefix="rites-codegen-") as temporary:
         output = Path(temporary)
         lock = output / "lock.json"
@@ -29,6 +29,7 @@ def main():
                         ":scala", "--output", str(output / "scala"), "--runtime", "without", *common,
                         ":typescript", "--output", str(output / "typescript"), *common, "--ts-import-suffix", ".js"],
                        check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["python3", str(ROOT.parent / "shared/baboon-runtime/prepare-ueba.py"), str(output)], check=True)
         if lock.read_bytes() != (ROOT / "models/lock.json").read_bytes():
             raise SystemExit("worker model lock requires regeneration")
         for language in ("scala", "typescript"):

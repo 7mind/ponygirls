@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait Assessment
@@ -61,5 +61,53 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Assessment]] = Lazy(Assessment_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[Assessment]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[Assessment] = LazyInstance.value
+  }
+  
+  
+  object Assessment_UEBACodec extends BaboonBinCodec.Base[Assessment, BaboonBinCodec[Assessment]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: Assessment): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case Assessment.Unassessed => writer.writeByte(0)
+        case Assessment.Supported => writer.writeByte(1)
+        case Assessment.Contradicted => writer.writeByte(2)
+        case Assessment.Mixed => writer.writeByte(3)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, Assessment] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(Assessment.Unassessed)
+        case 1 => Right(Assessment.Supported)
+        case 2 => Right(Assessment.Contradicted)
+        case 3 => Right(Assessment.Mixed)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to Assessment: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#Assessment"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[Assessment]] = Lazy(Assessment_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[Assessment]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[Assessment] = LazyInstance.value
   }
 }

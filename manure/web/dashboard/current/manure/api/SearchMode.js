@@ -1,4 +1,4 @@
-import { BaboonDecoderFailure, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonDecoderFailure, BinTools, Lazy } from '../../BaboonSharedRuntime.js';
 export var SearchMode;
 (function (SearchMode) {
     SearchMode["Lexical"] = "Lexical";
@@ -45,5 +45,53 @@ export class SearchMode_JsonCodec {
     static lazyInstance = new Lazy(() => new SearchMode_JsonCodec());
     static get instance() {
         return SearchMode_JsonCodec.lazyInstance.value;
+    }
+}
+export class SearchMode_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== SearchMode_UEBACodec.lazyInstance.value) {
+            SearchMode_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        switch (value) {
+            case "Lexical":
+                BinTools.writeByte(writer, 0);
+                break;
+            case "Semantic":
+                BinTools.writeByte(writer, 1);
+                break;
+            case "Hybrid":
+                BinTools.writeByte(writer, 2);
+                break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== SearchMode_UEBACodec.lazyInstance.value) {
+            return SearchMode_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Lexical";
+            case 1: return "Semantic";
+            case 2: return "Hybrid";
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return SearchMode_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return SearchMode_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/:#SearchMode';
+    baboonTypeIdentifier() {
+        return SearchMode_UEBACodec.BaboonTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new SearchMode_UEBACodec());
+    static get instance() {
+        return SearchMode_UEBACodec.lazyInstance.value;
     }
 }

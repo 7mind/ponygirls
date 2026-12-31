@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package manure.api {
   sealed trait ErrorCode
@@ -148,5 +148,111 @@ package manure.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ErrorCode]] = Lazy(ErrorCode_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ErrorCode]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ErrorCode] = LazyInstance.value
+  }
+  
+  
+  object ErrorCode_UEBACodec extends BaboonBinCodec.Base[ErrorCode, BaboonBinCodec[ErrorCode]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ErrorCode): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case ErrorCode.BadEnvelope => writer.writeByte(0)
+        case ErrorCode.InvalidPath => writer.writeByte(1)
+        case ErrorCode.InvalidManifest => writer.writeByte(2)
+        case ErrorCode.InvalidRange => writer.writeByte(3)
+        case ErrorCode.InvalidTtl => writer.writeByte(4)
+        case ErrorCode.InvalidVisibility => writer.writeByte(5)
+        case ErrorCode.BadHost => writer.writeByte(6)
+        case ErrorCode.AmbiguousCredentials => writer.writeByte(7)
+        case ErrorCode.Unauthorized => writer.writeByte(8)
+        case ErrorCode.PasswordRequired => writer.writeByte(9)
+        case ErrorCode.PasswordInvalid => writer.writeByte(10)
+        case ErrorCode.GrantRequired => writer.writeByte(11)
+        case ErrorCode.GrantInvalid => writer.writeByte(12)
+        case ErrorCode.GrantExpired => writer.writeByte(13)
+        case ErrorCode.SessionNotOwned => writer.writeByte(14)
+        case ErrorCode.Forbidden => writer.writeByte(15)
+        case ErrorCode.TlsRequired => writer.writeByte(16)
+        case ErrorCode.NotFound => writer.writeByte(17)
+        case ErrorCode.DashboardDisabled => writer.writeByte(18)
+        case ErrorCode.ChunkConflict => writer.writeByte(19)
+        case ErrorCode.StateConflict => writer.writeByte(20)
+        case ErrorCode.HashMismatch => writer.writeByte(21)
+        case ErrorCode.IncompleteUpload => writer.writeByte(22)
+        case ErrorCode.Expired => writer.writeByte(23)
+        case ErrorCode.TooLarge => writer.writeByte(24)
+        case ErrorCode.QuotaExceeded => writer.writeByte(25)
+        case ErrorCode.SessionLimit => writer.writeByte(26)
+        case ErrorCode.RateLimited => writer.writeByte(27)
+        case ErrorCode.Unavailable => writer.writeByte(28)
+        case ErrorCode.UnsupportedVersion => writer.writeByte(29)
+        case ErrorCode.SearchUnavailable => writer.writeByte(30)
+        case ErrorCode.SearchNotReady => writer.writeByte(31)
+        case ErrorCode.NotEditable => writer.writeByte(32)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ErrorCode] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(ErrorCode.BadEnvelope)
+        case 1 => Right(ErrorCode.InvalidPath)
+        case 2 => Right(ErrorCode.InvalidManifest)
+        case 3 => Right(ErrorCode.InvalidRange)
+        case 4 => Right(ErrorCode.InvalidTtl)
+        case 5 => Right(ErrorCode.InvalidVisibility)
+        case 6 => Right(ErrorCode.BadHost)
+        case 7 => Right(ErrorCode.AmbiguousCredentials)
+        case 8 => Right(ErrorCode.Unauthorized)
+        case 9 => Right(ErrorCode.PasswordRequired)
+        case 10 => Right(ErrorCode.PasswordInvalid)
+        case 11 => Right(ErrorCode.GrantRequired)
+        case 12 => Right(ErrorCode.GrantInvalid)
+        case 13 => Right(ErrorCode.GrantExpired)
+        case 14 => Right(ErrorCode.SessionNotOwned)
+        case 15 => Right(ErrorCode.Forbidden)
+        case 16 => Right(ErrorCode.TlsRequired)
+        case 17 => Right(ErrorCode.NotFound)
+        case 18 => Right(ErrorCode.DashboardDisabled)
+        case 19 => Right(ErrorCode.ChunkConflict)
+        case 20 => Right(ErrorCode.StateConflict)
+        case 21 => Right(ErrorCode.HashMismatch)
+        case 22 => Right(ErrorCode.IncompleteUpload)
+        case 23 => Right(ErrorCode.Expired)
+        case 24 => Right(ErrorCode.TooLarge)
+        case 25 => Right(ErrorCode.QuotaExceeded)
+        case 26 => Right(ErrorCode.SessionLimit)
+        case 27 => Right(ErrorCode.RateLimited)
+        case 28 => Right(ErrorCode.Unavailable)
+        case 29 => Right(ErrorCode.UnsupportedVersion)
+        case 30 => Right(ErrorCode.SearchUnavailable)
+        case 31 => Right(ErrorCode.SearchNotReady)
+        case 32 => Right(ErrorCode.NotEditable)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to ErrorCode: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.0.0"
+    
+    def baboonDomainIdentifier: String = "manure.api"
+    
+    def baboonTypeIdentifier: String = "manure.api/:#ErrorCode"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ErrorCode]] = Lazy(ErrorCode_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ErrorCode]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ErrorCode] = LazyInstance.value
   }
 }

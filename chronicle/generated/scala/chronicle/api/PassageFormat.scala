@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package chronicle.api {
   sealed trait PassageFormat
@@ -61,5 +61,53 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[PassageFormat]] = Lazy(PassageFormat_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[PassageFormat]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[PassageFormat] = LazyInstance.value
+  }
+  
+  
+  object PassageFormat_UEBACodec extends BaboonBinCodec.Base[PassageFormat, BaboonBinCodec[PassageFormat]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: PassageFormat): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case PassageFormat.Unindexed => writer.writeByte(0)
+        case PassageFormat.LegacyAnnotations => writer.writeByte(1)
+        case PassageFormat.ContiguousProblems => writer.writeByte(2)
+        case PassageFormat.ContextAwareProblems => writer.writeByte(3)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, PassageFormat] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(PassageFormat.Unindexed)
+        case 1 => Right(PassageFormat.LegacyAnnotations)
+        case 2 => Right(PassageFormat.ContiguousProblems)
+        case 3 => Right(PassageFormat.ContextAwareProblems)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to PassageFormat: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "1.9.0"
+    
+    def baboonDomainIdentifier: String = "chronicle.api"
+    
+    def baboonTypeIdentifier: String = "chronicle.api/:#PassageFormat"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[PassageFormat]] = Lazy(PassageFormat_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[PassageFormat]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[PassageFormat] = LazyInstance.value
   }
 }

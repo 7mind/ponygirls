@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {ArtifactKind, ArtifactKind_JsonCodec} from './ArtifactKind.js'
-import {Visibility, Visibility_JsonCodec} from './Visibility.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ArtifactKind, ArtifactKind_JsonCodec, ArtifactKind_UEBACodec} from './ArtifactKind.js'
+import {Visibility, Visibility_JsonCodec, Visibility_UEBACodec} from './Visibility.js'
 
 export class SearchFilter implements BaboonGeneratedLatest {
     private readonly _visibility: Visibility | undefined;
@@ -99,6 +99,9 @@ export class SearchFilter implements BaboonGeneratedLatest {
     public static jsonCodec(): SearchFilter_JsonCodec {
         return SearchFilter_JsonCodec.instance
     }
+    public static binCodec(): SearchFilter_UEBACodec {
+        return SearchFilter_UEBACodec.instance
+    }
 }
 
 export class SearchFilter_JsonCodec {
@@ -148,5 +151,190 @@ export class SearchFilter_JsonCodec {
     public static lazyInstance = new Lazy(() => new SearchFilter_JsonCodec())
     public static get instance(): SearchFilter_JsonCodec {
         return SearchFilter_JsonCodec.lazyInstance.value
+    }
+}
+
+export class SearchFilter_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: SearchFilter, writer: BaboonBinWriter): void {
+        if (this !== SearchFilter_UEBACodec.lazyInstance.value) {
+            SearchFilter_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.visibility === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                Visibility_UEBACodec.instance.encode(ctx, value.visibility, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!([2, 1].includes(length))) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.kind === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                ArtifactKind_UEBACodec.instance.encode(ctx, value.kind, buffer);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!([2, 1].includes(length))) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.createdByUser === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.createdByUser);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeI32(buffer, Array.from(value.tags).length);
+            for (const item of value.tags) {
+                BinTools.writeString(buffer, item);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.hostname === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.hostname);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.projectPath === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.projectPath);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            if (value.visibility === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                Visibility_UEBACodec.instance.encode(ctx, value.visibility, writer);
+            }
+            if (value.kind === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                ArtifactKind_UEBACodec.instance.encode(ctx, value.kind, writer);
+            }
+            if (value.createdByUser === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.createdByUser);
+            }
+            BinTools.writeI32(writer, Array.from(value.tags).length);
+            for (const item of value.tags) {
+                BinTools.writeString(writer, item);
+            }
+            if (value.hostname === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.hostname);
+            }
+            if (value.projectPath === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.projectPath);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): SearchFilter {
+        if (this !== SearchFilter_UEBACodec .lazyInstance.value) {
+            return SearchFilter_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 6);
+        if (ctx.useIndices && indexCount !== 6) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const visibility = (!BinTools.readBool(reader) ? undefined : Visibility_UEBACodec.instance.decode(ctx, reader));
+        const kind = (!BinTools.readBool(reader) ? undefined : ArtifactKind_UEBACodec.instance.decode(ctx, reader));
+        const createdByUser = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        const tags = Array.from({ length: BinTools.readCount(reader) }, () => BinTools.readString(reader));
+        const hostname = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        const projectPath = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        return new SearchFilter(
+            visibility,
+            kind,
+            createdByUser,
+            tags,
+            hostname,
+            projectPath,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return SearchFilter_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return SearchFilter_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/:#SearchFilter'
+    public baboonTypeIdentifier() {
+        return SearchFilter_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new SearchFilter_UEBACodec())
+    public static get instance(): SearchFilter_UEBACodec {
+        return SearchFilter_UEBACodec.lazyInstance.value
     }
 }

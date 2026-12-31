@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class RetryFailedCounts(
@@ -30,6 +32,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[RetryFailedCounts] = RetryFailedCounts_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[RetryFailedCounts] = RetryFailedCounts_UEBACodec.instance
   }
   
   object RetryFailedCounts_JsonCodec extends BaboonJsonCodec.BaseGenerated[RetryFailedCounts, BaboonJsonCodec[RetryFailedCounts]] {
@@ -77,5 +80,136 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[RetryFailedCounts]] = Lazy(RetryFailedCounts_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[RetryFailedCounts]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[RetryFailedCounts] = LazyInstance.value
+  }
+  
+  
+  object RetryFailedCounts_UEBACodec extends BaboonBinCodec.BaseGenerated[RetryFailedCounts, BaboonBinCodec[RetryFailedCounts]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: RetryFailedCounts): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // eligibleCurrentFailed: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.eligibleCurrentFailed)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // supersededRevisionFailed: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.supersededRevisionFailed)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // obsoleteProfileFailed: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.obsoleteProfileFailed)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // supersededRevisionAndProfileFailed: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.supersededRevisionAndProfileFailed)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // unchangedQueued: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.unchangedQueued)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // unchangedRunning: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.unchangedRunning)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // unchangedComplete: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.unchangedComplete)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeLong(value.eligibleCurrentFailed)
+        writer.writeLong(value.supersededRevisionFailed)
+        writer.writeLong(value.obsoleteProfileFailed)
+        writer.writeLong(value.supersededRevisionAndProfileFailed)
+        writer.writeLong(value.unchangedQueued)
+        writer.writeLong(value.unchangedRunning)
+        writer.writeLong(value.unchangedComplete)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, RetryFailedCounts] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          RetryFailedCounts(
+            eligibleCurrentFailed = wire.readLong(),
+            supersededRevisionFailed = wire.readLong(),
+            obsoleteProfileFailed = wire.readLong(),
+            supersededRevisionAndProfileFailed = wire.readLong(),
+            unchangedQueued = wire.readLong(),
+            unchangedRunning = wire.readLong(),
+            unchangedComplete = wire.readLong()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = RetryFailedCounts.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = RetryFailedCounts.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = RetryFailedCounts.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[RetryFailedCounts]] = Lazy(RetryFailedCounts_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[RetryFailedCounts]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[RetryFailedCounts] = LazyInstance.value
   }
 }

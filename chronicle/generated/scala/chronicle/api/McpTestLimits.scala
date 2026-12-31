@@ -1,5 +1,7 @@
+import scala.util.Try
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class McpTestLimits(
@@ -34,6 +36,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[McpTestLimits] = McpTestLimits_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[McpTestLimits] = McpTestLimits_UEBACodec.instance
   }
   
   object McpTestLimits_JsonCodec extends BaboonJsonCodec.BaseGenerated[McpTestLimits, BaboonJsonCodec[McpTestLimits]] {
@@ -89,5 +92,176 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[McpTestLimits]] = Lazy(McpTestLimits_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[McpTestLimits]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[McpTestLimits] = LazyInstance.value
+  }
+  
+  
+  object McpTestLimits_UEBACodec extends BaboonBinCodec.BaseGenerated[McpTestLimits, BaboonBinCodec[McpTestLimits]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: McpTestLimits): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // maximumRounds: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumRounds)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumToolCalls: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumToolCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumPromptBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumPromptBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumSourceBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumSourceBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumResultBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumResultBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumRequestBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumRequestBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumTraceBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumTraceBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // maximumEvents: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.maximumEvents)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // pageBytes: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.pageBytes)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // deadlineSeconds: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.deadlineSeconds)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+            {
+              // retentionSeconds: #i32
+              val before = writeMemoryStream.size()
+              fakeWriter.writeInt(value.retentionSeconds)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 4, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeInt(value.maximumRounds)
+        writer.writeInt(value.maximumToolCalls)
+        writer.writeInt(value.maximumPromptBytes)
+        writer.writeInt(value.maximumSourceBytes)
+        writer.writeInt(value.maximumResultBytes)
+        writer.writeInt(value.maximumRequestBytes)
+        writer.writeInt(value.maximumTraceBytes)
+        writer.writeInt(value.maximumEvents)
+        writer.writeInt(value.pageBytes)
+        writer.writeInt(value.deadlineSeconds)
+        writer.writeInt(value.retentionSeconds)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, McpTestLimits] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          McpTestLimits(
+            maximumRounds = wire.readInt(),
+            maximumToolCalls = wire.readInt(),
+            maximumPromptBytes = wire.readInt(),
+            maximumSourceBytes = wire.readInt(),
+            maximumResultBytes = wire.readInt(),
+            maximumRequestBytes = wire.readInt(),
+            maximumTraceBytes = wire.readInt(),
+            maximumEvents = wire.readInt(),
+            pageBytes = wire.readInt(),
+            deadlineSeconds = wire.readInt(),
+            retentionSeconds = wire.readInt()
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = McpTestLimits.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = McpTestLimits.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = McpTestLimits.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[McpTestLimits]] = Lazy(McpTestLimits_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[McpTestLimits]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[McpTestLimits] = LazyInstance.value
   }
 }

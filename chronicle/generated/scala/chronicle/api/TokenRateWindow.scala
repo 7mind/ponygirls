@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeDouble, decodeOption}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class TokenRateWindow(
@@ -29,6 +31,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[TokenRateWindow] = TokenRateWindow_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[TokenRateWindow] = TokenRateWindow_UEBACodec.instance
   }
   
   object TokenRateWindow_JsonCodec extends BaboonJsonCodec.BaseGenerated[TokenRateWindow, BaboonJsonCodec[TokenRateWindow]] {
@@ -72,5 +75,148 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[TokenRateWindow]] = Lazy(TokenRateWindow_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[TokenRateWindow]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[TokenRateWindow] = LazyInstance.value
+  }
+  
+  
+  object TokenRateWindow_UEBACodec extends BaboonBinCodec.BaseGenerated[TokenRateWindow, BaboonBinCodec[TokenRateWindow]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: TokenRateWindow): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // knownTokens: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.knownTokens)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // reportedCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.reportedCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // unknownCalls: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.unknownCalls)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // tokensPerSecond: #opt[#f64]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.tokensPerSecond.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeDouble(value.tokensPerSecond.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(9, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+            {
+              // sampleAgeMillis: #opt[#i64]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.sampleAgeMillis.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                fakeWriter.writeLong(value.sampleAgeMillis.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(Set(9, 1).contains(length), "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeLong(value.knownTokens)
+        writer.writeLong(value.reportedCalls)
+        writer.writeLong(value.unknownCalls)
+        if (value.tokensPerSecond.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeDouble(value.tokensPerSecond.get)
+        }
+        if (value.sampleAgeMillis.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          writer.writeLong(value.sampleAgeMillis.get)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, TokenRateWindow] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          TokenRateWindow(
+            knownTokens = wire.readLong(),
+            reportedCalls = wire.readLong(),
+            unknownCalls = wire.readLong(),
+            tokensPerSecond = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(wire.readDouble())),
+            sampleAgeMillis = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(wire.readLong()))
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // tokensPerSecond: #opt[#f64]
+      // sampleAgeMillis: #opt[#i64]
+      2
+    }
+  
+    def baboonDomainVersion: String = TokenRateWindow.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = TokenRateWindow.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = TokenRateWindow.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[TokenRateWindow]] = Lazy(TokenRateWindow_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[TokenRateWindow]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[TokenRateWindow] = LazyInstance.value
   }
 }

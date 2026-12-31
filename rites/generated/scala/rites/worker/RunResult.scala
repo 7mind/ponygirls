@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.{decodeOption, decodeString, decodeUUID}
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 package rites.worker {
@@ -29,6 +31,7 @@ package rites.worker {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[RunResult] = RunResult_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[RunResult] = RunResult_UEBACodec.instance
   }
   
   object RunResult_JsonCodec extends BaboonJsonCodec.BaseGenerated[RunResult, BaboonJsonCodec[RunResult]] {
@@ -70,5 +73,126 @@ package rites.worker {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[RunResult]] = Lazy(RunResult_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[RunResult]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[RunResult] = LazyInstance.value
+  }
+  
+  
+  object RunResult_UEBACodec extends BaboonBinCodec.BaseGenerated[RunResult, BaboonBinCodec[RunResult]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: RunResult): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // protocolVersion: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.protocolVersion)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // runId: #uid
+              val before = writeMemoryStream.size()
+              BaboonBinTools.writeUid(fakeWriter, value.runId)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 16, "Invalid UEBA field length: " + length)
+            }
+            {
+              // outcome: rites.worker/:#RunOutcome
+              val before = writeMemoryStream.size()
+              RunOutcome_UEBACodec.instance.encode(ctx, fakeWriter, value.outcome)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 1, "Invalid UEBA field length: " + length)
+            }
+            {
+              // failureCode: #opt[#str]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              if (value.failureCode.isEmpty) {
+                fakeWriter.writeByte(0);
+              }
+              else {
+                fakeWriter.writeByte(1);
+                BaboonBinTools.writeString(fakeWriter, value.failureCode.get)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        BaboonBinTools.writeString(writer, value.protocolVersion)
+        BaboonBinTools.writeUid(writer, value.runId)
+        RunOutcome_UEBACodec.instance.encode(ctx, writer, value.outcome)
+        if (value.failureCode.isEmpty) {
+          writer.writeByte(0);
+        }
+        else {
+          writer.writeByte(1);
+          BaboonBinTools.writeString(writer, value.failureCode.get)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, RunResult] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          RunResult(
+            protocolVersion = _root_.ponygirls.wire.Ueba.string(wire),
+            runId = BaboonBinTools.readUid(wire),
+            outcome = RunOutcome_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            failureCode = (if (!_root_.ponygirls.wire.Ueba.flag(wire)) Option.empty else Option(_root_.ponygirls.wire.Ueba.string(wire)))
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // protocolVersion: #str
+      // failureCode: #opt[#str]
+      2
+    }
+  
+    def baboonDomainVersion: String = RunResult.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = RunResult.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = RunResult.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[RunResult]] = Lazy(RunResult_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[RunResult]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[RunResult] = LazyInstance.value
   }
 }

@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy } from '../../BaboonSharedRuntime.js';
 export const ExpiryChange = {
     BaboonDomainVersion: '1.0.0',
     BaboonDomainIdentifier: 'manure.api',
@@ -9,6 +9,9 @@ export const ExpiryChange = {
     BaboonAdtTypeIdentifier: 'manure.api/:#ExpiryChange',
     jsonCodec() {
         return ExpiryChange_JsonCodec.instance;
+    },
+    binCodec() {
+        return ExpiryChange_UEBACodec.instance;
     }
 };
 export class ExpiryChange_Keep {
@@ -55,6 +58,9 @@ export class ExpiryChange_Keep {
     static jsonCodec() {
         return ExpiryChange_Keep_JsonCodec.instance;
     }
+    static binCodec() {
+        return ExpiryChange_Keep_UEBACodec.instance;
+    }
 }
 export class ExpiryChange_Keep_JsonCodec {
     encode(ctx, value) {
@@ -89,6 +95,51 @@ export class ExpiryChange_Keep_JsonCodec {
     static lazyInstance = new Lazy(() => new ExpiryChange_Keep_JsonCodec());
     static get instance() {
         return ExpiryChange_Keep_JsonCodec.lazyInstance.value;
+    }
+}
+export class ExpiryChange_Keep_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== ExpiryChange_Keep_UEBACodec.lazyInstance.value) {
+            ExpiryChange_Keep_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            writer.writeAll(buffer.toBytes());
+        }
+        else {
+            BinTools.writeByte(writer, 0x00);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== ExpiryChange_Keep_UEBACodec.lazyInstance.value) {
+            return ExpiryChange_Keep_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0)
+            throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        return new ExpiryChange_Keep();
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return ExpiryChange_Keep_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return ExpiryChange_Keep_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/[manure.api/:#ExpiryChange]#Keep';
+    baboonTypeIdentifier() {
+        return ExpiryChange_Keep_UEBACodec.BaboonTypeIdentifier;
+    }
+    static BaboonAdtTypeIdentifier = 'manure.api/:#ExpiryChange';
+    baboonAdtTypeIdentifier() {
+        return ExpiryChange_Keep_UEBACodec.BaboonAdtTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new ExpiryChange_Keep_UEBACodec());
+    static get instance() {
+        return ExpiryChange_Keep_UEBACodec.lazyInstance.value;
     }
 }
 export class ExpiryChange_Clear {
@@ -135,6 +186,9 @@ export class ExpiryChange_Clear {
     static jsonCodec() {
         return ExpiryChange_Clear_JsonCodec.instance;
     }
+    static binCodec() {
+        return ExpiryChange_Clear_UEBACodec.instance;
+    }
 }
 export class ExpiryChange_Clear_JsonCodec {
     encode(ctx, value) {
@@ -169,6 +223,51 @@ export class ExpiryChange_Clear_JsonCodec {
     static lazyInstance = new Lazy(() => new ExpiryChange_Clear_JsonCodec());
     static get instance() {
         return ExpiryChange_Clear_JsonCodec.lazyInstance.value;
+    }
+}
+export class ExpiryChange_Clear_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== ExpiryChange_Clear_UEBACodec.lazyInstance.value) {
+            ExpiryChange_Clear_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            writer.writeAll(buffer.toBytes());
+        }
+        else {
+            BinTools.writeByte(writer, 0x00);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== ExpiryChange_Clear_UEBACodec.lazyInstance.value) {
+            return ExpiryChange_Clear_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0)
+            throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        return new ExpiryChange_Clear();
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return ExpiryChange_Clear_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return ExpiryChange_Clear_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/[manure.api/:#ExpiryChange]#Clear';
+    baboonTypeIdentifier() {
+        return ExpiryChange_Clear_UEBACodec.BaboonTypeIdentifier;
+    }
+    static BaboonAdtTypeIdentifier = 'manure.api/:#ExpiryChange';
+    baboonAdtTypeIdentifier() {
+        return ExpiryChange_Clear_UEBACodec.BaboonAdtTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new ExpiryChange_Clear_UEBACodec());
+    static get instance() {
+        return ExpiryChange_Clear_UEBACodec.lazyInstance.value;
     }
 }
 export class ExpiryChange_Set {
@@ -222,6 +321,9 @@ export class ExpiryChange_Set {
     static jsonCodec() {
         return ExpiryChange_Set_JsonCodec.instance;
     }
+    static binCodec() {
+        return ExpiryChange_Set_UEBACodec.instance;
+    }
 }
 export class ExpiryChange_Set_JsonCodec {
     encode(ctx, value) {
@@ -258,6 +360,61 @@ export class ExpiryChange_Set_JsonCodec {
     static lazyInstance = new Lazy(() => new ExpiryChange_Set_JsonCodec());
     static get instance() {
         return ExpiryChange_Set_JsonCodec.lazyInstance.value;
+    }
+}
+export class ExpiryChange_Set_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== ExpiryChange_Set_UEBACodec.lazyInstance.value) {
+            ExpiryChange_Set_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                BinTools.writeI32(buffer, value.seconds);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4))
+                    throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+            }
+            writer.writeAll(buffer.toBytes());
+        }
+        else {
+            BinTools.writeByte(writer, 0x00);
+            BinTools.writeI32(writer, value.seconds);
+        }
+    }
+    decode(ctx, reader) {
+        if (this !== ExpiryChange_Set_UEBACodec.lazyInstance.value) {
+            return ExpiryChange_Set_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0)
+            throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const seconds = BinTools.readI32(reader);
+        return new ExpiryChange_Set(seconds);
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return ExpiryChange_Set_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return ExpiryChange_Set_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/[manure.api/:#ExpiryChange]#Set';
+    baboonTypeIdentifier() {
+        return ExpiryChange_Set_UEBACodec.BaboonTypeIdentifier;
+    }
+    static BaboonAdtTypeIdentifier = 'manure.api/:#ExpiryChange';
+    baboonAdtTypeIdentifier() {
+        return ExpiryChange_Set_UEBACodec.BaboonAdtTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new ExpiryChange_Set_UEBACodec());
+    static get instance() {
+        return ExpiryChange_Set_UEBACodec.lazyInstance.value;
     }
 }
 export class ExpiryChange_JsonCodec {
@@ -308,5 +465,61 @@ export class ExpiryChange_JsonCodec {
     static lazyInstance = new Lazy(() => new ExpiryChange_JsonCodec());
     static get instance() {
         return ExpiryChange_JsonCodec.lazyInstance.value;
+    }
+}
+export class ExpiryChange_UEBACodec {
+    encode(ctx, value, writer) {
+        if (this !== ExpiryChange_UEBACodec.lazyInstance.value) {
+            ExpiryChange_UEBACodec.lazyInstance.value.encode(ctx, value, writer);
+            return;
+        }
+        if (value instanceof ExpiryChange_Keep) {
+            BinTools.writeByte(writer, 0);
+            ExpiryChange_Keep_UEBACodec.instance.encode(ctx, value, writer);
+            return;
+        }
+        if (value instanceof ExpiryChange_Clear) {
+            BinTools.writeByte(writer, 1);
+            ExpiryChange_Clear_UEBACodec.instance.encode(ctx, value, writer);
+            return;
+        }
+        if (value instanceof ExpiryChange_Set) {
+            BinTools.writeByte(writer, 2);
+            ExpiryChange_Set_UEBACodec.instance.encode(ctx, value, writer);
+            return;
+        }
+        throw new Error("Unhandled ADT branch: " + value.constructor?.name);
+    }
+    decode(ctx, reader) {
+        if (this !== ExpiryChange_UEBACodec.lazyInstance.value) {
+            return ExpiryChange_UEBACodec.lazyInstance.value.decode(ctx, reader);
+        }
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return ExpiryChange_Keep_UEBACodec.instance.decode(ctx, reader);
+            case 1: return ExpiryChange_Clear_UEBACodec.instance.decode(ctx, reader);
+            case 2: return ExpiryChange_Set_UEBACodec.instance.decode(ctx, reader);
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+    static BaboonDomainVersion = '1.0.0';
+    baboonDomainVersion() {
+        return ExpiryChange_UEBACodec.BaboonDomainVersion;
+    }
+    static BaboonDomainIdentifier = 'manure.api';
+    baboonDomainIdentifier() {
+        return ExpiryChange_UEBACodec.BaboonDomainIdentifier;
+    }
+    static BaboonTypeIdentifier = 'manure.api/:#ExpiryChange';
+    baboonTypeIdentifier() {
+        return ExpiryChange_UEBACodec.BaboonTypeIdentifier;
+    }
+    static BaboonAdtTypeIdentifier = 'manure.api/:#ExpiryChange';
+    baboonAdtTypeIdentifier() {
+        return ExpiryChange_UEBACodec.BaboonAdtTypeIdentifier;
+    }
+    static lazyInstance = new Lazy(() => new ExpiryChange_UEBACodec());
+    static get instance() {
+        return ExpiryChange_UEBACodec.lazyInstance.value;
     }
 }

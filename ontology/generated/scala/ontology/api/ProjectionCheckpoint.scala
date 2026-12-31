@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeString
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonBinTools, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package ontology.api {
   final case class ProjectionCheckpoint(
@@ -28,6 +30,7 @@ package ontology.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[ProjectionCheckpoint] = ProjectionCheckpoint_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[ProjectionCheckpoint] = ProjectionCheckpoint_UEBACodec.instance
   }
   
   object ProjectionCheckpoint_JsonCodec extends BaboonJsonCodec.BaseGenerated[ProjectionCheckpoint, BaboonJsonCodec[ProjectionCheckpoint]] {
@@ -69,5 +72,118 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ProjectionCheckpoint]] = Lazy(ProjectionCheckpoint_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[ProjectionCheckpoint]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[ProjectionCheckpoint] = LazyInstance.value
+  }
+  
+  
+  object ProjectionCheckpoint_UEBACodec extends BaboonBinCodec.BaseGenerated[ProjectionCheckpoint, BaboonBinCodec[ProjectionCheckpoint]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: ProjectionCheckpoint): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // instance: ontology.api/:#ProjectionInstance
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              ProjectionInstance_UEBACodec.instance.encode(ctx, fakeWriter, value.instance)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // scope: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.scope)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // generation: #i64
+              val before = writeMemoryStream.size()
+              fakeWriter.writeLong(value.generation)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              require(length == 8, "Invalid UEBA field length: " + length)
+            }
+            {
+              // digest: #str
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              BaboonBinTools.writeString(fakeWriter, value.digest)
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        ProjectionInstance_UEBACodec.instance.encode(ctx, writer, value.instance)
+        BaboonBinTools.writeString(writer, value.scope)
+        writer.writeLong(value.generation)
+        BaboonBinTools.writeString(writer, value.digest)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, ProjectionCheckpoint] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          ProjectionCheckpoint(
+            instance = ProjectionInstance_UEBACodec.instance.decode(ctx, wire).toTry.get,
+            scope = _root_.ponygirls.wire.Ueba.string(wire),
+            generation = wire.readLong(),
+            digest = _root_.ponygirls.wire.Ueba.string(wire)
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // instance: ontology.api/:#ProjectionInstance
+      // scope: #str
+      // digest: #str
+      3
+    }
+  
+    def baboonDomainVersion: String = ProjectionCheckpoint.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ProjectionCheckpoint.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ProjectionCheckpoint.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[ProjectionCheckpoint]] = Lazy(ProjectionCheckpoint_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[ProjectionCheckpoint]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[ProjectionCheckpoint] = LazyInstance.value
   }
 }

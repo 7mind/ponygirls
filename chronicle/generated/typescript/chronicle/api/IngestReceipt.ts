@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class IngestReceipt implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -81,6 +81,9 @@ export class IngestReceipt implements BaboonGeneratedLatest {
     public static jsonCodec(): IngestReceipt_JsonCodec {
         return IngestReceipt_JsonCodec.instance
     }
+    public static binCodec(): IngestReceipt_UEBACodec {
+        return IngestReceipt_UEBACodec.instance
+    }
 }
 
 export class IngestReceipt_JsonCodec {
@@ -126,5 +129,98 @@ export class IngestReceipt_JsonCodec {
     public static lazyInstance = new Lazy(() => new IngestReceipt_JsonCodec())
     public static get instance(): IngestReceipt_JsonCodec {
         return IngestReceipt_JsonCodec.lazyInstance.value
+    }
+}
+
+export class IngestReceipt_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: IngestReceipt, writer: BaboonBinWriter): void {
+        if (this !== IngestReceipt_UEBACodec.lazyInstance.value) {
+            IngestReceipt_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.requestId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.sessionId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.revision);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeUuid(buffer, value.jobId);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 16)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeUuid(writer, value.requestId);
+            BinTools.writeUuid(writer, value.sessionId);
+            BinTools.writeI32(writer, value.revision);
+            BinTools.writeUuid(writer, value.jobId);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): IngestReceipt {
+        if (this !== IngestReceipt_UEBACodec .lazyInstance.value) {
+            return IngestReceipt_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const requestId = BinTools.readUuid(reader);
+        const sessionId = BinTools.readUuid(reader);
+        const revision = BinTools.readI32(reader);
+        const jobId = BinTools.readUuid(reader);
+        return new IngestReceipt(
+            requestId,
+            sessionId,
+            revision,
+            jobId,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return IngestReceipt_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return IngestReceipt_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#IngestReceipt'
+    public baboonTypeIdentifier() {
+        return IngestReceipt_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new IngestReceipt_UEBACodec())
+    public static get instance(): IngestReceipt_UEBACodec {
+        return IngestReceipt_UEBACodec.lazyInstance.value
     }
 }

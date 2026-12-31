@@ -1,7 +1,7 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {Actor, Actor_JsonCodec} from './Actor.js'
-import {Ref, Ref_JsonCodec} from './Ref.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Actor, Actor_JsonCodec, Actor_UEBACodec} from './Actor.js'
+import {Ref, Ref_JsonCodec, Ref_UEBACodec} from './Ref.js'
 
 export class ActorRecord implements BaboonGeneratedLatest {
     private readonly _ref: Ref;
@@ -67,6 +67,9 @@ export class ActorRecord implements BaboonGeneratedLatest {
     public static jsonCodec(): ActorRecord_JsonCodec {
         return ActorRecord_JsonCodec.instance
     }
+    public static binCodec(): ActorRecord_UEBACodec {
+        return ActorRecord_UEBACodec.instance
+    }
 }
 
 export class ActorRecord_JsonCodec {
@@ -108,5 +111,76 @@ export class ActorRecord_JsonCodec {
     public static lazyInstance = new Lazy(() => new ActorRecord_JsonCodec())
     public static get instance(): ActorRecord_JsonCodec {
         return ActorRecord_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ActorRecord_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ActorRecord, writer: BaboonBinWriter): void {
+        if (this !== ActorRecord_UEBACodec.lazyInstance.value) {
+            ActorRecord_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                Ref_UEBACodec.instance.encode(ctx, value.ref, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 21)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Actor_UEBACodec.instance.encode(ctx, value.value, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Ref_UEBACodec.instance.encode(ctx, value.ref, writer);
+            Actor_UEBACodec.instance.encode(ctx, value.value, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ActorRecord {
+        if (this !== ActorRecord_UEBACodec .lazyInstance.value) {
+            return ActorRecord_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const ref = Ref_UEBACodec.instance.decode(ctx, reader);
+        const value = Actor_UEBACodec.instance.decode(ctx, reader);
+        return new ActorRecord(
+            ref,
+            value,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ActorRecord_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return ActorRecord_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#ActorRecord'
+    public baboonTypeIdentifier() {
+        return ActorRecord_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ActorRecord_UEBACodec())
+    public static get instance(): ActorRecord_UEBACodec {
+        return ActorRecord_UEBACodec.lazyInstance.value
     }
 }

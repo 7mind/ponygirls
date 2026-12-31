@@ -1,6 +1,6 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
-import {Target, Target_JsonCodec} from './Target.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BaboonJsonDecode, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {Target, Target_JsonCodec, Target_UEBACodec} from './Target.js'
 
 export type PresentedSelectionInput = PresentedSelectionInput_Whole | PresentedSelectionInput_Alternative
 
@@ -14,6 +14,9 @@ export const PresentedSelectionInput = {
     BaboonAdtTypeIdentifier: 'ontology.api/:#PresentedSelectionInput',
     jsonCodec(): PresentedSelectionInput_JsonCodec {
         return PresentedSelectionInput_JsonCodec.instance
+    },
+    binCodec(): PresentedSelectionInput_UEBACodec {
+        return PresentedSelectionInput_UEBACodec.instance
     }
 } as const
 
@@ -79,6 +82,9 @@ export class PresentedSelectionInput_Whole implements BaboonAdtMemberMeta, Baboo
     public static jsonCodec(): PresentedSelectionInput_Whole_JsonCodec {
         return PresentedSelectionInput_Whole_JsonCodec.instance
     }
+    public static binCodec(): PresentedSelectionInput_Whole_UEBACodec {
+        return PresentedSelectionInput_Whole_UEBACodec.instance
+    }
 }
 
 export class PresentedSelectionInput_Whole_JsonCodec {
@@ -122,6 +128,69 @@ export class PresentedSelectionInput_Whole_JsonCodec {
     public static lazyInstance = new Lazy(() => new PresentedSelectionInput_Whole_JsonCodec())
     public static get instance(): PresentedSelectionInput_Whole_JsonCodec {
         return PresentedSelectionInput_Whole_JsonCodec.lazyInstance.value
+    }
+}
+
+export class PresentedSelectionInput_Whole_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: PresentedSelectionInput_Whole, writer: BaboonBinWriter): void {
+        if (this !== PresentedSelectionInput_Whole_UEBACodec.lazyInstance.value) {
+            PresentedSelectionInput_Whole_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Target_UEBACodec.instance.encode(ctx, value.target, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Target_UEBACodec.instance.encode(ctx, value.target, writer);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): PresentedSelectionInput_Whole {
+        if (this !== PresentedSelectionInput_Whole_UEBACodec .lazyInstance.value) {
+            return PresentedSelectionInput_Whole_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const target = Target_UEBACodec.instance.decode(ctx, reader);
+        return new PresentedSelectionInput_Whole(
+            target,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return PresentedSelectionInput_Whole_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return PresentedSelectionInput_Whole_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#PresentedSelectionInput]#Whole'
+    public baboonTypeIdentifier() {
+        return PresentedSelectionInput_Whole_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#PresentedSelectionInput'
+    public baboonAdtTypeIdentifier() {
+        return PresentedSelectionInput_Whole_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new PresentedSelectionInput_Whole_UEBACodec())
+    public static get instance(): PresentedSelectionInput_Whole_UEBACodec {
+        return PresentedSelectionInput_Whole_UEBACodec.lazyInstance.value
     }
 }
 
@@ -211,6 +280,9 @@ export class PresentedSelectionInput_Alternative implements BaboonAdtMemberMeta,
     public static jsonCodec(): PresentedSelectionInput_Alternative_JsonCodec {
         return PresentedSelectionInput_Alternative_JsonCodec.instance
     }
+    public static binCodec(): PresentedSelectionInput_Alternative_UEBACodec {
+        return PresentedSelectionInput_Alternative_UEBACodec.instance
+    }
 }
 
 export class PresentedSelectionInput_Alternative_JsonCodec {
@@ -263,6 +335,109 @@ export class PresentedSelectionInput_Alternative_JsonCodec {
     }
 }
 
+export class PresentedSelectionInput_Alternative_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: PresentedSelectionInput_Alternative, writer: BaboonBinWriter): void {
+        if (this !== PresentedSelectionInput_Alternative_UEBACodec.lazyInstance.value) {
+            PresentedSelectionInput_Alternative_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Target_UEBACodec.instance.encode(ctx, value.target, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                Target_UEBACodec.instance.encode(ctx, value.definition, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            {
+                const before = buffer.position();
+                
+                BinTools.writeI32(buffer, value.index);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 4)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.label);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            Target_UEBACodec.instance.encode(ctx, value.target, writer);
+            Target_UEBACodec.instance.encode(ctx, value.definition, writer);
+            BinTools.writeI32(writer, value.index);
+            BinTools.writeString(writer, value.label);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): PresentedSelectionInput_Alternative {
+        if (this !== PresentedSelectionInput_Alternative_UEBACodec .lazyInstance.value) {
+            return PresentedSelectionInput_Alternative_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 3);
+        if (ctx.useIndices && indexCount !== 3) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const target = Target_UEBACodec.instance.decode(ctx, reader);
+        const definition = Target_UEBACodec.instance.decode(ctx, reader);
+        const index = BinTools.readI32(reader);
+        const label = BinTools.readString(reader);
+        return new PresentedSelectionInput_Alternative(
+            target,
+            definition,
+            index,
+            label,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return PresentedSelectionInput_Alternative_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return PresentedSelectionInput_Alternative_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/[ontology.api/:#PresentedSelectionInput]#Alternative'
+    public baboonTypeIdentifier() {
+        return PresentedSelectionInput_Alternative_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#PresentedSelectionInput'
+    public baboonAdtTypeIdentifier() {
+        return PresentedSelectionInput_Alternative_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new PresentedSelectionInput_Alternative_UEBACodec())
+    public static get instance(): PresentedSelectionInput_Alternative_UEBACodec {
+        return PresentedSelectionInput_Alternative_UEBACodec.lazyInstance.value
+    }
+}
+
 
 export class PresentedSelectionInput_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: PresentedSelectionInput): unknown {
@@ -312,5 +487,60 @@ export class PresentedSelectionInput_JsonCodec {
     public static lazyInstance = new Lazy(() => new PresentedSelectionInput_JsonCodec())
     public static get instance(): PresentedSelectionInput_JsonCodec {
         return PresentedSelectionInput_JsonCodec.lazyInstance.value
+    }
+}
+
+export class PresentedSelectionInput_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: PresentedSelectionInput, writer: BaboonBinWriter): void {
+        if (this !== PresentedSelectionInput_UEBACodec.lazyInstance.value) {
+            PresentedSelectionInput_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof PresentedSelectionInput_Whole) {
+                BinTools.writeByte(writer, 0);
+                PresentedSelectionInput_Whole_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof PresentedSelectionInput_Alternative) {
+                BinTools.writeByte(writer, 1);
+                PresentedSelectionInput_Alternative_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): PresentedSelectionInput {
+        if (this !== PresentedSelectionInput_UEBACodec .lazyInstance.value) {
+            return PresentedSelectionInput_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return PresentedSelectionInput_Whole_UEBACodec.instance.decode(ctx, reader)
+                case 1: return PresentedSelectionInput_Alternative_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return PresentedSelectionInput_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'ontology.api'
+    public baboonDomainIdentifier() {
+        return PresentedSelectionInput_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'ontology.api/:#PresentedSelectionInput'
+    public baboonTypeIdentifier() {
+        return PresentedSelectionInput_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'ontology.api/:#PresentedSelectionInput'
+    public baboonAdtTypeIdentifier() {
+        return PresentedSelectionInput_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new PresentedSelectionInput_UEBACodec())
+    public static get instance(): PresentedSelectionInput_UEBACodec {
+        return PresentedSelectionInput_UEBACodec.lazyInstance.value
     }
 }

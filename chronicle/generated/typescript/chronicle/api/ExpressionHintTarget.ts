@@ -1,6 +1,6 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
-import {ActivityJobScope, ActivityJobScope_JsonCodec} from './ActivityJobScope.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
+import {ActivityJobScope, ActivityJobScope_JsonCodec, ActivityJobScope_UEBACodec} from './ActivityJobScope.js'
 
 export type ExpressionHintTarget = ExpressionHintTarget_Archive | ExpressionHintTarget_ActivityCollectors | ExpressionHintTarget_ActivityJobs
 
@@ -14,6 +14,9 @@ export const ExpressionHintTarget = {
     BaboonAdtTypeIdentifier: 'chronicle.api/:#ExpressionHintTarget',
     jsonCodec(): ExpressionHintTarget_JsonCodec {
         return ExpressionHintTarget_JsonCodec.instance
+    },
+    binCodec(): ExpressionHintTarget_UEBACodec {
+        return ExpressionHintTarget_UEBACodec.instance
     }
 } as const
 
@@ -76,6 +79,9 @@ export class ExpressionHintTarget_Archive implements BaboonAdtMemberMeta, Baboon
     public static jsonCodec(): ExpressionHintTarget_Archive_JsonCodec {
         return ExpressionHintTarget_Archive_JsonCodec.instance
     }
+    public static binCodec(): ExpressionHintTarget_Archive_UEBACodec {
+        return ExpressionHintTarget_Archive_UEBACodec.instance
+    }
 }
 
 export class ExpressionHintTarget_Archive_JsonCodec {
@@ -119,6 +125,58 @@ export class ExpressionHintTarget_Archive_JsonCodec {
     public static lazyInstance = new Lazy(() => new ExpressionHintTarget_Archive_JsonCodec())
     public static get instance(): ExpressionHintTarget_Archive_JsonCodec {
         return ExpressionHintTarget_Archive_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ExpressionHintTarget_Archive_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ExpressionHintTarget_Archive, writer: BaboonBinWriter): void {
+        if (this !== ExpressionHintTarget_Archive_UEBACodec.lazyInstance.value) {
+            ExpressionHintTarget_Archive_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ExpressionHintTarget_Archive {
+        if (this !== ExpressionHintTarget_Archive_UEBACodec .lazyInstance.value) {
+            return ExpressionHintTarget_Archive_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        
+        return new ExpressionHintTarget_Archive(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ExpressionHintTarget_Archive_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ExpressionHintTarget_Archive_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#ExpressionHintTarget]#Archive'
+    public baboonTypeIdentifier() {
+        return ExpressionHintTarget_Archive_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#ExpressionHintTarget'
+    public baboonAdtTypeIdentifier() {
+        return ExpressionHintTarget_Archive_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ExpressionHintTarget_Archive_UEBACodec())
+    public static get instance(): ExpressionHintTarget_Archive_UEBACodec {
+        return ExpressionHintTarget_Archive_UEBACodec.lazyInstance.value
     }
 }
 
@@ -181,6 +239,9 @@ export class ExpressionHintTarget_ActivityCollectors implements BaboonAdtMemberM
     public static jsonCodec(): ExpressionHintTarget_ActivityCollectors_JsonCodec {
         return ExpressionHintTarget_ActivityCollectors_JsonCodec.instance
     }
+    public static binCodec(): ExpressionHintTarget_ActivityCollectors_UEBACodec {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.instance
+    }
 }
 
 export class ExpressionHintTarget_ActivityCollectors_JsonCodec {
@@ -224,6 +285,58 @@ export class ExpressionHintTarget_ActivityCollectors_JsonCodec {
     public static lazyInstance = new Lazy(() => new ExpressionHintTarget_ActivityCollectors_JsonCodec())
     public static get instance(): ExpressionHintTarget_ActivityCollectors_JsonCodec {
         return ExpressionHintTarget_ActivityCollectors_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ExpressionHintTarget_ActivityCollectors_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ExpressionHintTarget_ActivityCollectors, writer: BaboonBinWriter): void {
+        if (this !== ExpressionHintTarget_ActivityCollectors_UEBACodec.lazyInstance.value) {
+            ExpressionHintTarget_ActivityCollectors_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ExpressionHintTarget_ActivityCollectors {
+        if (this !== ExpressionHintTarget_ActivityCollectors_UEBACodec .lazyInstance.value) {
+            return ExpressionHintTarget_ActivityCollectors_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        
+        return new ExpressionHintTarget_ActivityCollectors(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#ExpressionHintTarget]#ActivityCollectors'
+    public baboonTypeIdentifier() {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#ExpressionHintTarget'
+    public baboonAdtTypeIdentifier() {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ExpressionHintTarget_ActivityCollectors_UEBACodec())
+    public static get instance(): ExpressionHintTarget_ActivityCollectors_UEBACodec {
+        return ExpressionHintTarget_ActivityCollectors_UEBACodec.lazyInstance.value
     }
 }
 
@@ -297,6 +410,9 @@ export class ExpressionHintTarget_ActivityJobs implements BaboonAdtMemberMeta, B
     public static jsonCodec(): ExpressionHintTarget_ActivityJobs_JsonCodec {
         return ExpressionHintTarget_ActivityJobs_JsonCodec.instance
     }
+    public static binCodec(): ExpressionHintTarget_ActivityJobs_UEBACodec {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.instance
+    }
 }
 
 export class ExpressionHintTarget_ActivityJobs_JsonCodec {
@@ -342,6 +458,91 @@ export class ExpressionHintTarget_ActivityJobs_JsonCodec {
     public static lazyInstance = new Lazy(() => new ExpressionHintTarget_ActivityJobs_JsonCodec())
     public static get instance(): ExpressionHintTarget_ActivityJobs_JsonCodec {
         return ExpressionHintTarget_ActivityJobs_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ExpressionHintTarget_ActivityJobs_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ExpressionHintTarget_ActivityJobs, writer: BaboonBinWriter): void {
+        if (this !== ExpressionHintTarget_ActivityJobs_UEBACodec.lazyInstance.value) {
+            ExpressionHintTarget_ActivityJobs_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                
+                ActivityJobScope_UEBACodec.instance.encode(ctx, value.scope, buffer);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length === 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                
+            }
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                if (value.collectorId === undefined) {
+                BinTools.writeByte(buffer, 0);
+            } else {
+                BinTools.writeByte(buffer, 1);
+                BinTools.writeString(buffer, value.collectorId);
+            }
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            ActivityJobScope_UEBACodec.instance.encode(ctx, value.scope, writer);
+            if (value.collectorId === undefined) {
+                BinTools.writeByte(writer, 0);
+            } else {
+                BinTools.writeByte(writer, 1);
+                BinTools.writeString(writer, value.collectorId);
+            }
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ExpressionHintTarget_ActivityJobs {
+        if (this !== ExpressionHintTarget_ActivityJobs_UEBACodec .lazyInstance.value) {
+            return ExpressionHintTarget_ActivityJobs_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const scope = ActivityJobScope_UEBACodec.instance.decode(ctx, reader);
+        const collectorId = (!BinTools.readBool(reader) ? undefined : BinTools.readString(reader));
+        return new ExpressionHintTarget_ActivityJobs(
+            scope,
+            collectorId,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#ExpressionHintTarget]#ActivityJobs'
+    public baboonTypeIdentifier() {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#ExpressionHintTarget'
+    public baboonAdtTypeIdentifier() {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ExpressionHintTarget_ActivityJobs_UEBACodec())
+    public static get instance(): ExpressionHintTarget_ActivityJobs_UEBACodec {
+        return ExpressionHintTarget_ActivityJobs_UEBACodec.lazyInstance.value
     }
 }
 
@@ -398,5 +599,66 @@ export class ExpressionHintTarget_JsonCodec {
     public static lazyInstance = new Lazy(() => new ExpressionHintTarget_JsonCodec())
     public static get instance(): ExpressionHintTarget_JsonCodec {
         return ExpressionHintTarget_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ExpressionHintTarget_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: ExpressionHintTarget, writer: BaboonBinWriter): void {
+        if (this !== ExpressionHintTarget_UEBACodec.lazyInstance.value) {
+            ExpressionHintTarget_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof ExpressionHintTarget_Archive) {
+                BinTools.writeByte(writer, 0);
+                ExpressionHintTarget_Archive_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof ExpressionHintTarget_ActivityCollectors) {
+                BinTools.writeByte(writer, 1);
+                ExpressionHintTarget_ActivityCollectors_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof ExpressionHintTarget_ActivityJobs) {
+                BinTools.writeByte(writer, 2);
+                ExpressionHintTarget_ActivityJobs_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): ExpressionHintTarget {
+        if (this !== ExpressionHintTarget_UEBACodec .lazyInstance.value) {
+            return ExpressionHintTarget_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return ExpressionHintTarget_Archive_UEBACodec.instance.decode(ctx, reader)
+                case 1: return ExpressionHintTarget_ActivityCollectors_UEBACodec.instance.decode(ctx, reader)
+                case 2: return ExpressionHintTarget_ActivityJobs_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return ExpressionHintTarget_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return ExpressionHintTarget_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/:#ExpressionHintTarget'
+    public baboonTypeIdentifier() {
+        return ExpressionHintTarget_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#ExpressionHintTarget'
+    public baboonAdtTypeIdentifier() {
+        return ExpressionHintTarget_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ExpressionHintTarget_UEBACodec())
+    public static get instance(): ExpressionHintTarget_UEBACodec {
+        return ExpressionHintTarget_UEBACodec.lazyInstance.value
     }
 }

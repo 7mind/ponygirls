@@ -1,6 +1,8 @@
+import scala.util.Try
 import io.circe.Decoder.decodeList
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonGeneratedLatest, LEDataInputStream, LEDataOutputStream, Lazy}
+import java.io.ByteArrayOutputStream
 
 package chronicle.api {
   final case class GroupsResult(
@@ -26,6 +28,7 @@ package chronicle.api {
     private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[GroupsResult] = GroupsResult_JsonCodec.instance
+    def codecUeba: BaboonBinCodec[GroupsResult] = GroupsResult_UEBACodec.instance
   }
   
   object GroupsResult_JsonCodec extends BaboonJsonCodec.BaseGenerated[GroupsResult, BaboonJsonCodec[GroupsResult]] {
@@ -63,5 +66,110 @@ package chronicle.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[GroupsResult]] = Lazy(GroupsResult_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[GroupsResult]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[GroupsResult] = LazyInstance.value
+  }
+  
+  
+  object GroupsResult_UEBACodec extends BaboonBinCodec.BaseGenerated[GroupsResult, BaboonBinCodec[GroupsResult]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: GroupsResult): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      var header: Byte = 0b0000000;
+      
+      if (ctx.useIndices) {
+        header = (header | 0b0000001).toByte
+        writer.writeByte(header.toInt)
+        val writeMemoryStream = new ByteArrayOutputStream()
+        try  {
+          val fakeWriter = new LEDataOutputStream(writeMemoryStream)
+          try {
+            {
+              // groups: #lst[chronicle.api/:#GroupInfo]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.groups.size)
+              value.groups.foreach {
+                i =>
+                  GroupInfo_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+            {
+              // invitations: #lst[chronicle.api/:#InviteInfo]
+              val before = writeMemoryStream.size()
+              writer.writeInt(before)
+              fakeWriter.writeInt(value.invitations.size)
+              value.invitations.foreach {
+                i =>
+                  InviteInfo_UEBACodec.instance.encode(ctx, fakeWriter, i)
+              }
+              val after = writeMemoryStream.size()
+              val length = after - before
+              writer.writeInt(length)
+              require(length >= 1, "Invalid UEBA field length: " + length)
+              require(length <= 2147483647, "Invalid UEBA field length: " + length)
+            }
+          } finally {
+            fakeWriter.close()
+          }
+          writeMemoryStream.flush()
+          writer.write(writeMemoryStream.toByteArray)
+        } finally {
+            writeMemoryStream.close()
+        }
+      } else {
+        writer.writeByte(header.toInt)
+        writer.writeInt(value.groups.size)
+        value.groups.foreach {
+          i =>
+            GroupInfo_UEBACodec.instance.encode(ctx, writer, i)
+        }
+        writer.writeInt(value.invitations.size)
+        value.invitations.foreach {
+          i =>
+            InviteInfo_UEBACodec.instance.encode(ctx, writer, i)
+        }
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, GroupsResult] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      for {
+        index  <- _root_.ponygirls.wire.Ueba.header(wire)
+        _      <- Try(if (ctx.useIndices) require(index == indexElementsCount(ctx), "Unexpected UEBA index count: " + index) else ()).toEither
+        result <- Try {
+          GroupsResult(
+            groups = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => GroupInfo_UEBACodec.instance.decode(ctx, wire).toTry.get).toList,
+            invitations = (0 until _root_.ponygirls.wire.Ueba.count(wire)).map(_ => InviteInfo_UEBACodec.instance.decode(ctx, wire).toTry.get).toList
+          )
+        }.toEither
+      } yield result
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      // groups: #lst[chronicle.api/:#GroupInfo]
+      // invitations: #lst[chronicle.api/:#InviteInfo]
+      2
+    }
+  
+    def baboonDomainVersion: String = GroupsResult.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = GroupsResult.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = GroupsResult.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[GroupsResult]] = Lazy(GroupsResult_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[GroupsResult]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[GroupsResult] = LazyInstance.value
   }
 }

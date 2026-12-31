@@ -1,5 +1,5 @@
 import io.circe.Json
-import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonEnum, Lazy}
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonBinCodec, BaboonBinCodecIndexed, BaboonCodecContext, BaboonEnum, LEDataInputStream, LEDataOutputStream, Lazy}
 
 package ontology.api {
   sealed trait RelationKind
@@ -112,5 +112,87 @@ package ontology.api {
     private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[RelationKind]] = Lazy(RelationKind_JsonCodec)
     override protected def LazyInstance: Lazy[BaboonJsonCodec[RelationKind]] = cachedLazyInstance
     override def instance: BaboonJsonCodec[RelationKind] = LazyInstance.value
+  }
+  
+  
+  object RelationKind_UEBACodec extends BaboonBinCodec.Base[RelationKind, BaboonBinCodec[RelationKind]] with BaboonBinCodecIndexed {
+    def encode(ctx: BaboonCodecContext, writer: LEDataOutputStream, value: RelationKind): Unit = {
+      if (this ne LazyInstance.value) {
+        LazyInstance.value.encode(ctx, writer, value)
+        return
+      }
+      
+      value match {
+        case RelationKind.Quotes => writer.writeByte(0)
+        case RelationKind.Interprets => writer.writeByte(1)
+        case RelationKind.Infers => writer.writeByte(2)
+        case RelationKind.Assumes => writer.writeByte(3)
+        case RelationKind.Supports => writer.writeByte(4)
+        case RelationKind.Challenges => writer.writeByte(5)
+        case RelationKind.Adopts => writer.writeByte(6)
+        case RelationKind.Chooses => writer.writeByte(7)
+        case RelationKind.Delegates => writer.writeByte(8)
+        case RelationKind.Supersedes => writer.writeByte(9)
+        case RelationKind.Withdraws => writer.writeByte(10)
+        case RelationKind.ContributesTo => writer.writeByte(11)
+        case RelationKind.DependsOn => writer.writeByte(12)
+        case RelationKind.Requires => writer.writeByte(13)
+        case RelationKind.Decomposes => writer.writeByte(14)
+        case RelationKind.AssignedTo => writer.writeByte(15)
+        case RelationKind.PlannedOutput => writer.writeByte(16)
+        case RelationKind.Produced => writer.writeByte(17)
+        case RelationKind.Answers => writer.writeByte(18)
+        case RelationKind.Assesses => writer.writeByte(19)
+        case RelationKind.UsesAssessment => writer.writeByte(20)
+      }
+    }
+    
+    
+    def decode(ctx: BaboonCodecContext, wire: LEDataInputStream): Either[Throwable, RelationKind] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      val asByte = wire.readByte()
+      
+      asByte match {
+        case 0 => Right(RelationKind.Quotes)
+        case 1 => Right(RelationKind.Interprets)
+        case 2 => Right(RelationKind.Infers)
+        case 3 => Right(RelationKind.Assumes)
+        case 4 => Right(RelationKind.Supports)
+        case 5 => Right(RelationKind.Challenges)
+        case 6 => Right(RelationKind.Adopts)
+        case 7 => Right(RelationKind.Chooses)
+        case 8 => Right(RelationKind.Delegates)
+        case 9 => Right(RelationKind.Supersedes)
+        case 10 => Right(RelationKind.Withdraws)
+        case 11 => Right(RelationKind.ContributesTo)
+        case 12 => Right(RelationKind.DependsOn)
+        case 13 => Right(RelationKind.Requires)
+        case 14 => Right(RelationKind.Decomposes)
+        case 15 => Right(RelationKind.AssignedTo)
+        case 16 => Right(RelationKind.PlannedOutput)
+        case 17 => Right(RelationKind.Produced)
+        case 18 => Right(RelationKind.Answers)
+        case 19 => Right(RelationKind.Assesses)
+        case 20 => Right(RelationKind.UsesAssessment)
+        case _ => Left(new RuntimeException(s"Cannot decode {wire} to RelationKind: no matching value"))
+      }
+    }
+    
+    def indexElementsCount(ctx: BaboonCodecContext): Short = {
+      0
+    }
+  
+    def baboonDomainVersion: String = "0.1.0"
+    
+    def baboonDomainIdentifier: String = "ontology.api"
+    
+    def baboonTypeIdentifier: String = "ontology.api/:#RelationKind"
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonBinCodec[RelationKind]] = Lazy(RelationKind_UEBACodec)
+    override protected def LazyInstance: Lazy[BaboonBinCodec[RelationKind]] = cachedLazyInstance
+    override def instance: BaboonBinCodec[RelationKind] = LazyInstance.value
   }
 }

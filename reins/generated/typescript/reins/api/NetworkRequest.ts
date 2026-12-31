@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BaboonEncoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type NetworkRequest = NetworkRequest_Status | NetworkRequest_Connect | NetworkRequest_Disconnect
 
@@ -13,6 +13,9 @@ export const NetworkRequest = {
     BaboonAdtTypeIdentifier: 'reins.api/:#NetworkRequest',
     jsonCodec(): NetworkRequest_JsonCodec {
         return NetworkRequest_JsonCodec.instance
+    },
+    binCodec(): NetworkRequest_UEBACodec {
+        return NetworkRequest_UEBACodec.instance
     }
 } as const
 
@@ -75,6 +78,9 @@ export class NetworkRequest_Status implements BaboonAdtMemberMeta, BaboonGenerat
     public static jsonCodec(): NetworkRequest_Status_JsonCodec {
         return NetworkRequest_Status_JsonCodec.instance
     }
+    public static binCodec(): NetworkRequest_Status_UEBACodec {
+        return NetworkRequest_Status_UEBACodec.instance
+    }
 }
 
 export class NetworkRequest_Status_JsonCodec {
@@ -118,6 +124,58 @@ export class NetworkRequest_Status_JsonCodec {
     public static lazyInstance = new Lazy(() => new NetworkRequest_Status_JsonCodec())
     public static get instance(): NetworkRequest_Status_JsonCodec {
         return NetworkRequest_Status_JsonCodec.lazyInstance.value
+    }
+}
+
+export class NetworkRequest_Status_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: NetworkRequest_Status, writer: BaboonBinWriter): void {
+        if (this !== NetworkRequest_Status_UEBACodec.lazyInstance.value) {
+            NetworkRequest_Status_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): NetworkRequest_Status {
+        if (this !== NetworkRequest_Status_UEBACodec .lazyInstance.value) {
+            return NetworkRequest_Status_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        
+        return new NetworkRequest_Status(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return NetworkRequest_Status_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return NetworkRequest_Status_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#NetworkRequest]#Status'
+    public baboonTypeIdentifier() {
+        return NetworkRequest_Status_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#NetworkRequest'
+    public baboonAdtTypeIdentifier() {
+        return NetworkRequest_Status_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new NetworkRequest_Status_UEBACodec())
+    public static get instance(): NetworkRequest_Status_UEBACodec {
+        return NetworkRequest_Status_UEBACodec.lazyInstance.value
     }
 }
 
@@ -183,6 +241,9 @@ export class NetworkRequest_Connect implements BaboonAdtMemberMeta, BaboonGenera
     public static jsonCodec(): NetworkRequest_Connect_JsonCodec {
         return NetworkRequest_Connect_JsonCodec.instance
     }
+    public static binCodec(): NetworkRequest_Connect_UEBACodec {
+        return NetworkRequest_Connect_UEBACodec.instance
+    }
 }
 
 export class NetworkRequest_Connect_JsonCodec {
@@ -226,6 +287,69 @@ export class NetworkRequest_Connect_JsonCodec {
     public static lazyInstance = new Lazy(() => new NetworkRequest_Connect_JsonCodec())
     public static get instance(): NetworkRequest_Connect_JsonCodec {
         return NetworkRequest_Connect_JsonCodec.lazyInstance.value
+    }
+}
+
+export class NetworkRequest_Connect_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: NetworkRequest_Connect, writer: BaboonBinWriter): void {
+        if (this !== NetworkRequest_Connect_UEBACodec.lazyInstance.value) {
+            NetworkRequest_Connect_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            {
+                const before = buffer.position();
+                if (before > 2147483647) throw new BaboonEncoderFailure("UEBA index offset exceeds i32");
+            BinTools.writeI32(writer, before);
+                BinTools.writeString(buffer, value.authKey);
+                const after = buffer.position();
+                const length = after - before;
+                if (!(length >= 1)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                if (!(length <= 2147483647)) throw new BaboonEncoderFailure("Invalid UEBA field length: " + length);
+                BinTools.writeI32(writer, length);
+            }
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+            BinTools.writeString(writer, value.authKey);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): NetworkRequest_Connect {
+        if (this !== NetworkRequest_Connect_UEBACodec .lazyInstance.value) {
+            return NetworkRequest_Connect_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 1);
+        if (ctx.useIndices && indexCount !== 1) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        const authKey = BinTools.readString(reader);
+        return new NetworkRequest_Connect(
+            authKey,
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return NetworkRequest_Connect_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return NetworkRequest_Connect_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#NetworkRequest]#Connect'
+    public baboonTypeIdentifier() {
+        return NetworkRequest_Connect_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#NetworkRequest'
+    public baboonAdtTypeIdentifier() {
+        return NetworkRequest_Connect_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new NetworkRequest_Connect_UEBACodec())
+    public static get instance(): NetworkRequest_Connect_UEBACodec {
+        return NetworkRequest_Connect_UEBACodec.lazyInstance.value
     }
 }
 
@@ -288,6 +412,9 @@ export class NetworkRequest_Disconnect implements BaboonAdtMemberMeta, BaboonGen
     public static jsonCodec(): NetworkRequest_Disconnect_JsonCodec {
         return NetworkRequest_Disconnect_JsonCodec.instance
     }
+    public static binCodec(): NetworkRequest_Disconnect_UEBACodec {
+        return NetworkRequest_Disconnect_UEBACodec.instance
+    }
 }
 
 export class NetworkRequest_Disconnect_JsonCodec {
@@ -331,6 +458,58 @@ export class NetworkRequest_Disconnect_JsonCodec {
     public static lazyInstance = new Lazy(() => new NetworkRequest_Disconnect_JsonCodec())
     public static get instance(): NetworkRequest_Disconnect_JsonCodec {
         return NetworkRequest_Disconnect_JsonCodec.lazyInstance.value
+    }
+}
+
+export class NetworkRequest_Disconnect_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: NetworkRequest_Disconnect, writer: BaboonBinWriter): void {
+        if (this !== NetworkRequest_Disconnect_UEBACodec.lazyInstance.value) {
+            NetworkRequest_Disconnect_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (ctx.useIndices) {
+            BinTools.writeByte(writer, 0x01);
+            const buffer = new BaboonBinWriter();
+            
+            writer.writeAll(buffer.toBytes());
+        } else {
+            BinTools.writeByte(writer, 0x00)
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): NetworkRequest_Disconnect {
+        if (this !== NetworkRequest_Disconnect_UEBACodec .lazyInstance.value) {
+            return NetworkRequest_Disconnect_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const indexCount = BinTools.consumeIndex(reader, 0);
+        if (ctx.useIndices && indexCount !== 0) throw new BaboonDecoderFailure("Unexpected UEBA index count: " + indexCount);
+        
+        return new NetworkRequest_Disconnect(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return NetworkRequest_Disconnect_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return NetworkRequest_Disconnect_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#NetworkRequest]#Disconnect'
+    public baboonTypeIdentifier() {
+        return NetworkRequest_Disconnect_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#NetworkRequest'
+    public baboonAdtTypeIdentifier() {
+        return NetworkRequest_Disconnect_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new NetworkRequest_Disconnect_UEBACodec())
+    public static get instance(): NetworkRequest_Disconnect_UEBACodec {
+        return NetworkRequest_Disconnect_UEBACodec.lazyInstance.value
     }
 }
 
@@ -387,5 +566,66 @@ export class NetworkRequest_JsonCodec {
     public static lazyInstance = new Lazy(() => new NetworkRequest_JsonCodec())
     public static get instance(): NetworkRequest_JsonCodec {
         return NetworkRequest_JsonCodec.lazyInstance.value
+    }
+}
+
+export class NetworkRequest_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: NetworkRequest, writer: BaboonBinWriter): void {
+        if (this !== NetworkRequest_UEBACodec.lazyInstance.value) {
+            NetworkRequest_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        if (value instanceof NetworkRequest_Status) {
+                BinTools.writeByte(writer, 0);
+                NetworkRequest_Status_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof NetworkRequest_Connect) {
+                BinTools.writeByte(writer, 1);
+                NetworkRequest_Connect_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+            if (value instanceof NetworkRequest_Disconnect) {
+                BinTools.writeByte(writer, 2);
+                NetworkRequest_Disconnect_UEBACodec.instance.encode(ctx, value, writer);
+                return;
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): NetworkRequest {
+        if (this !== NetworkRequest_UEBACodec .lazyInstance.value) {
+            return NetworkRequest_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return NetworkRequest_Status_UEBACodec.instance.decode(ctx, reader)
+                case 1: return NetworkRequest_Connect_UEBACodec.instance.decode(ctx, reader)
+                case 2: return NetworkRequest_Disconnect_UEBACodec.instance.decode(ctx, reader)
+            default: throw new Error("Unknown ADT branch tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return NetworkRequest_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return NetworkRequest_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#NetworkRequest'
+    public baboonTypeIdentifier() {
+        return NetworkRequest_UEBACodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#NetworkRequest'
+    public baboonAdtTypeIdentifier() {
+        return NetworkRequest_UEBACodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new NetworkRequest_UEBACodec())
+    public static get instance(): NetworkRequest_UEBACodec {
+        return NetworkRequest_UEBACodec.lazyInstance.value
     }
 }

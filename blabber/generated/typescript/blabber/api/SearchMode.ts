@@ -1,4 +1,4 @@
-import {BaboonCodecContext, BaboonDecoderFailure, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonBinReader, BaboonBinWriter, BaboonCodecContext, BaboonDecoderFailure, BinTools, Lazy} from '../../BaboonSharedRuntime.js'
 
 export enum SearchMode {
     Lexical = "Lexical",
@@ -52,5 +52,52 @@ export class SearchMode_JsonCodec {
     public static lazyInstance = new Lazy(() => new SearchMode_JsonCodec())
     public static get instance(): SearchMode_JsonCodec {
         return SearchMode_JsonCodec.lazyInstance.value
+    }
+}
+
+export class SearchMode_UEBACodec {
+    public encode(ctx: BaboonCodecContext, value: SearchMode, writer: BaboonBinWriter): void {
+        if (this !== SearchMode_UEBACodec.lazyInstance.value) {
+            SearchMode_UEBACodec.lazyInstance.value.encode(ctx, value, writer); return;
+        }
+    
+        switch (value) {
+            case "Lexical": BinTools.writeByte(writer, 0); break;
+                case "Semantic": BinTools.writeByte(writer, 1); break;
+                case "Hybrid": BinTools.writeByte(writer, 2); break;
+            default: throw new Error("Unknown enum variant: " + value);
+        }
+    }
+    
+    public decode(ctx: BaboonCodecContext, reader: BaboonBinReader): SearchMode {
+        if (this !== SearchMode_UEBACodec .lazyInstance.value) {
+            return SearchMode_UEBACodec.lazyInstance.value.decode(ctx, reader)
+        }
+    
+        const tag = BinTools.readByte(reader);
+        switch (tag) {
+            case 0: return "Lexical" as SearchMode;
+                case 1: return "Semantic" as SearchMode;
+                case 2: return "Hybrid" as SearchMode;
+            default: throw new Error("Unknown enum variant tag: " + tag);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.2.0'
+    public baboonDomainVersion() {
+        return SearchMode_UEBACodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'blabber.api'
+    public baboonDomainIdentifier() {
+        return SearchMode_UEBACodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'blabber.api/:#SearchMode'
+    public baboonTypeIdentifier() {
+        return SearchMode_UEBACodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new SearchMode_UEBACodec())
+    public static get instance(): SearchMode_UEBACodec {
+        return SearchMode_UEBACodec.lazyInstance.value
     }
 }

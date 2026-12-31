@@ -21,6 +21,7 @@ let
   # Shared JVM inputs participate in consumer identities. Never include the full
   # repository: Manure/Haystack UIs, data and unrelated tooling are not inputs.
   shared = [ "shared/lossless-json/src/main" "shared/baboon-runtime/src/main"
+    "shared/account-wire/generated/scala" "shared/models-wire/generated/scala"
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
     "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main"
