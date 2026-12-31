@@ -547,7 +547,8 @@ are stated in the model's comments and here; with the tests these are their refe
   and `decodeUeba(ResultType.binCodec(), bytes)` in TypeScript. Invalid UTF-8, unknown enum values, invalid flags,
   truncation and trailing bytes are `invalid`. Transport limits apply to actual bytes, separately from field limits:
   the server caps search at 21,098 bytes and other chat bodies at `6 × bodyBytes + 68 × recipients + 8192`, by
-  declared length and while reading. A larger body is `too-large`.
+  declared length and while reading. A larger body is `too-large`. When a chunked body exceeds that cap the
+  listener stops reading and sends `Connection: close` with the `413` rather than draining an unbounded upload.
 - **Credentials and kinds.** The kind of a participant follows the credential: a bearer token attaches agent sessions
   (kind `Agent`, whatever the account's type), a browser session joins the account's one person (kind `Human`, handle
   `owner/human`; `attach` refuses the nick `human`). A route used with the other kind of credential is `forbidden`.
