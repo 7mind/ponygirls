@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import hashlib
 import http.client
 from http.cookies import SimpleCookie
@@ -21,12 +22,14 @@ from pathlib import Path
 import re
 import ssl
 import subprocess
+import sys
 import time
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID, uuid4
 
 from manure import current_protocol as cp
 from manure.client import ManureClient, read_token_file
+from ueba_fixture import UebaFixture
 
 API = "https://api.example.test"
 TOKEN_FILE = "/srv/manure-test/token.raw"
@@ -41,11 +44,16 @@ UNLOCK_RESOURCES = {CONTENT_SHELL_PREFIX + "ui/theme-init.js", CONTENT_SHELL_PRE
                     CONTENT_SHELL_PREFIX + "ui/components.css", CONTENT_SHELL_PREFIX + "chrome.js",
                     "/styles.css", "/unlock.js"}
 ZERO = UUID(int=0)
+MAX_REPLY = 8 * 1024 * 1024
+
+
+def structured(headers=None):
+    return {**(headers or {}), "Accept": cp.UEBA_MEDIA_TYPE, "Content-Type": cp.UEBA_MEDIA_TYPE}
 
 
 class GuestTransport:
     """Real guest TLS/HTTP, preserving authority; never a live host endpoint."""
-    def request(self, method, url, headers, data):
+    def request(self, method, url, headers, data, *, untyped_status=None):
         u = urlsplit(url)
         assert u.hostname in {"api.example.test", "strict.example.test", "127.0.0.1"} or re.fullmatch(r"[0-9a-f]{32}\.c\.example\.test", u.hostname or ""), "unexpected guest endpoint"
         assert u.scheme in {"http", "https"} and not u.username and not u.password, "invalid guest URL"
@@ -60,8 +68,11 @@ class GuestTransport:
         try:
             connection.request(method, (u.path or "/") + ("?" + u.query if u.query else ""), body=data, headers=selected)
             response = connection.getresponse()
-            body = response.read(8 * 1024 * 1024 + 1)
-            assert len(body) <= 8 * 1024 * 1024, "oversized fixture response"
+            body = response.read(MAX_REPLY + 1)
+            assert len(body) <= MAX_REPLY, "oversized fixture response"
+            # The proxy may reject an oversized body itself; media refusals have no body.
+            if headers.get("Accept") == cp.UEBA_MEDIA_TYPE and response.status != untyped_status:
+                assert response.headers.get_all("Content-Type") == [cp.UEBA_MEDIA_TYPE], f"non-UEBA response (HTTP {response.status})"
             return response.status, dict(response.getheaders()), body
         finally:
             connection.close()
@@ -71,14 +82,14 @@ def checked_reply(status, payload, request_id, expected, expected_status=200, er
     if status != expected_status:
         variant, code = "invalid-envelope", "none"
         try:
-            reply = cp.decode(cp.ServerEnvelope, cp.loads(payload)).result
+            reply = cp.decode_ueba(cp.ServerEnvelope, payload).result
             variant = type(reply).__name__
             if isinstance(reply, cp.Result_Error):
                 code = reply.failure.code.value
         except cp.ProtocolError:
             pass
         raise AssertionError(f"unexpected current HTTP status: expected={expected_status} actual={status} result={variant} error={code}")
-    result = cp.decode(cp.ServerEnvelope, cp.loads(payload))
+    result = cp.decode_ueba(cp.ServerEnvelope, payload)
     assert result.requestId == request_id or (pre_envelope and result.requestId == ZERO and isinstance(result.result, cp.Result_Error)), "uncorrelated current response"
     if error is not None:
         assert isinstance(result.result, cp.Result_Error) and result.result.failure.code is cp.ErrorCode(error), "wrong current error"
@@ -94,8 +105,8 @@ class Wire:
 
     def command(self, command, expected, *, bearer=False, headers=None, status=200, error=None, pre_envelope=False):
         request_id = uuid4()
-        body = cp.dumps(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
-        h = {"Content-Type": "application/json", **(headers or {})}
+        body = cp.encode_ueba(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
+        h = structured(headers)
         if bearer:
             h["Authorization"] = "Bearer " + read_token_file(TOKEN_FILE)
         code, response_headers, payload = self.transport.request("POST", self.base + "/api/current", h, body)
@@ -114,6 +125,18 @@ def version(args):
     print("CURRENT_VERSION_PROBE_OK")
 
 
+def refused_legacy():
+    # The version operation succeeds above. The old client gets no protocol reply, even for this harmless command.
+    legacy = cp.dumps(cp.ClientEnvelope(uuid4(), cp.API_VERSION, cp.Command_Version()))
+    for accept, expected in (("application/json", 406), (cp.UEBA_MEDIA_TYPE, 415)):
+        status, headers, body = GuestTransport().request("POST", API + "/api/current",
+            {"Content-Type": "application/json", "Accept": accept}, legacy, untyped_status=expected)
+        received = {k.lower(): v for k, v in headers.items()}
+        assert status == expected and not body and received.get("cache-control") == "no-store", "legacy wire admitted"
+        assert "set-cookie" not in received, "media refusal sets cookie"
+    print("CURRENT_LEGACY_MEDIA_REFUSED_OK")
+
+
 def cookie(headers, name, same_site):
     parsed = SimpleCookie({k.lower(): v for k, v in headers.items()}["set-cookie"])
     assert list(parsed) == [name], "wrong cookie names"
@@ -122,12 +145,13 @@ def cookie(headers, name, same_site):
     return name + "=" + value.value
 
 
-def account_login(login, password, headers, status, error=None):
-    """Browser password login of manure/docs/account-auth.md (a plain JSON protocol, not a Baboon envelope)."""
-    body = json.dumps({"login": login, "password": password}).encode()
-    code, response_headers, payload = GuestTransport().request("POST", ACCOUNT_LOGIN_URL, {"Content-Type": "application/json", **headers}, body)
+def account_login(account, login, password, headers, status, error=None):
+    """Browser password login uses the shared account contract, not the management envelope."""
+    route = "POST " + urlsplit(ACCOUNT_LOGIN_URL).path
+    body = account.encode("account", route, {"login": login, "password": password})
+    code, response_headers, payload = GuestTransport().request("POST", ACCOUNT_LOGIN_URL, structured(headers), body)
     assert code == status, f"unexpected account login status: expected={status} actual={code}"
-    result = json.loads(payload)
+    result = account.decode("account", f"{route} {code}", payload)
     if error is not None:
         assert set(result) == {"error"} and result["error"]["code"] == error, "wrong account login error"
         assert "set-cookie" not in {k.lower() for k in response_headers}, "rejected login sets cookie"
@@ -147,14 +171,15 @@ def auth_probe():
                                     (cp.Command_Login(human_token), {}, 403, "Forbidden")):
         _, rejected = wire.command(command, cp.Result_Identity, headers=h, status=status, error=error)
         assert "set-cookie" not in {k.lower(): v for k, v in rejected.items()}, "rejected login sets cookie"
-    result, headers = account_login(HUMAN_LOGIN, password, {"Origin": API}, 200)
-    assert result["user"]["id"] == "w-human" and result["user"]["login"] == HUMAN_LOGIN, "wrong account login user"
-    session = cookie(headers, "__Host-manure", "Strict")
-    result, _ = wire.command(cp.Command_Whoami(), cp.Result_Identity, headers={"Cookie": session})
-    assert (result.principal.userId, result.principal.principalType) == ("w-human", cp.PrincipalType.Human), "session is not the human"
-    assert result.principal.tokenId != "default", "browser session carries the configured token identity"
-    account_login(HUMAN_LOGIN, human_token, {"Origin": API}, 401, "unauthorized")
-    account_login(HUMAN_LOGIN, password, {}, 403, "forbidden")
+    with closing(UebaFixture()) as account:
+        result, headers = account_login(account, HUMAN_LOGIN, password, {"Origin": API}, 200)
+        assert result["user"]["id"] == "w-human" and result["user"]["login"] == HUMAN_LOGIN, "wrong account login user"
+        session = cookie(headers, "__Host-manure", "Strict")
+        result, _ = wire.command(cp.Command_Whoami(), cp.Result_Identity, headers={"Cookie": session})
+        assert (result.principal.userId, result.principal.principalType) == ("w-human", cp.PrincipalType.Human), "session is not the human"
+        assert result.principal.tokenId != "default", "browser session carries the configured token identity"
+        account_login(account, HUMAN_LOGIN, human_token, {"Origin": API}, 401, "unauthorized")
+        account_login(account, HUMAN_LOGIN, password, {}, 403, "forbidden")
     print("CURRENT_LOGIN_COOKIE_ORIGIN_OK")
 
 
@@ -184,8 +209,8 @@ def handoff():
     published = c.publish(aid)
     grant = c.create_grant(aid)
     request_id = uuid4()
-    control = cp.dumps(cp.ContentEnvelope(request_id, cp.API_VERSION, cp.ContentCommand_RedeemGrant(grant["grant"])))
-    status, headers, body = GuestTransport().request("POST", published["content_url"] + "/__manure/current", {"Content-Type": "application/json", "Origin": API}, control)
+    control = cp.encode_ueba(cp.ContentEnvelope(request_id, cp.API_VERSION, cp.ContentCommand_RedeemGrant(grant["grant"])))
+    status, headers, body = GuestTransport().request("POST", published["content_url"] + "/__manure/current", structured({"Origin": API}), control)
     checked_reply(status, body, request_id, cp.Result_Ok)
     content_cookie = cookie(headers, "__Host-mgrant", "Lax")
     status, _, payload = GuestTransport().request("GET", published["content_url"] + "/index.html", {"Cookie": content_cookie}, None)
@@ -198,9 +223,10 @@ def body_bounds():
         request_id = uuid4()
         files = [cp.ManifestEntry_File("f%06d" % i + "x" * 790, 1, hashlib.sha256(b"").hexdigest()) for i in range(count)]
         command = cp.Command_InitUpload("body-bound", cp.ArtifactKind.Directory, cp.Visibility.Internal, None, files, [], None, None)
-        payload = cp.dumps(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
+        payload = cp.encode_ueba(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
         assert (1048576 < len(payload) < 4194304) if count == 2000 else len(payload) > 4194304, "body-bound fixture ineffective"
-        code, _, raw = GuestTransport().request("POST", API + "/api/current", {"Content-Type": "application/json", "Authorization": "Bearer " + read_token_file(TOKEN_FILE)}, payload)
+        code, _, raw = GuestTransport().request("POST", API + "/api/current",
+            structured({"Authorization": "Bearer " + read_token_file(TOKEN_FILE)}), payload, untyped_status=413)
         assert code == expected, "proxy current command body bound"
         if expected == 200:
             checked_reply(code, raw, request_id, cp.Result_UploadInitialized)
@@ -344,6 +370,26 @@ def check_resume(status_path, log_path, start_byte):
     print("CURRENT_EXACT_MISSING_OFFSETS_ONLY_OK")
 
 
+def check_cache(directory):
+    # The token and digest are never passed to the privacy checker in argv. Redact even a failing canary.
+    from manure_guardlib import GuardFailed, check_canaries_absent
+    token = read_token_file(TOKEN_FILE)
+    records = list(Path(directory).glob("*.json"))
+    assert len(records) == 1, "upload cache record missing/ambiguous"
+    try:
+        check_canaries_absent(records[0].read_text(), [token, hashlib.sha256(token.encode()).hexdigest()])
+    except GuardFailed:
+        raise AssertionError("credential in upload cache") from None
+    print("CURRENT_CACHE_PRIVACY_OK")
+
+
+def frame(path):
+    with open(path, "rb") as handle:
+        data = handle.read(MAX_REPLY + 1)
+    assert len(data) <= MAX_REPLY, "oversized fixture frame"
+    return data
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
@@ -354,7 +400,7 @@ def main():
     probe.add_argument("--xfh")
     probe.add_argument("--expect-status", type=int, default=200)
     probe.add_argument("--expect-error", choices=[e.value for e in cp.ErrorCode])
-    for name in ("ready", "auth", "handoff", "body-bounds", "installed", "version-payload"):
+    for name in ("ready", "auth", "handoff", "body-bounds", "installed", "version-payload", "refused-legacy"):
         sub.add_parser(name)
     for name in ("check-version", "check-notfound"):
         item = sub.add_parser(name)
@@ -365,6 +411,8 @@ def main():
     item.add_argument("--output", required=True)
     item = sub.add_parser("snapshot-status")
     item.add_argument("--output", required=True)
+    item = sub.add_parser("check-cache")
+    item.add_argument("--directory", required=True)
     item = sub.add_parser("check-resume")
     item.add_argument("--status", required=True)
     item.add_argument("--log", required=True)
@@ -376,13 +424,15 @@ def main():
     elif args.action == "handoff": handoff()
     elif args.action == "body-bounds": body_bounds()
     elif args.action == "installed": installed_shells()
-    elif args.action == "version-payload": print(cp.dumps(cp.ClientEnvelope(uuid4(), cp.API_VERSION, cp.Command_Version())).decode("ascii"))
+    elif args.action == "refused-legacy": refused_legacy()
+    elif args.action == "version-payload": sys.stdout.buffer.write(cp.encode_ueba(cp.ClientEnvelope(uuid4(), cp.API_VERSION, cp.Command_Version())))
     elif args.action == "check-version":
-        request = cp.decode(cp.ClientEnvelope, cp.loads(Path(args.request).read_bytes()))
-        reply = checked_reply(200, Path(args.file).read_bytes(), request.requestId, cp.Result_Version)
+        request = cp.decode_ueba(cp.ClientEnvelope, frame(args.request))
+        reply = checked_reply(200, frame(args.file), request.requestId, cp.Result_Version)
         assert reply.versions.current == cp.API_VERSION and reply.versions.supported == [cp.API_VERSION]
     elif args.action == "check-notfound":
-        checked_reply(int(Path(args.status_file).read_text()), Path(args.file).read_bytes(), ZERO, cp.Result_Error, 404, "NotFound")
+        checked_reply(int(Path(args.status_file).read_text()), frame(args.file), ZERO, cp.Result_Error, 404, "NotFound")
+    elif args.action == "check-cache": check_cache(args.directory)
     elif args.action == "interrupt-upload": interrupt_upload(args.source, args.output)
     elif args.action == "snapshot-status": snapshot_status(args.output)
     elif args.action == "check-resume": check_resume(args.status, args.log, args.start_byte)
