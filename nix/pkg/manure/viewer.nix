@@ -6,6 +6,11 @@ buildNpmPackage {
     src = ../../../manure/web/viewer;
     filter = path: type: lib.cleanSourceFilter path type && !(builtins.elem (baseNameOf path) [ "node_modules" "dist" "test-results" ]);
   };
+  postUnpack = ''
+    mkdir -p dashboard
+    cp -r ${../../../manure/web/dashboard/current} dashboard/current
+    cp ${../../../manure/web/dashboard/common.js} dashboard/common.js
+  '';
   nodejs = nodejs_24;
   npmDepsHash = "sha256-vWW6Rp7+85OPGjfX2MMVV1tcd14LX4GOgVPeQjFg11M=";
   npmFlags = [ "--ignore-scripts" ];

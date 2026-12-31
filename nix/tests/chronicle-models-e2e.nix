@@ -13,7 +13,8 @@ in buildNpmPackage {
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [ ../../chronicle/web/package.json ../../chronicle/web/package-lock.json
-      ../../chronicle/scripts/models-e2e.mjs ../../shared/models-web/tests/e2e/view.mjs ];
+      ../../chronicle/scripts/models-e2e.mjs ../../shared/models-web/tests/e2e/view.mjs
+      ../../shared/account-web/account-ueba.js ../../shared/models-web/models-ueba.js ];
   };
   nodejs = nodejs_24;
   npmRoot = "chronicle/web";

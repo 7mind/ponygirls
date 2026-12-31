@@ -12,11 +12,11 @@ const REPOSITORY_DIR = resolve(PACKAGE_DIR, '../..');
 const DEV_DIR = join(PACKAGE_DIR, 'dev');
 const UI_DIR = join(REPOSITORY_DIR, 'shared/ui-web');
 const ACCOUNT_DIR = join(REPOSITORY_DIR, 'shared/account-web');
-const PACKAGE_FILES = ['models.js', 'models-client.js', 'models.css'];
+const PACKAGE_FILES = ['models.js', 'models-client.js', 'models-ueba.js', 'models.css'];
 // The account module is on the harness's page as it is on a host's; its own harness's fake answers its requests.
-const ACCOUNT_FILES = ['account.js', 'account-client.js', 'account.css'];
+const ACCOUNT_FILES = ['account.js', 'account-client.js', 'account-ueba.js', 'account.css'];
 /**
- * The example answers of the plane, which the fake serves by name: the exact JSON the plane answers, proved against
+ * The example answers of the plane, which the fake encodes by name: the exact local projection, proved against
  * the plane by its own contract suite. The file exists once, with the plane (README, "Development harness").
  */
 export const EXAMPLES_FILE = join(REPOSITORY_DIR, 'shared/model-http/src/test/resources/models-answer-examples.json');

@@ -1,0 +1,132 @@
+model ponygirls.models.api
+version "1.0.0"
+
+// GET /api/models/v1. Times retain the plane's UTC precision, including fractional seconds.
+root data Summary {
+  version: i32
+  at: str
+  embedding: opt[Embedding]
+  annotation: opt[Annotation]
+  index: opt[IndexReading]
+}
+
+data Embedding {
+  manifest: Manifest
+  source: str
+  identity: Identity
+  rebuilding: opt[bit]
+  adopted: opt[Adoption]
+  earlier: lst[Earlier]
+  earlierTruncated: opt[bit]
+}
+
+adt Identity {
+  data Declared {}
+  data Verified { at: str }
+  data Unverified { since: str }
+  data Changed { since: str reported: Manifest }
+}
+
+data Manifest {
+  id: str
+  model: str
+  revision: str
+  dimensions: i32
+  normalization: str
+  queryPrefix: str
+  documentPrefix: str
+  details: opt[Details]
+}
+
+data Details {
+  name: str
+  weights: str
+  runtime: str
+  dtype: str
+  pooling: str
+  maxInputTokens: i32
+  nativeDimensions: i32
+  matryoshka: lst[i32]
+}
+
+data Adoption { id: str source: str at: str }
+data Earlier { manifest: Manifest source: str from: str until: str embedded: opt[i64] at: opt[str] }
+data Annotation { model: str revision: str policy: str profileIdentity: opt[str] }
+data IndexReading { minute: str sources: i64 embedded: i64 pending: i64 failed: i64 }
+
+// GET /api/models/v1/history/{1h,24h,7d,30d}. A missing sample is not a recorded zero.
+root data History {
+  version: i32
+  range: str
+  from: str
+  until: str
+  stepSeconds: i32
+  covered: lst[i32]
+  calls: lst[Calls]
+  index: IndexSeries
+  marks: lst[Mark]
+}
+
+data Mark { at: str id: str }
+data IndexSeries {
+  sources: lst[opt[i64]]
+  embedded: lst[opt[i64]]
+  pending: lst[opt[i64]]
+  pendingMax: lst[opt[i64]]
+  failed: lst[opt[i64]]
+}
+
+// Counters depend on the role. Only individual purposes, not role totals, have an in-flight maximum.
+data Calls {
+  role: str
+  purpose: str
+  completed: lst[opt[i64]]
+  cancelled: lst[opt[i64]]
+  failed: map[str, lst[opt[i64]]]
+  texts: opt[lst[opt[i64]]]
+  bytes: opt[lst[opt[i64]]]
+  inputTokens: opt[lst[opt[i64]]]
+  outputTokens: opt[lst[opt[i64]]]
+  usageCalls: opt[lst[opt[i64]]]
+  inFlightMax: opt[lst[opt[i64]]]
+  waitTime: DurationSeries
+  request: DurationSeries
+  total: DurationSeries
+  range: Totals
+}
+
+data DurationSeries {
+  count: lst[opt[i64]]
+  p50: lst[opt[i64]]
+  p95: lst[opt[i64]]
+  p99: lst[opt[i64]]
+}
+
+data Totals {
+  completed: i64
+  cancelled: i64
+  failed: map[str, i64]
+  texts: opt[i64]
+  bytes: opt[i64]
+  inputTokens: opt[i64]
+  outputTokens: opt[i64]
+  usageCalls: opt[i64]
+  inFlightMax: opt[i64]
+  waitTime: DurationStats
+  request: DurationStats
+  total: DurationStats
+  busiest: opt[Busiest]
+}
+
+data DurationStats { count: i64 p50: opt[i64] p95: opt[i64] p99: opt[i64] }
+data Busiest { calls: i64 from: str seconds: i32 }
+
+// 4xx/5xx: the service that admitted the request owns the refusal, including authorization failures.
+root adt Failure {
+  data Chronicle { code: str message: str }
+  data Blabber { code: str message: str reason: opt[str] }
+  data Haystack { code: str message: str spans: lst[Span] currentRevision: opt[i32] }
+  data Manure { requestId: uid failure: ManagementFailure }
+}
+data Span { message: str start: i32 end: i32 }
+data ManagementFailure { code: str message: str retryAfterSeconds: opt[i32] }

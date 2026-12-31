@@ -477,7 +477,7 @@ try {
 
   await run('a refusal ends the automatic refresh of its resource; a reader\'s own act asks once more, and when that meets the same refusal no timer asks again', async ({ page, open }) => {
     await page.clock.install({ time: START });
-    for (const [scenario, kind, refusal] of [['state-history-unauthorized', 'history-unauthorized', { status: 403 }], ['state-history-version', 'history-version', { text: '{"version":2}' }]]) {
+    for (const [scenario, kind, refusal] of [['state-history-unauthorized', 'history-unauthorized', { status: 403 }], ['state-history-version', 'history-version', { answer: { ...examples['history/24h'], version: 2 } }]]) {
       await open(scenario, AS_DRAWN);
       await answer(page, 'history/24h', refusal);
       await answer(page, 'history/7d', { answer: examples['history/7d'] });
@@ -1119,7 +1119,13 @@ try {
       outlet.setAttribute('data-models-outlet', 'embedded');
       inner.body.append(outlet);
       const calls = [];
-      const fetch = async input => { calls.push(String(input)); return String(input) === '/api/models/v1' ? new Response(JSON.stringify(summary), { status: 200 }) : new Response('{}', { status: 503 }); };
+      const { UEBA_MEDIA_TYPE, encodeModelsResponse } = await import('/models-ueba.js');
+      const fetch = async input => {
+        const path = String(input), status = path === '/api/models/v1' ? 200 : 503;
+        calls.push(path);
+        const value = status === 200 ? summary : { code: 'unavailable', message: 'outage' };
+        return new Response(encodeModelsResponse(path, status, value), { status, headers: { 'Content-Type': UEBA_MEDIA_TYPE } });
+      };
       window.__second = { handle: installModelsUI({ document: inner, window: frame.contentWindow, fetch }), calls, inner, outlet };
     }, examples['summary/declared']);
     await page.waitForFunction(() => window.__second.outlet.querySelector('[data-notice="history-unavailable"]') !== null);

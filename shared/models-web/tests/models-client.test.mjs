@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { MAX_MODELS_BYTES, UEBA_MEDIA_TYPE, encodeModelsResponse, decodeModelsResponse } from '../models-ueba.js';
 import {
   CHART_MIN_WIDTH, FAILURE_KINDS, HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, ModelsApiError, ModelsResponseError, ModelsVersionError, RANGES, RANGE_SHAPES,
   SUMMARY_REFRESH_MS, barWidth, classifyFailure, createModelsClient, createRefresher, describeHistory, describeSummary, entryOf, formatAge, formatCount, formatDay, formatMillis,
@@ -18,7 +19,9 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const edited = (value, edit) => { const copy = clone(value); edit(copy); return copy; };
 const at = iso => Date.parse(iso);
 
-const reply = (status, body) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+const ROOT = '/api/models/v1';
+const binary = (status, bytes) => new Response(bytes, { status, headers: { 'Content-Type': UEBA_MEDIA_TYPE } });
+const reply = (status, body) => binary(status, encodeModelsResponse(body.range ? `${ROOT}/history/${body.range}` : ROOT, status, body));
 // A fake fetch answering from a queue; every request is recorded.
 function fakeFetch(...responses) {
   const calls = [];
@@ -39,14 +42,14 @@ const fact = (card, label) => { const found = card.facts.flat().find(item => ite
 // ---------------------------------------------------------------------------------------------
 // Reading
 
-test('each resource is one GET of its path, as the dashboard\'s session and with nothing of the module\'s own', async () => {
+test('each resource is one GET of its path, as the dashboard\'s session and accepting only UEBA', async () => {
   const { fetch, calls } = fakeFetch(reply(200, CHRONICLE.summary), reply(200, MANURE.history['7d']));
   const reads = client(fetch);
   assert.deepEqual(await reads.summary(never()), CHRONICLE.summary);
   assert.deepEqual(await reads.history('7d', never()), MANURE.history['7d']);
   assert.deepEqual(calls.map(call => call.url), ['/api/models/v1', '/api/models/v1/history/7d']);
   for (const { options } of calls) {
-    assert.deepEqual({ method: options.method, credentials: options.credentials, cache: options.cache, redirect: options.redirect, headers: options.headers }, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' } });
+    assert.deepEqual({ method: options.method, credentials: options.credentials, cache: options.cache, redirect: options.redirect, headers: options.headers }, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: UEBA_MEDIA_TYPE } });
     assert.equal(options.body, undefined);
     assert.ok(options.signal instanceof AbortSignal);
   }
@@ -59,20 +62,72 @@ test('a range that is none of the four is refused before any request', () => {
 });
 test('a status that is no answer is an error of its own, and the view is told what kind', async () => {
   for (const [status, kind] of [[401, 'unauthorized'], [403, 'unauthorized'], [503, 'unavailable'], [500, 'failed'], [404, 'failed']]) {
-    const { fetch } = fakeFetch(reply(status, { error: { code: 'refused' } }));
+    const { fetch } = fakeFetch(reply(status, { code: 'refused', message: `error ${status}` }));
     const cause = await client(fetch).summary(never()).then(() => null, failure => failure);
     assert.ok(cause instanceof ModelsApiError, `status ${status}`);
     assert.equal(cause.status, status);
     assert.equal(classifyFailure(cause), kind);
   }
 });
-test('a body that is no JSON, a missing member and a failure name outside the eleven are refused, none is rendered', async () => {
+test('a proxy or old server cannot supply a summary, end the session or mark the store unavailable', async () => {
+  const bytes = encodeModelsResponse(ROOT, 200, CHRONICLE.summary);
+  const legacy = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  for (const response of [legacy(200, CHRONICLE.summary), legacy(401, { code: 'refused' }), legacy(503, {}),
+    binary(200, JSON.stringify(CHRONICLE.summary)), binary(403, 'not a refusal'), binary(200, bytes.slice(0, -1)),
+    binary(200, new Uint8Array([...bytes, 0])), new Response(bytes), new Response(bytes, { headers: { 'Content-Type': `${UEBA_MEDIA_TYPE}; charset=utf-8` } })]) {
+    const cause = await client(fakeFetch(response).fetch).summary(never()).then(() => null, failure => failure);
+    assert.ok(cause instanceof ModelsResponseError); assert.equal(cause.reason, 'no UEBA'); assert.equal(classifyFailure(cause), 'failed');
+  }
+});
+test('oversize replies are cancelled before decoding, whether or not a length is advertised', async () => {
+  for (const length of [undefined, MAX_MODELS_BYTES + 1]) {
+    let cancelled = false;
+    const stream = new ReadableStream({ start(controller) {
+      controller.enqueue(encodeModelsResponse(ROOT, 200, CHRONICLE.summary));
+      controller.enqueue(new Uint8Array(MAX_MODELS_BYTES));
+    }, cancel() { cancelled = true; } });
+    const response = binary(200, stream);
+    if (length !== undefined) response.headers.set('Content-Length', String(length));
+    await assert.rejects(client(fakeFetch(response).fetch).summary(never()), error => error instanceof ModelsResponseError && error.reason === 'too large');
+    assert.ok(cancelled);
+  }
+});
+test('the wire keeps all four services’ refusals distinct and includes nullable service fields', () => {
+  const body = { code: 'not-found', message: 'not found' };
+  for (const value of [body, { ...body, reason: null }, { ...body, reason: 'session' }, { ...body, spans: [], currentRevision: null },
+    { ...body, spans: [{ message: '要求', start: 5, end: 9 }], currentRevision: 17 },
+    { requestId: '00000000-0000-0000-0000-000000000000', result: { Error: { failure: { code: 'NotFound', message: 'not-found', retryAfterSeconds: null } } } },
+    { requestId: '12345678-4321-8765-abcd-ef1212345678', result: { Error: { failure: { code: 'Unavailable', message: 'unavailable', retryAfterSeconds: 7 } } } }]) {
+    const path = `${ROOT}/unknown`, bytes = encodeModelsResponse(path, 404, value);
+    assert.deepEqual(decodeModelsResponse(path, 404, bytes), value);
+    assert.throws(() => decodeModelsResponse(ROOT, 200, bytes));
+    assert.throws(() => decodeModelsResponse('/api/account/v1', 404, bytes));
+    assert.throws(() => decodeModelsResponse(path, 404, bytes.slice(0, -1)));
+  }
+});
+test('every example published by the plane is readable, including absent members and empty series', async () => {
+  const examples = JSON.parse(readFileSync(new URL('../../model-http/src/test/resources/models-answer-examples.json', import.meta.url), 'utf8'));
+  assert.ok(Object.keys(examples).length > 0);
+  for (const [name, value] of Object.entries(examples)) {
+    const reads = client(fakeFetch(reply(200, value)).fetch);
+    assert.deepEqual(await (value.range ? reads.history(value.range, never()) : reads.summary(never())), value, name);
+  }
+  const summary = edited(CHRONICLE.summary, value => { value.annotation.profileIdentity = '000012'; value.embedding.manifest.revision = '001905'; });
+  assert.deepEqual(await client(fakeFetch(reply(200, summary)).fetch).summary(never()), summary);
+  const bytes = encodeModelsResponse(ROOT, 200, summary);
+  for (const path of [`${ROOT}/`, `${ROOT}/history/2h`, `${ROOT}/history/1h/`, `${ROOT}?key=value`]) {
+    assert.throws(() => decodeModelsResponse(path, 200, bytes));
+    assert.throws(() => encodeModelsResponse(path, 200, summary));
+  }
+});
+test('a missing member, a malformed member and a failure name outside the eleven are refused, none is rendered', async () => {
   const refused = async (body, read) => { const { fetch } = fakeFetch(reply(200, body)); return read(client(fetch)).then(() => null, failure => failure); };
-  const noJson = await refused('no answer of the plane', reads => reads.summary(never()));
-  assert.ok(noJson instanceof ModelsResponseError); assert.equal(noJson.reason, 'no JSON'); assert.equal(classifyFailure(noJson), 'failed');
-  const noAt = await refused(edited(CHRONICLE.summary, value => { delete value.at; }), reads => reads.summary(never()));
+  // Required fields cannot be omitted from UEBA. Empty values can still reach the view's domain checks.
+  assert.throws(() => reply(200, edited(CHRONICLE.summary, value => { delete value.at; })));
+  assert.throws(() => reply(200, edited(CHRONICLE.summary, value => { delete value.embedding.manifest.model; })));
+  const noAt = await refused(edited(CHRONICLE.summary, value => { value.at = ''; }), reads => reads.summary(never()));
   assert.ok(noAt instanceof ModelsResponseError); assert.equal(noAt.reason, 'at');
-  const noModel = await refused(edited(CHRONICLE.summary, value => { delete value.embedding.manifest.model; }), reads => reads.summary(never()));
+  const noModel = await refused(edited(CHRONICLE.summary, value => { value.embedding.manifest.model = ''; }), reads => reads.summary(never()));
   assert.equal(noModel.reason, 'embedding.manifest.model');
   const declaredButVerified = await refused(edited(MANURE.summary, value => { value.embedding.identity = { state: 'verified', at: value.at }; }), reads => reads.summary(never()));
   assert.equal(declaredButVerified.reason, 'embedding.identity.state for this source');
@@ -103,7 +158,9 @@ test('a history is of its range exactly: the range\'s step, its number of points
   assert.equal(await reasonOf({ ...hour, stepSeconds: 1, until: instant(from + 60_000) }), 'stepSeconds');
   // One point over three centuries, in a step of whole minutes.
   const centuries = Date.parse('2326-12-05T13:00:00Z') - from;
-  assert.equal(await reasonOf({ ...resized(hour, 1), stepSeconds: centuries / 1000, until: instant(from + centuries) }), 'stepSeconds');
+  assert.throws(() => reply(200, { ...resized(hour, 1), stepSeconds: centuries / 1000, until: instant(from + centuries) }));
+  const longest = 2 ** 31 - 1;
+  assert.equal(await reasonOf({ ...resized(hour, 1), stepSeconds: longest, until: instant(from + longest * 1000) }), 'stepSeconds');
   // The hour's step with one point too many, and its span.
   assert.equal(await reasonOf({ ...resized(hour, 61), until: instant(from + 61 * 60_000) }), 'covered');
   assert.equal(await reasonOf({ ...resized(hour, 59), until: instant(from + 59 * 60_000) }), 'covered');
@@ -116,7 +173,7 @@ test('a history is of its range exactly: the range\'s step, its number of points
   }
 });
 test('an answer of another version is told apart from a broken one, whatever else it holds', async () => {
-  for (const body of [{ version: 2 }, { ...CHRONICLE.summary, version: 2 }]) {
+  for (const body of [{ version: 2, at: '', embedding: null, index: null }, { ...CHRONICLE.summary, version: 2 }]) {
     const { fetch } = fakeFetch(reply(200, body));
     const cause = await client(fetch).summary(never()).then(() => null, failure => failure);
     assert.ok(cause instanceof ModelsVersionError);
@@ -512,14 +569,17 @@ test('token figures are decided by the token members, never by the completed cal
 test('a count is a whole number of zero or more as a browser reads it: a sum beyond 2^53 is read and drawn; a fraction and a negative number are refused', async () => {
   const read = async edit => { const { fetch } = fakeFetch(reply(200, edited(ANNOTATION.history['24h'], edit))); return client(fetch).history('24h', never()).then(answer => answer, failure => failure); };
   const allOf = value => value.calls.find(item => item.role === 'annotation' && item.purpose === 'all');
-  for (const sum of [2 ** 53, 9e18]) {
+  for (const sum of [2n ** 53n, 9007199254740993n, 9000000000000000000n]) {
     const answer = await read(value => { allOf(value).range.inputTokens = sum; allOf(value).inputTokens[10] = sum; });
     assert.equal(answer.version, 1, `a sum of ${sum} is read`);
+    assert.equal(allOf(answer).range.inputTokens, Number(sum));
+    assert.equal(allOf(answer).inputTokens[10], Number(sum));
     const described = describeHistory(answer, OF_ANNOTATION, 'chronicle');
     assert.equal(described.tiles[1].unit, 'M');
     assert.equal(layoutChart(chartOf(described, 'throughput'), WIDTH).areas.length, 1);
   }
-  assert.equal((await read(value => { allOf(value).range.inputTokens = 1.5; })).reason, 'calls[5].range.inputTokens');
+  // Fractions cannot be represented, and a JS number which has already lost precision must not be sent.
+  for (const invalid of [1.5, 2 ** 53]) await assert.rejects(read(value => { allOf(value).range.inputTokens = invalid; }));
   assert.equal((await read(value => { allOf(value).inputTokens[10] = -1; })).reason, 'calls[5].inputTokens');
 });
 test('a number of a point is null exactly in a gap: a null in a recorded point and a number in a gap are refused, so that nothing formats a null of a recorded point', async () => {
@@ -540,9 +600,12 @@ test('a number of a point is null exactly in a gap: a null in a recorded point a
 });
 test('a count is at most 2^63, the largest a server\'s number holds: beyond it the answer is refused, and no sum of two counts overflows', async () => {
   const read = async edit => { const { fetch } = fakeFetch(reply(200, edited(ANNOTATION.history['24h'], edit))); return client(fetch).history('24h', never()).then(() => null, failure => failure.reason); };
-  assert.equal(await read(value => { value.calls[5].range.inputTokens = 2 ** 63; value.calls[5].range.outputTokens = 2 ** 63; }), null);
-  assert.equal(await read(value => { value.calls[5].range.inputTokens = 1e308; }), 'calls[5].range.inputTokens');
-  assert.equal(await read(value => { value.calls[5].outputTokens[10] = 2 ** 64; }), 'calls[5].outputTokens');
+  // The maximum signed i64 rounds to 2^63 only in the browser's presentation, never on the wire.
+  const largest = 2n ** 63n - 1n;
+  assert.equal(await read(value => { value.calls[5].range.inputTokens = largest; value.calls[5].range.outputTokens = largest; }), null);
+  await assert.rejects(read(value => { value.calls[5].range.inputTokens = 1e308; }));
+  await assert.rejects(read(value => { value.calls[5].outputTokens[10] = 2 ** 64; }));
+  await assert.rejects(read(value => { value.calls[5].range.inputTokens = largest + 1n; }));
   assert.equal(Number.isFinite(2 ** 63 + 2 ** 63), true);
 });
 test('an annotation entry with calls in flight only, and a point with tokens and no reporting call', () => {

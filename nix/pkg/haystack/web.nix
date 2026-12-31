@@ -2,11 +2,11 @@
 let
   accountWeb = lib.fileset.toSource {
     root = ../../../shared/account-web;
-    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
+    fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account-ueba.js ../../../shared/account-web/account.css ];
   };
   modelsWeb = lib.fileset.toSource {
     root = ../../../shared/models-web;
-    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models-ueba.js ../../../shared/models-web/models.css ];
   };
   uiWeb = callPackage ../ui-web.nix { };
 in buildNpmPackage {
@@ -30,7 +30,7 @@ in buildNpmPackage {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    UI_WEB_ROOT=${uiWeb} npm test -w web
+    ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm test -w web
     runHook postCheck
   '';
   installPhase = ''

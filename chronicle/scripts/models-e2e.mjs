@@ -27,6 +27,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { modelsViewFlow } from '../../shared/models-web/tests/e2e/view.mjs';
+import { encodeAccountRequest, decodeAccountResponse, UEBA_MEDIA_TYPE } from '../../shared/account-web/account-ueba.js';
+import { decodeModelsResponse } from '../../shared/models-web/models-ueba.js';
 
 // What the fixture wrapper (nix/tests/with-owned-postgres.py) leaves of its ownership: the marker in its fixture root, and
 // a database on a port of this host.
@@ -163,7 +165,7 @@ async function startServer(executable, webRoot, configFile, base, logFile) {
   const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) break;
-    try { if ((await fetch(`${base}/api/versions`, { signal: AbortSignal.timeout(1000) })).ok) return child; } catch {}
+    try { if ((await fetch(`${base}/api/versions`, { headers: { Accept: UEBA_MEDIA_TYPE }, signal: AbortSignal.timeout(1000) })).ok) return child; } catch {}
     await new Promise(resolve => setTimeout(resolve, POLL_MS));
   }
   await stopServer(child); await log;
@@ -199,21 +201,28 @@ async function startEmbeddingStub() {
 
 /**
  * One request with exactly the given headers (and the `Host` of the address): no cookie jar, and no header that a
- * browser or a client library adds. `body`: null, or a value sent as JSON with its two headers.
+ * browser or a client library adds. Only the MCP peer speaks JSON-RPC.
  */
 function send(base, method, pathname, headers, body) {
-  const text = body === null ? null : JSON.stringify(body);
-  const all = text === null ? headers : { ...headers, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) };
+  const mcp = pathname === '/mcp';
+  const data = body === null ? null : mcp ? Buffer.from(JSON.stringify(body)) : encodeAccountRequest(method, pathname, body);
+  const all = mcp ? { ...headers } : { ...headers, Accept: UEBA_MEDIA_TYPE };
+  if (data !== null) Object.assign(all, { 'Content-Type': mcp ? 'application/json' : UEBA_MEDIA_TYPE, 'Content-Length': data.byteLength });
   return new Promise((resolve, reject) => {
     const sent = http.request(`${base}${pathname}`, { method, headers: all, agent: false, timeout: REQUEST_TIMEOUT_MS }, response => {
       const chunks = [];
       response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, bytes: Buffer.concat(chunks) }));
       response.on('error', reject);
     });
     sent.on('timeout', () => sent.destroy(new Error(`${method} ${pathname}: no answer within ${REQUEST_TIMEOUT_MS} ms`)));
     sent.on('error', reject);
-    if (text === null) sent.end(); else sent.end(text);
+    sent.end(data);
+  }).then(({ status, headers, bytes }) => {
+    if (!mcp) assert.equal(headers['content-type'], UEBA_MEDIA_TYPE);
+    const reply = mcp ? JSON.parse(bytes.toString('utf8')) : pathname.startsWith('/api/models/')
+      ? decodeModelsResponse(pathname.split('?')[0], status, bytes) : decodeAccountResponse(method, pathname, status, bytes);
+    return { status, headers, body: reply };
   });
 }
 
@@ -316,12 +325,12 @@ try {
     assert.ok(session !== undefined && session.httpOnly, 'the page signed in with an HttpOnly session cookie');
     const cookie = `${SESSION_COOKIE}=${session.value}`;
     const get = (pathname, headers) => send(base, 'GET', pathname, headers, null);
-    const failureOf = answer => { assert.match(answer.headers['content-type'], /^application\/json/); return JSON.parse(answer.body).code; };
+    const failureOf = answer => answer.body.code;
     const unset = answer => assert.deepEqual([answer.headers['set-cookie'], answer.headers['cache-control']], [undefined, 'no-store']);
 
-    const answered = await get(MODELS_API, { Cookie: cookie, Accept: 'application/json' });
+    const answered = await get(MODELS_API, { Cookie: cookie });
     assert.equal(answered.status, 200); unset(answered);
-    const summary = JSON.parse(answered.body);
+    const summary = answered.body;
     assert.deepEqual([summary.version, summary.embedding.source, summary.embedding.identity, summary.embedding.manifest.model, summary.embedding.manifest.revision, summary.embedding.manifest.dimensions, summary.embedding.manifest.queryPrefix, summary.embedding.manifest.documentPrefix, summary.embedding.manifest.details],
       [1, 'declared', { state: 'declared' }, EMBEDDING_MODEL, EMBEDDING_REVISION, EMBEDDING_DIMENSIONS, QUERY_PREFIX, DOCUMENT_PREFIX, null]);
     assert.deepEqual([summary.embedding.adopted.id, summary.embedding.adopted.source, summary.embedding.earlier, summary.embedding.rebuilding], [summary.embedding.manifest.id, 'declared', [], undefined], 'the start adopted the declared manifest, the first of its ledger, and nothing is embedded again');
@@ -329,7 +338,7 @@ try {
     for (const [range, points] of Object.entries(RANGES)) {
       const history = await get(`${MODELS_API}/history/${range}`, { Cookie: cookie });
       assert.equal(history.status, 200, range); unset(history);
-      const read = JSON.parse(history.body);
+      const read = history.body;
       assert.deepEqual([read.version, read.range, read.covered.length], [1, range, points]);
     }
     // Who is refused, each with the server's Failure and no cookie set.
@@ -352,7 +361,7 @@ try {
     }
     // The token is a working credential where a token is one (the MCP endpoint): what the route refuses is a token as such.
     const ping = await send(base, 'POST', '/mcp', { Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream' }, { jsonrpc: '2.0', id: 1, method: 'ping' });
-    assert.deepEqual([ping.status, JSON.parse(ping.body)], [200, { jsonrpc: '2.0', id: 1, result: {} }]);
+    assert.deepEqual([ping.status, ping.body], [200, { jsonrpc: '2.0', id: 1, result: {} }]);
     await done();
   });
 
@@ -519,9 +528,9 @@ try {
 async function issueToken(base, cookie) {
   const account = await send(base, 'GET', '/api/account/v1', { Cookie: cookie }, null);
   assert.equal(account.status, 200, 'the account of the session');
-  const issued = await send(base, 'POST', '/api/account/v1/tokens', { Cookie: cookie, Origin: base, 'X-Account-Actor': JSON.parse(account.body).user.actor }, { name: 'models-e2e', scopes: ['Read'] });
+  const issued = await send(base, 'POST', '/api/account/v1/tokens', { Cookie: cookie, Origin: base, 'X-Account-Actor': account.body.user.actor }, { name: 'models-e2e', scopes: ['Read'] });
   assert.equal(issued.status, 200, 'a token is issued');
-  const { secret } = JSON.parse(issued.body);
+  const { secret } = issued.body;
   assert.ok(typeof secret === 'string' && secret.length > 0);
   return secret;
 }

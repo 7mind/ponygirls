@@ -87,7 +87,7 @@ final class AccountRepliesSuite extends munit.FunSuite {
         AccountLifecycle.Unobserved)
       val called = new AtomicInteger
       val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
-        current = () => snapshot, origins = _ => policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = respond,
+        current = () => snapshot, origins = _ => policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = ponygirls.runtime.UebaHttp.projected,
         failureCode = _ => "unavailable", status = _ => Status.ServiceUnavailable, audit = _ => IO.unit,
         endSession = _ => { called.incrementAndGet(); throw new IllegalStateException("endSession called for a kept session") },
         clientAddress = _ => "client-a", admitted = _ => (), delivered = (response, _) => response, bodyTimeout = 30.seconds,
@@ -96,6 +96,7 @@ final class AccountRepliesSuite extends munit.FunSuite {
       val secret = DeclaredSignIn(service, "alice", Password, None).unsafeRunSync().session.secret
       val request = Request[IO](Method.GET, Uri.unsafeFromString("/api/account/v1/indexing"))
         .withHeaders(Headers(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Origin"), Origin), Header.Raw(CIString("Cookie"), "__Host-svc=" + secret)))
+        .putHeaders("Accept" -> ponygirls.wire.Ueba.MediaType)
       val response = plane.routes.lift(request).getOrElse(fail("not an account route")).unsafeRunSync()
       assertEquals((response.status, called.get), (Status.Ok, 0))
     } finally release.unsafeRunSync()
