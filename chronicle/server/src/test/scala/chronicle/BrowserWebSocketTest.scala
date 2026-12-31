@@ -783,7 +783,9 @@ class BrowserWebSocketTest extends munit.FunSuite {
     (for {
       calls <- Ref.of[IO,Int](0)
       tools=new McpRunTools {
-        def definitions: List[McpRunToolDefinition] = List(McpRunToolDefinition("provided_large_tool","\u0085"*25000,McpTestFixtures.schema,true))
+        // U+0085 is six bytes escaped in provider JSON but two in UEBA: stay inside the model's
+        // 128 KiB catalog bound while exceeding the socket's 48 KiB response bound.
+        def definitions: List[McpRunToolDefinition] = List(McpRunToolDefinition("provided_large_tool","\u0085"*10000+"x"*30000,McpTestFixtures.schema,true))
         def invoke(access: McpRunAccess,name: String,args: Json,admission: ReadAdmission): IO[Json] = calls.update(_+1).as(Json.obj())
       }
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("must not run")))

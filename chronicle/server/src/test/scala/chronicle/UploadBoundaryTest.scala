@@ -500,6 +500,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
           (Method.POST,s"/api/ingest/uploads/$id/parts",UploadPolicy.maxLargePartBytes(config)),(Method.POST,s"/api/ingest/uploads/$id/commit",0L),(Method.POST,s"/api/ingest/uploads/$id/abort",0L))
           .traverse { case (method,path,bound) => unread(method,path,bound).map(answer => s"$method $path" -> failure(answer)) }
         unknown <- List(s"/api/ingest/uploads/${UUID.randomUUID()}","/api/ingest/uploads/not-an-id",s"/api/ingest/uploads/$id/other").traverse(path => call(app,httpRequest(Method.GET,path,token,"")).map(failure))
+        missing <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open).withUri(Uri.unsafeFromString(s"/api/ingest/uploads/$id/unknown")))
         busy <- call(app,httpRequest(Method.POST,"/api/ingest",token,Wire.encode(IngestRequest.codecJson,request(identity,0,content)).noSpaces))
       } yield {
         assertEquals(probe._1,Status.Ok)
@@ -507,6 +508,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
         assertEquals(opened._1,Status.Ok)
         refused.foreach { case (label,answer) => assertEquals(answer,(Status.PayloadTooLarge,"too-large"),label) }
         assertEquals(unknown,List.fill(3)((Status.NotFound,"not-found")))
+        assertEquals(failure(missing),(Status.NotFound,"not-found"))
         assertEquals(failure(busy),(Status.Conflict,"upload-busy"))
       }
     }

@@ -232,7 +232,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     else {
       val bytes=ponygirls.auth.http4s.AccountWire.encodeResponse(reply.method,reply.path,reply.status,Wire.parse(body))
       assert(reply.bytes.sameElements(bytes),"the account response bytes differ")
-      Vector("Connection"->"keep-alive","Cache-Control"->"no-store")++more++Vector("Content-Length"->bytes.length.toString,"Content-Type"->UebaClient.media)
+      Vector("Connection"->"keep-alive","Content-Length"->bytes.length.toString,"Cache-Control"->"no-store")++more++Vector("Content-Type"->UebaClient.media)
     }
   }
   private def binaryHeaders(bytes: Array[Byte],more: (String,String)*): ExpectedHeaders = reply => {
@@ -288,7 +288,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   }
   private def exactly(reply: Reply,status: Int,body: String,headers: ExpectedHeaders,what: String): Unit = {
     assert(reply.status==status,s"$what: the status differs")
-    if(reply.path.startsWith(root)) assert(Wire.parse(reply.body)==Wire.parse(body),s"$what: the decoded body differs")
+    if(reply.path.startsWith(root) && status!=415) assert(Wire.parse(reply.body)==Wire.parse(body),s"$what: the decoded body differs")
     else assert(reply.body==body,s"$what: the body differs")
     // Ember's server writes one `Date` first, the time of the answer.
     assert(reply.headers.headOption.exists(_._1=="Date") && reply.headers.count(_._1.equalsIgnoreCase("Date"))==1,s"$what: not exactly one Date, first")
@@ -637,10 +637,9 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         ("a read without a session",read("/profile",without("Cookie")),401,"unauthorized")
       ).traverse((what,reply,status,code) => reply.map(r => (what,r,status,code))).map { refusals =>
         refusals.foreach { (what,reply,status,code) =>
-          if(status==415) {
-            assertEquals((reply.status,reply.bytes.length,reply.setCookies),(status,0,Vector.empty[String]),what)
-            assertEquals(reply.headers.filterNot(h => h._1=="Date" || h._1=="Connection" || h==("Content-Length"->"0")),Vector("Cache-Control"->"no-store"),what)
-          } else exactly(reply,status,failureBody(code),jsonHeaders(failureBody(code)),what)
+          // With no entity Ember appends Content-Length: 0 after the refusal's own headers.
+          if(status==415) exactly(reply,status,"",_ => Vector("Connection"->"keep-alive","Cache-Control"->"no-store","Content-Length"->"0"),what)
+          else exactly(reply,status,failureBody(code),jsonHeaders(failureBody(code)),what)
         }
       }
     } }.unsafeRunSync()
