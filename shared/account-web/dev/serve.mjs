@@ -13,7 +13,7 @@ const REPOSITORY_DIR = resolve(PACKAGE_DIR, '../..');
 const DEV_DIR = join(PACKAGE_DIR, 'dev');
 const SHARED_UI_DIR = join(REPOSITORY_DIR, 'shared/ui-web');
 const REFERENCE_UI_DIR = join(REPOSITORY_DIR, 'docs/drafts/20261117-2130-dashboard-redesign');
-const PACKAGE_FILES = ['account.js', 'account.css', 'account-client.js'];
+const PACKAGE_FILES = ['account.js', 'account.css', 'account-client.js', 'account-ueba.js'];
 const CONTENT_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
 const LOOPBACK = '127.0.0.1';
 

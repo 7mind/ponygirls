@@ -43,7 +43,11 @@ const mocks = new Map();
 for (const item of names) if (Object.hasOwn(item, 'mock') && !mocks.has(item.mock)) mocks.set(item.mock, await json(`/dev/mock/${item.mock}.json`));
 function behaviour(item, pick) {
   if (Object.hasOwn(item, 'mock')) return { answer: pick(mocks.get(item.mock)) };
-  if (Object.hasOwn(item, 'example')) { if (!Object.hasOwn(examples, item.example)) throw new Error(`No example answer is named ${item.example}`); return { answer: examples[item.example] }; }
+  if (Object.hasOwn(item, 'example')) {
+    if (!Object.hasOwn(examples, item.example)) throw new Error(`No example answer is named ${item.example}`);
+    const answer = examples[item.example];
+    return { answer: item.version === undefined ? answer : { ...answer, version: item.version } };
+  }
   return item;
 }
 const behaviours = { summary: behaviour(scenario.summary, page => page.summary) };

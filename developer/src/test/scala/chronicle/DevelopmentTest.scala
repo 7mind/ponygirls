@@ -10,6 +10,7 @@ import org.http4s.{Method, Request, Status, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import ponygirls.auth.Secrets
 import ponygirls.dev.LocalSettings
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 
 private[chronicle] final class DevelopmentIndex(val services: RuntimeServices, val archive: SessionArchive, val reads: SessionReads,
@@ -40,9 +41,9 @@ final class DevelopmentTest extends munit.FunSuite {
       http.accountPlane.use { plane => WebSocketBuilder2[IO].flatMap { ws =>
         val routes = http.routes(ws, plane).orNotFound
         def login(password: String): IO[Status] = {
-          val body = Wire.encode(LoginRequest.codecJson, LoginRequest(owner, password)).noSpaces
+          val body = Ueba.encode(LoginRequest.codecUeba, LoginRequest(owner, password))
           routes.run(Request[IO](Method.POST, Uri.unsafeFromString(settings.origin + "/api/login"))
-            .withEntity(body).putHeaders("Origin" -> settings.origin, "Content-Type" -> "application/json")).map(_.status)
+            .withEntity(body).putHeaders("Origin" -> settings.origin, "Accept" -> Ueba.MediaType, "Content-Type" -> Ueba.MediaType)).map(_.status)
         }
         for {
           wrong <- login("not-the-password")

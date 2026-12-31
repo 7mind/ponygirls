@@ -2,22 +2,25 @@
 // each resource. Development and test scaffolding only; never served by a dashboard.
 //
 // A resource is 'summary' or 'history/<range>'. What it answers (`behaviours[resource]`) is one of
-//   { answer }    status 200 with that JSON
+//   { answer }    status 200 with that answer in UEBA
 //   { status }    that status with a refusal's body (the services' own form differs; the view reads the status)
-//   { text }      status 200 with that text, which need not be JSON
+//   { text }      status 200 with a malformed frame
 // A resource without a behaviour is a mistake of the scenario and throws. `hold(resource)` makes its requests wait
 // until the returned function is called; a waiting request whose signal is aborted ends as an aborted fetch does.
+import { UEBA_MEDIA_TYPE, encodeModelsResponse } from '../models-ueba.js';
+
 const API = '/api/models/v1';
-const JSON_HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
+const HEADERS = { 'Content-Type': UEBA_MEDIA_TYPE, 'Cache-Control': 'no-store' };
 
 export function createFakeModelsServer(behaviours, onCall) {
   const calls = [], gates = new Map();
-  function respond(resource) {
+  function respond(resource, path) {
     if (!Object.hasOwn(behaviours, resource)) throw new Error(`The scenario names no answer for ${resource}`);
     const behaviour = behaviours[resource];
-    if (Object.hasOwn(behaviour, 'answer')) return new Response(JSON.stringify(behaviour.answer), { status: 200, headers: JSON_HEADERS });
-    if (Object.hasOwn(behaviour, 'status')) return new Response(JSON.stringify({ error: { code: 'refused' } }), { status: behaviour.status, headers: JSON_HEADERS });
-    if (Object.hasOwn(behaviour, 'text')) return new Response(behaviour.text, { status: 200, headers: JSON_HEADERS });
+    const reply = (status, value) => new Response(encodeModelsResponse(path, status, value), { status, headers: HEADERS });
+    if (Object.hasOwn(behaviour, 'answer')) return reply(200, behaviour.answer);
+    if (Object.hasOwn(behaviour, 'status')) return reply(behaviour.status, { code: 'refused', message: 'refused' });
+    if (Object.hasOwn(behaviour, 'text')) return new Response(behaviour.text, { status: 200, headers: HEADERS });
     throw new Error(`No such behaviour of the fake for ${resource}`);
   }
   async function fetch(input, options) {
@@ -39,7 +42,8 @@ export function createFakeModelsServer(behaviours, onCall) {
       });
     }
     call.answered = true;
-    return respond(resource);
+    if (options.headers.Accept !== UEBA_MEDIA_TYPE) return new Response(null, { status: 406, headers: { 'Cache-Control': 'no-store' } });
+    return respond(resource, url.pathname);
   }
   return {
     fetch, calls, behaviours,

@@ -258,7 +258,7 @@ abstract class ServiceCallersContract extends munit.FunSuite {
         id => callback { seeing.add(snapshot.value.get); telling.add(Told.Changed(id)) },
         line => IO(logging.add(line)).void))
     private val plane = new AccountPlane[ChatSnapshot](service, AccountPlaneSettings[ChatSnapshot](
-      current = () => snapshot.get, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = json, failureCode = code,
+      current = () => snapshot.get, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = ponygirls.runtime.UebaHttp.projected, failureCode = code,
       status = status, audit = _ => IO.unit, endSession = secret => IO(ended.add(secret)).void, clientAddress = client, admitted = _ => (),
       delivered = (response, _) => response, bodyTimeout = 30.seconds, retryAfterOn503 = true))
     val callers = new ServiceCallers[ChatSnapshot, Identified](service,
@@ -266,11 +266,17 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     private val chat = new Chat(callers, pause)
     private val routes = plane.routes.orElse(chat.routes)
     def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) = {
-      val plain = Request[IO](method, Uri.unsafeFromString(path))
-      val request = body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))
+      val account = path.startsWith("/api/account/")
+      val request = if (account) AccountFrames.request(method, path, body, headers*) else {
+        val plain = Request[IO](method, Uri.unsafeFromString(path))
+        body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))
+      }
       val response = routes.lift(request).getOrElse(fail(s"no route: $path")).unsafeRunSync()
-      val text = response.as[String].unsafeRunSync()
-      (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity))
+      if (account) (response, AccountFrames.result(request, response).unsafeRunSync())
+      else {
+        val text = response.as[String].unsafeRunSync()
+        (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity))
+      }
     }
     /** One reload: its result is published, the configuration once installed or the failure. */
     def reloading(next: ChatSnapshot): IO[Either[Throwable, ChatSnapshot]] = service.reloaded(IO.pure(next), result => IO(snapshot.value.set(result)))
