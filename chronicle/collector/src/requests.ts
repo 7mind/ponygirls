@@ -1,3 +1,5 @@
+import { decodeUeba, UEBA_MEDIA_TYPE, type BaboonBinCodec } from '../../generated/typescript/BaboonSharedRuntime.js';
+
 /** Why a request failed, as a bounded class taken from local error names and codes only — never response text, URLs
  * or tokens: `timeout:<ms>`, `connection-reset`, `connection-refused`, `network:<CODE>` or `network`. */
 export function requestFailure(error: unknown, timeoutMs: number): string {
@@ -12,7 +14,23 @@ export function requestFailure(error: unknown, timeoutMs: number): string {
  * the server goes this way, so no idle keep-alive connection is ever pooled for reuse: the race of a server closing an
  * idle connection just as the next request leaves on it (fetch never resends a POST) cannot occur. A dropped connection
  * stays an ordinary failure. Costs one TCP (and TLS) handshake per request; parts are up to 8 MiB each. */
-export function fetchOnNewConnection(url: URL, init: RequestInit): Promise<Response> {
-  const headers = new Headers(init.headers); headers.set('Connection', 'close');
-  return fetch(url, { ...init, headers });
+export function fetchOnNewConnection(url: URL, method: 'GET' | 'POST', token: string, body: Uint8Array<ArrayBuffer> | null, timeoutMs: number): Promise<Response> {
+  const headers = new Headers({ Connection: 'close', Authorization: `Bearer ${token}`, Accept: UEBA_MEDIA_TYPE });
+  // Fetch announces the actual byte length of a Uint8Array. Commit and abort have no representation at all.
+  if (body !== null) headers.set('Content-Type', UEBA_MEDIA_TYPE);
+  return fetch(url, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+}
+
+/** No service value for a proxy response, a legacy server, or malformed bytes. Transport errors still reach the caller. */
+export async function readReply<T>(response: Response, codec: BaboonBinCodec<T>, tooLarge: Error): Promise<T | null> {
+  if (response.body === null) return null;
+  if (response.headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE) { await response.body.cancel(); return null; }
+  const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let size = 0;
+  for (;;) {
+    const result = await reader.read(); if (result.done) break;
+    size += result.value.byteLength;
+    if (size > 65_536) { await reader.cancel(); throw tooLarge; }
+    chunks.push(result.value);
+  }
+  try { return decodeUeba(codec, Buffer.concat(chunks, size)); } catch { return null; }
 }

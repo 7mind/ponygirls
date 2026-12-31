@@ -1,17 +1,17 @@
 import { basename } from 'node:path';
 import { FileSecretReader } from './runtime-privacy.ts';
 import { IngestRequest, IngestRequest_JsonCodec } from '../../generated/typescript/chronicle/api/IngestRequest.js';
-import { IngestReceipt, IngestReceipt_JsonCodec } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
+import { IngestReceipt } from '../../generated/typescript/chronicle/api/IngestReceipt.js';
 import { SourceIdentity } from '../../generated/typescript/chronicle/api/SourceIdentity.js';
 import { SourceFormat } from '../../generated/typescript/chronicle/api/SourceFormat.js';
 import { Completion } from '../../generated/typescript/chronicle/api/Completion.js';
 import { Metadata } from '../../generated/typescript/chronicle/api/Metadata.js';
 import { Message } from '../../generated/typescript/chronicle/api/Message.js';
 import { RawFile } from '../../generated/typescript/chronicle/api/RawFile.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, encodeUeba } from '../../generated/typescript/BaboonSharedRuntime.js';
 import { CollectorError, hash, type Format, type ParsedMetadata, type ParsedTranscript } from './domain.ts';
 import type { Config } from './config.ts';
-import { fetchOnNewConnection } from './requests.ts';
+import { fetchOnNewConnection, readReply } from './requests.ts';
 
 export interface Ingester { send(payload: string): Promise<IngestReceipt> }
 export class UploadError extends CollectorError {
@@ -35,6 +35,7 @@ export function revisionMetadata(source: SourceIdentity, meta: ParsedMetadata): 
   if (source.format === SourceFormat.Pi && source.subagentId !== undefined) tags.push('subagent');
   return new Metadata(meta.title, meta.project ?? undefined, meta.workdir ?? undefined, meta.gitRemote ?? undefined, meta.gitBranch ?? undefined, meta.gitCommit ?? undefined, source.format, meta.model ?? undefined, meta.startedAt ?? undefined, undefined, tags);
 }
+/** The durable local representation, covered by the payload digest and origin/evidence bindings. */
 export function encodeSnapshot(requestId: string, source: SourceIdentity, revision: number, transcript: ParsedTranscript, logicalPath: string): string {
   const request = new IngestRequest(requestId, source, revision, hash(transcript.raw), Completion.Quiescent, transcript.redacted,
     revisionMetadata(source, transcript.metadata),
@@ -61,21 +62,28 @@ export function tokenFromFile(path: string): string {
 // The server refused the request body as too large; resending the same bytes cannot succeed.
 export const SERVER_PAYLOAD_TOO_LARGE = 'server-payload-too-large';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-/** A receipt with well-formed identifiers, or `invalid-receipt`. */
-export function decodeReceipt(value: unknown): IngestReceipt {
+/** Send the stored DTO, not a reconstruction from the current file. The binary writer rejects non-scalar strings
+ * (including pre-normalization surrogates) rather than silently changing the content bound to this request ID. */
+export function encodeIngest(payload: string): Uint8Array<ArrayBuffer> {
   try {
-    const receipt = IngestReceipt_JsonCodec.instance.decode(BaboonCodecContext.Default, value);
-    if (typeof receipt.requestId !== 'string' || !UUID.test(receipt.requestId) || typeof receipt.sessionId !== 'string' || !UUID.test(receipt.sessionId) || typeof receipt.jobId !== 'string' || !UUID.test(receipt.jobId) || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1) throw new Error();
-    return receipt;
-  } catch { throw new UploadError('invalid-receipt', false, false); }
+    const request = IngestRequest_JsonCodec.instance.decode(BaboonCodecContext.Default, JSON.parse(payload) as unknown);
+    return encodeUeba(IngestRequest.binCodec(), request);
+  } catch { throw new UploadError('protocol-rejected', false, false); }
+}
+/** A receipt with well-formed identifiers, or `invalid-receipt`. */
+export function validateReceipt(receipt: IngestReceipt | null): IngestReceipt {
+  if (receipt === null || !UUID.test(receipt.requestId) || !UUID.test(receipt.sessionId) || !UUID.test(receipt.jobId) || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1) throw new UploadError('invalid-receipt', false, false);
+  return receipt;
 }
 export class HttpIngester implements Ingester {
   private readonly url: URL; private readonly config: Config;
   constructor(config: Config) { this.config = config; this.url = endpointURL(config.endpoint, config.trustedHTTP); }
   async send(payload: string): Promise<IngestReceipt> {
     const token = tokenFromFile(this.config.tokenFile);
+    const body = encodeIngest(payload);
+    if (body.byteLength > this.config.maxPayloadBytes) throw new UploadError('payload-too-large', false, false);
     try {
-      const response = await fetchOnNewConnection(this.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: payload, redirect: 'manual', signal: AbortSignal.timeout(this.config.uploadTimeoutMs) });
+      const response = await fetchOnNewConnection(this.url, 'POST', token, body, this.config.uploadTimeoutMs);
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 409) throw new UploadError('cas-conflict', false, true);
@@ -84,17 +92,7 @@ export class HttpIngester implements Ingester {
         if (response.status === 408 || response.status === 429 || response.status >= 500) throw new UploadError(`http-${response.status}`, true, false);
         throw new UploadError('protocol-rejected', false, false);
       }
-      if (response.body === null) throw new UploadError('invalid-receipt', false, false);
-      const reader = response.body.getReader(); let size = 0; const chunks: Uint8Array[] = [];
-      for (;;) {
-        const result = await reader.read(); if (result.done) break;
-        size += result.value.length;
-        if (size > 65_536) { await reader.cancel(); throw new UploadError('receipt-too-large', false, false); }
-        chunks.push(result.value);
-      }
-      let value: unknown;
-      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new UploadError('invalid-receipt', false, false); }
-      return decodeReceipt(value);
+      return validateReceipt(await readReply(response, IngestReceipt.binCodec(), new UploadError('receipt-too-large', false, false)));
     } catch (error) { throw error instanceof UploadError ? error : new UploadError('network-failed', true, false); }
   }
 }

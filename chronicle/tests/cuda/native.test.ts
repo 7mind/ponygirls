@@ -11,10 +11,11 @@ import WebSocket from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import * as A from '../../generated/typescript/chronicle/api/index.js';
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
 import { parseTranscript } from '../../collector/src/parsers.ts';
 import { privacyPolicy } from '../../collector/src/privacy.ts';
-import { encodeSnapshot } from '../../collector/src/ingest.ts';
+import { encodeIngest, encodeSnapshot } from '../../collector/src/ingest.ts';
+import { readReply } from '../../collector/src/requests.ts';
 import { configuration } from './support.ts';
 import { topics } from './fixtures.ts';
 
@@ -185,9 +186,10 @@ test('Chronicle ingestion → real annotation/embedding → PostgreSQL → seman
     const source = new A.SourceIdentity('cuda-validation', 'synthetic-fixtures', A.SourceFormat.Pi, `cuda-${topic.id}`, undefined);
     const payload = encodeSnapshot(randomUUID(), source, 0, transcript, `${topic.id}.jsonl`);
     const request = A.IngestRequest_JsonCodec.instance.decode(context, JSON.parse(payload));
-    const response = await fetch(base + '/api/ingest', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: payload, signal: AbortSignal.timeout(10_000) });
-    assert.equal(response.status, 200, await response.clone().text());
-    const receipt = A.IngestReceipt_JsonCodec.instance.decode(context, await response.json());
+    const response = await fetch(base + '/api/ingest', { method: 'POST', headers: { Authorization: `Bearer ${token}`, Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE }, body: encodeIngest(payload), signal: AbortSignal.timeout(10_000) });
+    assert.equal(response.status, 200);
+    const receipt = await readReply(response, A.IngestReceipt.binCodec(), new Error('receipt too large'));
+    assert.ok(receipt !== null); assert.equal(receipt.requestId, request.requestId);
     sessions.set(topic.id, receipt.sessionId); expectedMessages.set(receipt.sessionId, request.messages);
   }
   const indexingDeadline = Date.now() + indexingMs;

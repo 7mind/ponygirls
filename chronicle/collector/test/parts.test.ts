@@ -13,7 +13,7 @@ import { loadConfig } from '../src/config.ts';
 import { SqliteSpool, type Spool } from '../src/spool.ts';
 import { encodeSnapshot, HttpIngester, sourceIdentity, sourceKey } from '../src/ingest.ts';
 import { HttpUploader } from '../src/uploads.ts';
-import { messageDigest, MessageChain, INITIAL_CHAIN } from '../src/chain.ts';
+import { messageDigest, MessageChain, partDigest, INITIAL_CHAIN } from '../src/chain.ts';
 import { lineReads, readerMemory, READ_BUFFER_BYTES } from '../src/lines.ts';
 import { generateParts } from '../src/passes.ts';
 import { parseTranscript } from '../src/parsers.ts';
@@ -26,6 +26,9 @@ import type { ProgressReporter } from '../src/progress.ts';
 import { CollectorProgressAck } from '../../generated/typescript/chronicle/api/CollectorProgressAck.js';
 import type { CollectorProgressUpdate } from '../../generated/typescript/chronicle/api/CollectorProgressUpdate.js';
 import { UploadPhase } from '../../generated/typescript/chronicle/api/UploadPhase.js';
+import { UploadPart } from '../../generated/typescript/chronicle/api/UploadPart.js';
+import { Message } from '../../generated/typescript/chronicle/api/Message.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba } from '../../generated/typescript/BaboonSharedRuntime.js';
 
 const MiB = 1_048_576;
 const fixture = (name: string): string => readFileSync(new URL(`fixtures/${name}.jsonl`, import.meta.url), 'utf8');
@@ -379,16 +382,20 @@ test('RacyStat a record the server refuses again at an unchanged stat, its ctime
   } finally { await h.close(); }
 });
 
-test('UploadParts opens a spool of the current release: its queued whole payload drains through /api/ingest first, then parts replace and append', async () => {
+test('UploadParts opens a pre-UEBA spool: its queued whole payload drains through /api/ingest first, then parts replace and append', async () => {
   const h = await harness();
   try {
     const path = join(h.roots.pi, 's.jsonl'); const v1 = jsonl(piHeader('pi-drain'), piMessage('m1', 'one'));
     writeFileSync(path, v1);
-    // Rows exactly as the current release writes them: no base fields, no upload buckets, a report without deferred counts.
+    // Earlier SQLite rows: no base fields, no upload buckets, a report without deferred counts. Use a stored title
+    // unlike today's derived one: the upload must not reconstruct the request from the source or change its identity.
     const config = h.settings(); const namespace = h.spool.namespace;
     const transcript = parseTranscript('pi', Buffer.from(v1), path, resolveRuntimePrivacy(config, syntheticSecrets).policy);
     const requestId = randomUUID(); const source = sourceIdentity(namespace, 'pi', 'pi', transcript, path); const key = sourceKey(source);
-    const payload = encodeSnapshot(requestId, source, 0, transcript, 's.jsonl');
+    const payload = JSON.stringify({ requestId, source: { collectorNamespace: namespace, discoveryRootId: 'pi', format: 'Pi', producerSessionId: 'pi-drain', subagentId: null },
+      expectedRevision: 0, digest: hash(v1), completion: 'Quiescent', redacted: false,
+      metadata: { title: 'stored title Σ', project: null, workdir: null, gitRemote: null, gitBranch: null, gitCommit: null, producer: 'Pi', model: null, startedAt: null, endedAt: null, tags: [] },
+      messages: [{ id: 'm1', parentId: null, role: 'user', text: 'one', timestamp: null, recordIndex: 1 }], files: [{ path: 's.jsonl', sha256: hash(v1), content: v1 }] });
     const database = new DatabaseSync(join(h.dir, 'state', 'spool.sqlite'));
     try {
       const insert = database.prepare('INSERT INTO kv VALUES (?,?,?)');
@@ -403,6 +410,8 @@ test('UploadParts opens a spool of the current release: its queued whole payload
     const drained = await h.run(1);
     assert.deepEqual([drained.uploaded, drained.enqueued, drained.waiting], [1, 0, 1]);
     assert.deepEqual([h.server.ingested, h.server.count('POST /api/ingest/uploads')], [[requestId], 0]);
+    assert.deepEqual(h.server.titles, ['stored title Σ']); assert.deepEqual(h.server.texts, ['one']);
+    assert.equal(h.server.heads.get(key)?.digest, hash(v1));
     assert.deepEqual(h.spool.head(key), { revision: 1, digest: hash(transcript.raw), tombstone: false });
     const replaced = await h.run(2);
     assert.deepEqual([replaced.uploaded, replaced.replacements], [1, 1]);
@@ -411,6 +420,43 @@ test('UploadParts opens a spool of the current release: its queued whole payload
     assert.deepEqual([appended.uploaded, appended.replacements, h.spool.head(key).revision], [1, 0, 3]);
     // /api/ingest, the probes and the part-upload requests each travel on their own connection.
     assert.equal(h.server.connections, h.server.requests.length);
+  } finally { await h.close(); }
+});
+
+test('UploadParts resumes the exact pre-UEBA ordinal even when compact packing would fit both records in part zero', async () => {
+  const h = await harness();
+  try {
+    const header = jsonl(piHeader('pi-legacy')); const text = 'λ 🦄 "quoted"'; const raw = header + jsonl(piMessage('m', text));
+    const first = new UploadPart(0, partDigest([header], []), header, []);
+    const both = new UploadPart(0, first.sha256, raw, [new Message('m', undefined, 'user', text, undefined, 1)]);
+    const budget = encodeUeba(UploadPart.binCodec(), both).byteLength;
+    const legacy = (part: UploadPart) => Buffer.byteLength(JSON.stringify(UploadPart.jsonCodec().encode(BaboonCodecContext.Default, part)));
+    assert.ok(legacy(first) <= budget && legacy(both) > budget);
+    h.server.limits = h.server.limits.with({ maxPartBytes: BigInt(budget) });
+    writeFileSync(join(h.roots.pi, 'old.jsonl'), raw);
+    // Keep an open intent; seed the server with the old first part, after its last local update (lost ACK).
+    h.server.failPart = 0;
+    assert.equal((await h.run(1)).pending, 1);
+    const old = h.spool.uploads()[0]!; assert.ok(old.uploadId !== null);
+    const state = await new HttpUploader(h.settings()).part(old.uploadId, encodeUeba(UploadPart.binCodec(), first), false);
+    assert.equal(state.lastPartSha256, first.sha256);
+    delete old.partPacking;
+    const database = new DatabaseSync(join(h.dir, 'state', 'spool.sqlite'));
+    try { database.prepare("UPDATE kv SET value=? WHERE bucket='upload' AND key=?").run(JSON.stringify(old), old.requestId); }
+    finally { database.close(); }
+    h.reopen();
+    assert.equal((await h.run(2)).uploaded, 1);
+    assert.deepEqual(h.server.receivedParts.map(p => [p.uploadId, p.ordinal, p.records]), [[old.uploadId, 0, 1], [old.uploadId, 1, 1]]);
+    assert.equal(h.server.heads.get(old.sourceKey)?.digest, hash(raw)); assert.deepEqual(h.spool.dropped(), []);
+    // A fresh intent at the identical wire budget packs both records, but one fewer byte splits them.
+    writeFileSync(join(h.roots.pi, 'new.jsonl'), raw.replace('pi-legacy', 'pi-modern'));
+    assert.equal((await h.run(3)).uploaded, 1);
+    const packed = h.server.receivedParts.at(-1)!;
+    assert.deepEqual([packed.bytes, packed.records, packed.large], [budget, 2, false]);
+    h.server.limits = h.server.limits.with({ maxPartBytes: BigInt(budget - 1) });
+    writeFileSync(join(h.roots.pi, 'cut.jsonl'), raw.replace('pi-legacy', 'pi-cutoff'));
+    assert.equal((await h.run(4)).uploaded, 1);
+    assert.deepEqual(h.server.receivedParts.slice(-2).map(p => [p.ordinal, p.records]), [[0, 1], [1, 1]]);
   } finally { await h.close(); }
 });
 
@@ -491,7 +537,7 @@ test('UploadParts regenerates parts at file offsets above 2^32 as bigint, in a s
     const generated = [...{ [Symbol.iterator]: () => parts }];
     assert.equal(stat.size, offset + BigInt(Buffer.byteLength(delta)));
     assert.equal(generated.length, 1);
-    const body = JSON.parse(generated[0]!.body) as { raw: string; messages: { id: string; recordIndex: number }[] };
+    const body = decodeUeba(UploadPart.binCodec(), generated[0]!.body);
     assert.deepEqual([body.raw, body.messages.map(message => [message.id, message.recordIndex])], [delta, [['m5', 5], ['m6', 6]]]);
   } finally { rmSync(dir, { recursive: true }); }
 });
@@ -554,6 +600,7 @@ test('UploadNormalization --retry rebuilds from its file a stopped payload that 
     const requestId = randomUUID(); const source = sourceIdentity(h.spool.namespace, 'pi', 'pi', transcript, path); const key = sourceKey(source);
     const payload = encodeSnapshot(requestId, source, 0, earlier, 's.jsonl');
     await assert.rejects(new HttpIngester(config).send(payload), /protocol-rejected/);
+    assert.deepEqual(h.server.ingested, []);
     insertPending(h.dir, [
       ['pending', requestId, { requestId, sourceKey: key, sourceDigest: hash(raw), payload, payloadDigest: hash(payload), expectedRevision: 0, policyDigest: policyDigest(config, privacy.identity), attempts: 1, nextAt: 0, status: 'stopped', error: 'protocol-rejected' }],
       ['pending-origin', requestId, { requestId, payloadDigest: hash(payload), sourceKey: key, origin: { kind: 'explicit' } }], ['source-pending', key, requestId]]);

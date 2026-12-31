@@ -72,7 +72,7 @@ export const COLLECTION_PAUSED = 'collection-paused';
 export const COLLECTION_PAUSED_TEXT = 'Collection paused. Queued uploads are kept; --resume continues.';
 /** The collector-level line of `--status` while the server has no part-upload API. */
 export function uploadsPausedText(endpoint: string): string {
-  return `Uploads are paused: the Chronicle server at ${endpoint} has no part-upload API (it predates S2). Nothing is lost — changed sessions are uploaded once this is fixed. Fix: upgrade the server, or set uploadProtocol = "whole" in the collector configuration (Home Manager chronicle.collector.uploadProtocol) to upload through /api/ingest.`;
+  return `Uploads are paused: the Chronicle server at ${endpoint} has no part-upload API. Nothing is lost — changed sessions are uploaded once this is fixed. Upgrade the server. Only with a UEBA-capable server can you instead set uploadProtocol = "whole" in the collector configuration (Home Manager chronicle.collector.uploadProtocol) to upload through /api/ingest.`;
 }
 export function policyDigest(config: Config, runtimePrivacyIdentity: string): string {
   return hash(JSON.stringify({ endpoint: config.endpoint, roots: config.roots, homeDir: config.homeDir, yoloDir: config.yoloDir, discoverNative: config.discoverNative, discoverYolo: config.discoverYolo, exclusions: config.exclusions, redactions: config.redactions, runtimePrivacyIdentity }));
@@ -475,7 +475,7 @@ export class Collector {
         this.spool.planUpload({ requestId, sourceKey: key, fileId: id, open: encodeOpen(open), expectedRevision: head.revision, sourceDigest: streamed.digest,
           declared: { rawBytes: String(streamed.rawBytes), recordCount: streamed.recordCount, messageCount: streamed.messageCount, messageChain: streamed.messageChain },
           uploadId: null, append: prefix !== null, baseRecordCount: prefix?.recordCount ?? 0, baseFileOffset: String(prefix?.fileOffset ?? 0n), file: read.stat,
-          partBudget: null, partsAcked: 0, lastPartSha256: null, policyDigest: sourcePolicy, evidence, origin: candidate.file.root.origin, status: 'pending', attempts: 0, nextAt: 0, error: null }, checkpoint);
+          partBudget: null, partPacking: 'ueba', partsAcked: 0, lastPartSha256: null, policyDigest: sourcePolicy, evidence, origin: candidate.file.root.origin, status: 'pending', attempts: 0, nextAt: 0, error: null }, checkpoint);
         this.spool.setUnicodeRepair(key, head.revision + 1, streamed.repairs);
       } else {
         const payload = encodeSnapshot(requestId, source, head.revision, read.transcript, candidate.file.relativePath);

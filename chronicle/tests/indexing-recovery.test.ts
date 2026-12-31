@@ -10,7 +10,8 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import * as A from '../generated/typescript/chronicle/api/index.js';
-import { BaboonCodecContext } from '../generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, encodeUeba, UEBA_MEDIA_TYPE } from '../generated/typescript/BaboonSharedRuntime.js';
+import { readReply } from '../collector/src/requests.js';
 
 const context = BaboonCodecContext.Default;
 const fixtureDatabasePassword = 'chronicle-test-password';
@@ -226,8 +227,10 @@ test('native annotation budgets survive claims/restart and owner retry retains c
     const cookie = login.headers.get('set-cookie'); assert.ok(cookie !== null); return Rpc.connect(base, cookie.split(';')[0]);
   };
   const ingest = async (request: A.IngestRequest): Promise<A.IngestReceipt> => {
-    const response = await fetch(base + '/api/ingest', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(A.IngestRequest_JsonCodec.instance.encode(context, request)), signal: AbortSignal.timeout(15_000) });
-    assert.equal(response.status, 200); return A.IngestReceipt_JsonCodec.instance.decode(context, await response.json());
+    const response = await fetch(base + '/api/ingest', { method: 'POST', headers: { Authorization: `Bearer ${token}`, Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE }, body: encodeUeba(A.IngestRequest.binCodec(), request), signal: AbortSignal.timeout(15_000) });
+    assert.equal(response.status, 200);
+    const receipt = await readReply(response, A.IngestReceipt.binCodec(), new Error('receipt too large'));
+    assert.ok(receipt !== null); assert.equal(receipt.requestId, request.requestId); return receipt;
   };
   const job = async (id: string): Promise<A.JobInfo> => {
     if (fixtureFailure !== undefined) throw fixtureFailure;
@@ -237,7 +240,15 @@ test('native annotation budgets survive claims/restart and owner retry retains c
   };
   const terminal = (id: string) => eventually(() => job(id), value => value.state === A.JobState.Complete || value.state === A.JobState.Failed);
   rpc = await start();
-  const long = snapshot('long', 448); const receipt = await ingest(long); const complete = await terminal(receipt.jobId);
+  const long = snapshot('long', 448);
+  // The old request is a valid snapshot. Reject the representation before it creates a receipt or starts indexing.
+  for (const [accept, status] of [['*/*', 406], [UEBA_MEDIA_TYPE, 415]] as const) {
+    const refused = await fetch(base + '/api/ingest', { method: 'POST', headers: { Authorization: `Bearer ${token}`, Accept: accept, 'Content-Type': 'application/json' },
+      body: JSON.stringify(A.IngestRequest.jsonCodec().encode(context, long)), signal: AbortSignal.timeout(15_000) });
+    assert.equal(refused.status, status); assert.equal((await refused.arrayBuffer()).byteLength, 0);
+    assert.equal(sql(`SELECT count(*) FROM ch_ingest_receipts WHERE request_id='${long.requestId}'`), '0');
+  }
+  const receipt = await ingest(long); const complete = await terminal(receipt.jobId);
   assert.equal(fixtureFailure, undefined, 'controlled model fixture must not fail its own assertions');
   assert.equal(complete.state, A.JobState.Complete, `seven-window source must complete, not exhaust five job claims (attempts=${complete.attempts}, completedWindows=${complete.completedWindows}, error=${complete.error}); controlled audit=${JSON.stringify(audit)}`);
   assert.equal(complete.attempts, 2); assert.equal(complete.completedWindows, 7); assert.equal(complete.totalWindows, 7);
