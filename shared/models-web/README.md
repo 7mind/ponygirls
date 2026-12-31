@@ -3,12 +3,13 @@
 The "Models" view of the four dashboards (Chronicle, Haystack, Manure, Blabber): which embedding model the service
 uses, what its index holds of that model, the models before it, and how the calls went. It shows what
 `GET /api/models/v1` and `GET /api/models/v1/history/<range>` answer (`shared/model-http/README.md`, "The answer").
-Plain JavaScript modules and SVG: no framework, no charting library, no build step, no dependency.
+Plain JavaScript modules and SVG: no framework, charting library or browser-side build step. The standalone Baboon codec bundle is checked in.
 
 | File | What it is |
 |---|---|
 | `models.js` | The view: `installModelsUI({document, window, fetch})` returns `{dispose()}`; the file's last line installs it for the page |
 | `models-client.js` | The DOM-free part, also run under Node: reading and refusing answers, the states as descriptions, scales, labels, a chart's geometry, formats, the refresh |
+| `models-ueba.js` | Generated ESM bundle for the shared `ponygirls.models.api` protocol and the dashboard's local projection |
 | `models.css` | The view's rules, tokens only (`shared/ui-web`); loaded after `components.css` and `account.css` |
 | `dev/` | The harness: a static server with Manure's dashboard policy, a fake of the plane, scenarios, captures, the mockups' data |
 | `tests/` | `models-client.test.mjs`, `census.test.mjs` (node:test), `browser.mjs` (pinned Chromium), `e2e/view.mjs` (one scenario for a real dashboard) |
@@ -18,7 +19,7 @@ The design, with the reasons and the readings it rests on, is
 
 ## Host contract
 
-- **Files.** A host serves `models.js`, `models-client.js` and `models.css` beside each other at its origin's root,
+- **Files.** A host serves `models.js`, `models-client.js`, `models-ueba.js` and `models.css` beside each other at its origin's root,
   links `models.css` after `account.css` and loads `<script type="module" src="/models.js">` **after**
   `/account.js`. The module needs `tokens.css`, `components.css` and `<html data-app>` (`chronicle`, `haystack`,
   `manure` or `blabber`; another value is refused).
@@ -40,7 +41,9 @@ The design, with the reasons and the readings it rests on, is
   `activity` and the text "Models", in a group of its own between the account entries and "Sign out".
 - **What the module takes from the host** is the outlet, `data-app` and `window.fetch` (taken when the module is
   evaluated, so a host that observes its fetch counts these requests). It asks `/api/models/v1` at the origin's root,
-  with the session's cookie and `Accept: application/json`, and sends nothing else. The index's unit word, the words
+  with the session's cookie and `Accept: application/x-baboon-ueba`, and sends nothing else. A structured answer,
+  including a refusal, must be one complete compact UEBA value of that type, at most 4 MiB. A malformed or proxy
+  response cannot invalidate a session or report a store outage. The index's unit word, the words
   of its third figure and the sentences that differ by service come from `APP_TEXT` in `models-client.js`, by
   `data-app`.
 - **Signed out** there is no outlet: nothing is rendered or asked; the view opens when the outlet appears. On 401 or
@@ -81,11 +84,11 @@ shown, which is why the attribute is read.
 
 ### What a host must do
 
-This unit changes no dashboard and no server. Common to the four: serve the three files as fixed-name entry points;
+Common to the four: serve the four files as fixed-name entry points;
 mount the plane with the service's own authorization, for **every signed-in user**; run `tests/e2e/view.mjs` in the
 browser suite; confirm for the service the sentences of the hold and of a model change (below).
 
-- **Chronicle.** Script and style sheet in `chronicle/web/index.html`; the three files in the shared assets of the
+- **Chronicle.** Script and style sheet in `chronicle/web/index.html`; the four files in the shared assets of the
   Vite configuration, of `nix/pkg/chronicle/web.nix` and of `nix/tests/chronicle-browser.nix`; the server's
   entry-point set. The Activity section "Model usage" becomes "Models": a `section.page.page-narrow` with the embedded
   outlet and, after it, today's live table under the heading "Right now". Chronicle's unit word is "pieces": the
@@ -97,7 +100,7 @@ browser suite; confirm for the service the sentences of the hold and of a model 
 - **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
   server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
   lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
-- **Manure.** Three symbolic links in `manure/web/dashboard/` beside the account's; link and script in `index.html`,
+- **Manure.** Four symbolic links in `manure/web/dashboard/` beside the account's; link and script in `index.html`,
   the script after `account.js`; the menu entry; the names in both of the server's sets and in
   `nix/pkg/manure/package.nix`. `handleRoute` must return for `#models…` as for `#account`. The outlet is made and
   removed with the account's; `models:route` clears the navigation mark.
@@ -203,7 +206,7 @@ each row (`dev/scenarios.js`); the seven pages of the confirmed mockups are scen
 | A gap (`covered` 0 before the last recorded point) | Lines and areas break; a band over the gap's points in all four charts, the legend's note "not recorded", and the rows of "Data" read "not recorded". Points after the last recorded one read "not yet recorded" and have no band |
 | Nothing recorded in the range | Tiles "–"; all four charts read "Nothing was recorded in this range." |
 | A model change inside the range (`marks`) | A dashed line through every chart, named "model changed" |
-| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a count that is null in a recorded point or a number in a gap, a count beyond 2^63, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
+| 503, or a read that fails (no answer in 15 s, another status, no valid UEBA, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a count that is null in a recorded point or a number in a gap, a count beyond 2^63, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
 | An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; its automatic refresh ends |
 | 401, 403 | The notice of "Signed out" above, with "Retry"; the automatic refresh of that resource ends |
 
@@ -342,7 +345,8 @@ node shared/models-web/dev/serve.mjs 8124
 `/?scenario=<name>&theme=light|dark&steps=0`: a scenario names the dashboard, what each resource answers and how
 the view is driven into its state (`dev/scenarios.js`); `steps=0` leaves the view as it opens. The page is a
 stand-in host with the account module beside the view; `window.fetch` is the fake of `dev/fake-server.js`. Answers
-are the mockups' data (`dev/mock/<page>.json`) or named example answers of the plane.
+are the mockups' data (`dev/mock/<page>.json`) or named example answers of the plane. The fake encodes those local
+fixtures with `encodeModelsResponse(path, status, value)` before handing the `Response` to the real client.
 
 **The example answers** exist once, with the plane: `shared/model-http/src/test/resources/models-answer-examples.json`.
 The plane's contract suite proves that file against the plane, byte for byte; this module's suites prove the view
@@ -398,10 +402,16 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
   cut their headers and, with eight columns, their times.
 
-## Verification
+## Regeneration and verification
+
+Edit `shared/models-wire/models/current.baboon` and the projection in `shared/models-wire/models-ueba.ts`, not the
+generated code. With the pinned Baboon compiler (`BABOON` in the backend shell) and the locked `chronicle/web`
+Node dependencies installed, `shared/models-wire/generate.sh` regenerates both languages, checks TypeScript and
+bundles the self-contained `models-ueba.js`. Supply `bigint` in fixture data for exact counts above JS's safe integer
+range. Only the view's display projection rounds such readings to browser numbers.
 
 ```sh
-node --test shared/models-web/tests/models-client.test.mjs shared/models-web/tests/census.test.mjs
+node --test shared/models-web/tests/*.test.mjs
 nix develop .#chronicle --command node shared/models-web/tests/browser.mjs
 nix build .#checks.x86_64-linux.models-web-browser
 ```
