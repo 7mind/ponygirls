@@ -1,7 +1,7 @@
 scalaVersion := "3.9.0"
 organization := "dev.chronicle"
 version := "0.1.0"
-lazy val contractCoassembly = taskKey[File]("Coassemble seven current generated domains with exactly one canonical compiled runtime")
+lazy val contractCoassembly = taskKey[File]("Coassemble the service domains with exactly one canonical compiled runtime")
 lazy val verifySingleBaboonRuntime = taskKey[Unit]("Prove every Baboon runtime class has exactly one compiled classpath owner")
 lazy val verifyBaboonRuntime = taskKey[Unit]("Verify domain runtime sources against the one canonical runtime")
 lazy val baboonRuntime = project.in(file("shared/baboon-runtime")).settings(
@@ -33,7 +33,10 @@ def contractSettings = Seq(
 lazy val serviceContracts = project.in(file("shared/wire")).dependsOn(baboonRuntime).settings(
   scalaVersion := "2.13.18",
   scalacOptions += "-Xsource:3",
-  Compile / unmanagedSourceDirectories := Seq(file("shared/account-wire/generated/scala"), file("shared/models-wire/generated/scala"))
+  Compile / unmanagedSourceDirectories := {
+    val shared = baseDirectory.value.getParentFile
+    Seq("account-wire", "models-wire").map(shared / _ / "generated/scala")
+  }
 )
 lazy val contracts = project.in(file("chronicle/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val haystackContracts = project.in(file("haystack/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
@@ -321,6 +324,7 @@ lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, servi
   contractCoassembly := Def.uncached {
     val compiled = Seq(
       (baboonRuntime / Compile / compile).value,
+      (serviceContracts / Compile / compile).value,
       (contracts / Compile / compile).value,
       (haystackContracts / Compile / compile).value,
       (blabberContracts / Compile / compile).value,
@@ -330,6 +334,7 @@ lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, servi
     )
     val roots = Seq(
       (baboonRuntime / Compile / classDirectory).value,
+      (serviceContracts / Compile / classDirectory).value,
       (contracts / Compile / classDirectory).value,
       (haystackContracts / Compile / classDirectory).value,
       (blabberContracts / Compile / classDirectory).value,
@@ -342,10 +347,11 @@ lazy val root = project.in(file(".")).aggregate(developer, serviceTestkit, servi
     owners.foreach { case (name, found) => require(found.size == 1, "duplicate coassembled class: " + name) }
     val runtime = files.filter(_._2.startsWith("baboon/runtime/"))
     require(runtime.nonEmpty && runtime.forall(_._1.toPath.startsWith(roots.head.toPath)), "noncanonical compiled runtime owner")
-    Seq("chronicle/api/", "haystack/api/", "blabber/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
+    Seq("chronicle/api/", "haystack/api/", "blabber/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/",
+      "ponygirls/accounts/api/", "ponygirls/models/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
     val output = baseDirectory.value / "target" / "contracts-coassembly.jar"
     IO.zip(files.sortBy(_._2), output, Some(315532800000L))
-    streams.value.log.info("Coassembled all seven current domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
+    streams.value.log.info("Coassembled the service domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
     output
   }
 )

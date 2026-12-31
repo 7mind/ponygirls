@@ -31,6 +31,17 @@ final class AccountRepliesSuite extends munit.FunSuite {
   private def respond(status: Status, body: Json): Response[IO] = Response[IO](status).withEntity(body.noSpaces)
   private def reply(cookie: CookieEffect): AccountReply = AccountReply(200, Json.obj(), cookie, None, Vector.empty)
 
+  test("an invalid projection cannot release an issued cookie or a successful status") {
+    val request = Request[IO](Method.GET, Uri.unsafeFromString("/api/account/v1"))
+      .putHeaders("Accept" -> ponygirls.wire.Ueba.MediaType)
+    val malformed = ponygirls.runtime.UebaHttp.projected(Status.Ok, Json.obj()).putHeaders("Set-Cookie" -> "test=private")
+    val response = AccountHttp.serve(request)(IO.pure(malformed)).unsafeRunSync()
+    assertEquals(response.status, Status.InternalServerError)
+    assertEquals(response.headers.get(CIString("Set-Cookie")), None)
+    val error = AccountFrames.result(request, response).unsafeRunSync()
+    assertEquals(error.hcursor.downField("error").get[String]("code").toOption, Some("unavailable"))
+  }
+
   test("a reply that keeps the cookie neither builds nor runs the session-ending effect; one that sets a cookie builds and runs it once") {
     val built = new AtomicInteger
     val ran = new AtomicInteger

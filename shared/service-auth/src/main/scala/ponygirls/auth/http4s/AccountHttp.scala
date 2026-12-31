@@ -2,8 +2,8 @@ package ponygirls.auth.http4s
 
 import cats.effect.IO
 import io.circe.Json
-import org.http4s.{Method, Request, Response}
-import ponygirls.auth.AccountFailure
+import org.http4s.{Method, Request, Response, Status}
+import ponygirls.auth.{AccountFailure, AccountJson}
 import ponygirls.runtime.UebaHttp
 
 /** The provider's callback is a browser navigation, not a call from a first-party API client. */
@@ -25,5 +25,11 @@ object AccountHttp {
     UebaHttp.deliver(response)(AccountWire.encodeResponse(request.method.name, request.uri.path.renderString, _, _))
 
   def serve(request: Request[IO])(action: => IO[Response[IO]]): IO[Response[IO]] =
-    refusal(request).fold(action.map(deliver(request, _)))(IO.pure)
+    refusal(request).fold(action.flatMap { response =>
+      IO(deliver(request, response)).handleErrorWith { _ =>
+        // Never forward cookies or a success status from a reply that failed to encode.
+        IO(System.err.println("account response encoding failed")) *>
+          IO(deliver(request, UebaHttp.projected(Status.InternalServerError, AccountJson.failure("unavailable"))))
+      }
+    })(IO.pure)
 }

@@ -456,8 +456,10 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }}
   test("an imperative request checks availability before consuming its body and again before dispatch") { world() { w =>
     val reads = new AtomicInteger
+    val signup = ponygirls.accounts.api.SignupRequest("", "", "", "", "", false)
+    val invalidSignup = fs2.Stream.emits(ponygirls.wire.Ueba.encode(ponygirls.accounts.api.SignupRequest.codecUeba, signup)).covary[IO]
     val request = w.request(Method.POST, "/api/account/v1/signup", None, json*).withBodyStream(
-      fs2.Stream.eval(IO { reads.incrementAndGet(); w.snapshot.set(switchedOff) }).drain ++ bytes("{}"))
+      fs2.Stream.eval(IO { reads.incrementAndGet(); w.snapshot.set(switchedOff) }).drain ++ invalidSignup)
     val before = w.store.transactions.get
     def send() = {
       val (response, body) = w.send(request).unsafeRunSync()
@@ -465,7 +467,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }
     assertEquals(send(), (Status.NotFound, Some("not-found"), 0, 0, 0))
     w.snapshot.set(selfService)
-    val (active, body) = w.send(request.withBodyStream(bytes("{}"))).unsafeRunSync()
+    val (active, body) = w.send(request.withBodyStream(invalidSignup)).unsafeRunSync()
     assertEquals((active.status, code(body)), (Status.BadRequest, Some("invalid")))
     assertEquals(send(), (Status.NotFound, Some("not-found"), 1, 0, 0))
   }}
@@ -534,7 +536,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     world(Defaults.copy(respond = stored)) { w =>
       check(w, w.login("alice"))
       val (response, body) = w.run(Method.GET, "/api/account/v2", None, read*)
-      assertEquals(response.headers.headers, stored(response.status, body).headers.headers)
+      val payload = AccountWire.encodeResponse("GET", "/api/account/v2", response.status.code, body)
+      val expected = stored(response.status, body).withEntity(payload).putHeaders("Content-Type" -> ponygirls.wire.Ueba.MediaType)
+      assertEquals(response.headers.headers, expected.headers.headers)
     }
   }
   test("advertised and accepted scopes are the one scope that issued tokens carry") { world() { w =>
