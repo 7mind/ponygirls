@@ -624,6 +624,29 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     }}
   // Regression: direct path-mode navigation previously ignored the dashboard session.
   // Behavioral/blackbox with a controlled store (memory or PostgreSQL) and filesystem dependencies.
+  test("a refused browser document renders the failure status instead of downloading a binary API error") { run { (f,h) =>
+    val host = Header.Raw(CIString("Host"),"localhost:47329")
+    val html = Header.Raw(CIString("Accept"),"text/html,application/xhtml+xml,*/*;q=0.8")
+    val page = navigated(request(Method.GET,"/").putHeaders(host,html))
+    val api = page.putHeaders(TestWire.accept)
+    for
+      refused <- h.app.run(page)
+      text <- refused.as[String]
+      typed <- h.app.run(api)
+      body <- TestWire.answer(typed)
+      _ <- IO {
+        assertEquals(typed.status.code,400)
+        assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.BadHost)
+        assertEquals(refused.status,typed.status)
+        assertEquals(headerOf(typed,"Content-Type"),Some(Ueba.MediaType))
+        assert(headerOf(refused,"Content-Type").exists(_.startsWith("text/plain")))
+        assertEquals(text,refused.status.reason)
+        assertEquals(headerOf(refused,"Cache-Control"),Some("no-store"))
+        assertEquals(headerOf(refused,"X-Content-Type-Options"),Some("nosniff"))
+        assertEquals(cookiesSet(refused),Vector.empty)
+      }
+    yield ()
+  }}
   test("internal document navigation exchanges a human session for a scoped grant, never raw management access") { run { (f,h) =>
     val bytes = Exact.utf8("internal navigation fixture")
     def navigate(path: String,cookie: Option[String]): Request[IO] =

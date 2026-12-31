@@ -552,13 +552,14 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
             response
           }
     }
-  private def acceptsViewer(req: Request[IO]): Boolean =
-    header(req,"Accept").exists(_.split(",").exists { offer =>
+  private def acceptsViewer(req: Request[IO]): Boolean = header(req,"Accept").exists(acceptsHtml)
+  private def acceptsHtml(value: String): Boolean =
+    value.split(",").exists { offer =>
       val parts = offer.split(";").map(_.trim.toLowerCase(java.util.Locale.ROOT))
       parts.headOption.contains("text/html") && parts.drop(1).filter(_.startsWith("q=")).forall { q =>
         q.drop(2).toDoubleOption.exists(v => v > 0 && v <= 1)
       }
-    })
+    }
   /** Display label and preview renderer of a file, by name or extension. `viewer` is the viewer shell's `data-kind`;
     * HTML alone has none and is always served as the page it is. */
   private final case class FileType(label: String,viewer: Option[String])
@@ -963,7 +964,16 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
           System.err.println("manure internal invariant violation: " + (if accounts then "account" else "models") + " response encoding failed")
           encode(refused(DomainError("unavailable")).withStatus(Status.InternalServerError).removeHeader(CIString("Retry-After")))
         }}
-    sent.map(secure(_,content))
+    sent.map { reply =>
+      // Browsers download unknown binary types even on 4xx responses. Only replace the error
+      // representation of a page load; never reflect a request value in a document.
+      val navigation = reply.status.code >= 400 && reply.headers.get(CIString("Content-Type")).exists(_.head.value == Ueba.MediaType) &&
+        req.headers.get(CIString("Sec-Fetch-Mode")).exists(_.head.value == "navigate") &&
+        req.headers.get(CIString("Sec-Fetch-Dest")).exists(_.head.value == "document") &&
+        req.headers.get(CIString("Accept")).exists(values => values.tail.isEmpty && acceptsHtml(values.head.value))
+      val rendered = if navigation then reply.removeHeader(CIString("Content-Type")).withEntity(reply.status.reason) else reply
+      secure(rendered,content)
+    }
   /** The same response-stream counter as MaxActiveRequests, but the overload reply depends on the plane. */
   private[manure] def admitted: IO[HttpApp[IO]] =
     org.http4s.server.middleware.ConcurrentRequests.app[IO](_ => IO.unit,_ => IO.unit).map { count =>

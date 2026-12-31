@@ -7,7 +7,9 @@
 > artifact root takes `ContentEnvelope`. Both answer `ServerEnvelope`. A raw chunk still carries file bytes:
 > success answers `ChunkReceipt`, failure `ServerEnvelope`, as for errors on downloads. Echo the request id of a
 > decoded command, including an unsupported version; use the nil UUID when none was decoded. Normal forms,
-> navigation, range reads and downloads keep their own request formats. JSON text in editable values, CLI output,
+> navigation, range reads and downloads keep their own request formats. A browser document navigation accepting
+> HTML gets an inert plain-text HTTP reason instead of a binary error download. The status and security headers
+> are unchanged. This does not change API error envelopes. JSON text in editable values, CLI output,
 > MCP, stored hashes, receipts, pending uploads and their replay semantics are unchanged.
 >
 > Account and Models requests on the management host use the same `Accept` and UEBA replies, with the method,
