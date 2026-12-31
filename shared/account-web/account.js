@@ -2025,7 +2025,7 @@ export function installAccountUI(environment) {
               h('dt', {}, 'Registered'), h('dd', {}, dateNode(user.createdAt, DATE_TIME_FORMAT), ' · from sign-up'),
               h('dt', {}, 'Two-factor'), h('dd', {}, user.totpRequired ? 'Required at every sign-in' : 'Recovery only (no code at sign-in)')),
             h('p', { class: 'xs' }, 'Both values were entered by the applicant. Confirm who the person is through a channel you trust before approving.')],
-          run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+          run: async () => afterAction(await act('approve-user', user.id, { distinctFrom: null }, null), `${name} approved`) });
       }
       // A provider sign-in that waits for approval: the application of a first sign-in (Approve, Reject), or an account in
       // use that the rules now send to review (Approve). The identity can be assigned to a declared user instead: the
@@ -2051,7 +2051,7 @@ export function installAccountUI(environment) {
             h('div', { class: 'stack-sm' }, h('div', { class: 'row row-between' }, h('strong', {}, 'Link to a declared user instead'), copy),
               h('pre', { class: 'code-block', 'data-account-identity-fragment': true }, fragment),
               h('p', { class: 'xs' }, 'Add this to “identities” of the user in server configuration.'), copyStatus)])],
-          run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+          run: async () => afterAction(await act('approve-user', user.id, { distinctFrom: null }, null), `${name} approved`) });
         opened.element.classList.add('dialog-wide');
       }
       function confirmReject(user) {
