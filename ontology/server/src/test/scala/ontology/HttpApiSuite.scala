@@ -10,6 +10,7 @@ import ontology.domain.Fault
 import ontology.http.{CompiledToolSchemas, HttpApi, Mcp}
 import org.http4s.*
 import org.typelevel.ci.CIString
+import ponygirls.wire.Ueba
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
 import java.time.Clock
@@ -50,39 +51,77 @@ final class HttpApiSuite extends FunSuite {
     val schemas = new CompiledToolSchemas
     new HttpApi(authentication(), service, new Mcp(service, schemas), None, logstage.IzLogger(), () => java.util.UUID.randomUUID()).routes.orNotFound
   }
-  private def request(method: Method, path: String, body: Json, auth: List[String], media: String): Request[IO] = {
-    val headers = List(Header.Raw(CIString("Host"), "ontology.example"), Header.Raw(CIString("Origin"), origin), Header.Raw(CIString("X-Ontology-Version"), "0.1.0"), Header.Raw(CIString("Content-Type"), media)) ++ auth.map(Header.Raw(CIString("Authorization"), _))
-    Request[IO](method = method, uri = Uri.unsafeFromString(path), headers = Headers(headers)).withBodyStream(fs2.Stream.emits(body.noSpaces.getBytes(UTF_8)).covary[IO])
+  private def request(path: String, token: Option[String]): Request[IO] = {
+    val headers = List(Header.Raw(CIString("Host"), "ontology.example"), Header.Raw(CIString("Origin"), origin), Header.Raw(CIString("X-Ontology-Version"), "0.1.0")) ++
+      token.toList.map(t => Header.Raw(CIString("Authorization"), "Bearer " + t))
+    Request[IO](uri = Uri.unsafeFromString(path), headers = Headers(headers))
   }
   private def run[A](value: IO[A]): A = value.unsafeRunSync()(runtime)
-  private def readPayload(scope: String): Json = Wire.encode(ReadRequest.codecJson, ReadRequest(scope, ReadView.Current, Nil, None, 10))
+  private def readPayload(scope: String): ReadRequest = ReadRequest(scope, ReadView.Current, Nil, None, 10)
+  private def read(scope: String): Request[IO] = TestHttp.post(request("/api/v1/read", Some(agentToken)), ReadRequest.codecUeba, readPayload(scope))
+  private def refused(response: Response[IO], status: Status): Unit = {
+    assertEquals(response.status, status)
+    assertEquals(run(response.body.compile.toList), List.empty[Byte])
+    assert(response.headers.headers.exists(h => h.name == CIString("Cache-Control") && h.value.contains("no-store")))
+    assert(!response.headers.headers.exists(_.name == CIString("Set-Cookie")))
+  }
 
   test("current typed read carries authenticated identity and scope") {
     val service = new Service
-    val response = run(application(service)(request(Method.POST, "/api/v1/read", readPayload("owned"), List("Bearer " + agentToken), "application/json")))
+    val response = run(application(service)(read("owned")))
     assertEquals(response.status, Status.Ok)
     assertEquals(service.reads, 1)
-    val result = Wire.decode(ReadResult.codecJson, Wire.parse(run(response.body.compile.to(Array))))
+    val result = run(TestHttp.decode(response, ReadResult.codecUeba))
     assertEquals(result.scope, "owned")
   }
-  test("UTF8 JSON charset is accepted") {
-    val service = new Service
-    val response = run(application(service)(request(Method.POST, "/api/v1/read", readPayload("owned"), List("Bearer " + agentToken), "application/json; charset=utf-8")))
-    assertEquals(response.status, Status.Ok)
-    assertEquals(service.reads, 1)
+  test("old Accept and Content-Type values are refused before service or login effects") {
+    val service = new Service; val app = application(service)
+    val login = TestHttp.post(request("/api/v1/login", None), LoginRequest.codecUeba, LoginRequest(humanToken))
+    val versions = request("/api/v1/versions", None).removeHeader(CIString("X-Ontology-Version"))
+    val versionResult = run(TestHttp.decode(run(app(TestHttp.accept(versions))), VersionInfo.codecUeba))
+    assert(versionResult.supported.contains(versionResult.current))
+    for (base <- List(read("owned"), login, TestHttp.accept(versions))) {
+      val missing = base.removeHeader(CIString("Accept"))
+      refused(run(app(missing)), Status.NotAcceptable)
+      for (accept <- List("*/*", "application/json", Ueba.MediaType + ", application/json"))
+        refused(run(app(base.putHeaders(Header.Raw(CIString("Accept"), accept)))), Status.NotAcceptable)
+      refused(run(app(base.withHeaders(Headers(base.headers.headers :+ Header.Raw(CIString("Accept"), Ueba.MediaType))))), Status.NotAcceptable)
+    }
+    for (base <- List(read("owned"), login)) {
+      refused(run(app(base.removeHeader(CIString("Content-Type")))), Status.UnsupportedMediaType)
+      for (media <- List("application/json", "application/json; charset=utf-8", Ueba.MediaType + "; charset=utf-8"))
+        refused(run(app(base.putHeaders(Header.Raw(CIString("Content-Type"), media)))), Status.UnsupportedMediaType)
+      refused(run(app(base.withHeaders(Headers(base.headers.headers :+ Header.Raw(CIString("Content-Type"), Ueba.MediaType))))), Status.UnsupportedMediaType)
+      refused(run(app(base.putHeaders(Header.Raw(CIString("Content-Encoding"), "gzip")))), Status.UnsupportedMediaType)
+    }
+    assertEquals(service.reads, 0)
+  }
+  test("JSON disguised as UEBA, malformed Unicode, NUL and truncated messages fail before dispatch") {
+    val service = new Service; val app = application(service)
+    val bytes = Ueba.encode(ReadRequest.codecUeba, readPayload("owned"))
+    val invalidUtf8 = bytes.updated(bytes.indexOf('o'.toByte), 0xff.toByte)
+    val nul = Ueba.encode(ReadRequest.codecUeba, readPayload("owned").copy(cursor = Some("bad\u0000cursor")))
+    val old = Wire.encode(ReadRequest.codecJson, readPayload("owned")).noSpaces.getBytes(UTF_8)
+    List(bytes.dropRight(1), invalidUtf8, nul, old).foreach { payload =>
+      val response = run(app(read("owned").withEntity(payload).putHeaders(Header.Raw(CIString("Content-Type"), Ueba.MediaType))))
+      assertEquals(response.status, Status.BadRequest)
+      assertEquals(run(TestHttp.decode(response, Failure.codecUeba)).code, "bad-envelope")
+    }
+    assertEquals(service.reads, 0)
   }
   test("wrong scope and caller-supplied identity cannot reach a successful read") {
     val service = new Service; val app = application(service)
-    val denied = run(app(request(Method.POST, "/api/v1/read", readPayload("other"), List("Bearer " + agentToken), "application/json")))
+    val denied = run(app(read("other")))
     assertEquals(denied.status, Status.Forbidden)
-    val extra = readPayload("owned").mapObject(_.add("actor", Json.fromString("viewer")))
-    val malformed = run(app(request(Method.POST, "/api/v1/read", extra, List("Bearer " + agentToken), "application/json")))
+    assertEquals(run(TestHttp.decode(denied, Failure.codecUeba)).code, "forbidden")
+    val extra = Ueba.encode(ReadRequest.codecUeba, readPayload("owned")) ++ Ueba.encode(Actor.codecUeba, human.actor)
+    val malformed = run(app(read("owned").withEntity(extra).putHeaders(Header.Raw(CIString("Content-Type"), Ueba.MediaType))))
     assertEquals(malformed.status, Status.BadRequest)
     assertEquals(service.reads, 0)
   }
   test("future, absent and duplicate domain-version headers are rejected") {
     val service = new Service; val app = application(service)
-    val base = request(Method.POST, "/api/v1/read", readPayload("owned"), List("Bearer " + agentToken), "application/json")
+    val base = read("owned")
     val without = base.headers.headers.filterNot(_.name == CIString("X-Ontology-Version"))
     List(List.empty[String], List("9.0.0"), List("0.1.0", "0.1.0")).foreach { versions =>
       val headers = Headers(without ++ versions.map(Header.Raw(CIString("X-Ontology-Version"), _)))
@@ -91,14 +130,14 @@ final class HttpApiSuite extends FunSuite {
     assertEquals(service.reads, 0)
   }
   test("Human bearer is not a browser presentation request") {
-    val body = Wire.encode(PresentRequest.codecJson, PresentRequest("owned", Nil, 0L))
-    val response = run(application(new Service)(request(Method.POST, "/api/v1/present", body, List("Bearer " + humanToken), "application/json")))
+    val body = TestHttp.post(request("/api/v1/present", Some(humanToken)), PresentRequest.codecUeba, PresentRequest("owned", Nil, 0L))
+    val response = run(application(new Service)(body))
     assertEquals(response.status, Status.Forbidden)
   }
   test("REST ingress creates server request identities rather than adopting client headers") {
     val service = new Service; val app = application(service)
     val supplied = java.util.UUID.randomUUID()
-    val input = request(Method.POST, "/api/v1/read", readPayload("owned"), List("Bearer " + agentToken), "application/json")
+    val input = read("owned")
       .putHeaders(Header.Raw(CIString("X-Request-ID"), supplied.toString))
     assertEquals(run(app(input)).status, Status.Ok)
     assertEquals(run(app(input)).status, Status.Ok)
@@ -114,9 +153,9 @@ final class HttpApiSuite extends FunSuite {
   test("MCP tool service calls retain revalidated bearer ingress") {
     val service = new Service
     val body = Json.obj("jsonrpc" -> Json.fromString("2.0"), "id" -> Json.fromInt(1), "method" -> Json.fromString("tools/call"),
-      "params" -> Json.obj("name" -> Json.fromString("graph_read"), "arguments" -> readPayload("owned")))
-    val req = request(Method.POST, "/mcp", body, List("Bearer " + agentToken), "application/json")
-      .putHeaders(Header.Raw(CIString("Accept"), "application/json, text/event-stream"))
+      "params" -> Json.obj("name" -> Json.fromString("graph_read"), "arguments" -> Wire.encode(ReadRequest.codecJson, readPayload("owned"))))
+    val req = TestHttp.mcp(request("/mcp", Some(agentToken)), body)
+      .putHeaders(Header.Raw(CIString("Content-Type"), "application/json; charset=utf-8"))
     assertEquals(run(application(service)(req)).status, Status.Ok)
     assertEquals(service.calls.size, 1)
     assertEquals(service.calls.head.ingress.transport, RequestTransport.Bearer)
@@ -124,11 +163,11 @@ final class HttpApiSuite extends FunSuite {
   }
   test("logged-in Human presentation passes a typed cookie review call to the service") {
     val service = new Service; val app = application(service)
-    val login = request(Method.POST, "/api/v1/login", Wire.encode(LoginRequest.codecJson, LoginRequest(humanToken)), Nil, "application/json")
+    val login = TestHttp.post(request("/api/v1/login", None), LoginRequest.codecUeba, LoginRequest(humanToken))
     val session = run(app(login))
     assertEquals(session.status, Status.Ok)
     val cookie = session.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
-    val present = request(Method.POST, "/api/v1/present", Wire.encode(PresentRequest.codecJson, PresentRequest("owned", Nil, 0L)), Nil, "application/json")
+    val present = TestHttp.post(request("/api/v1/present", None), PresentRequest.codecUeba, PresentRequest("owned", Nil, 0L))
       .putHeaders(Header.Raw(CIString("Cookie"), cookie), Header.Raw(CIString("X-Ontology-Actor"), human.actor.id))
     val missingActor = present.withHeaders(Headers(present.headers.headers.filterNot(_.name == CIString("X-Ontology-Actor"))))
     assertEquals(run(app(missingActor)).status, Status.Forbidden)
@@ -141,7 +180,7 @@ final class HttpApiSuite extends FunSuite {
   }
   test("MCP rejects even unrelated cookies") {
     val body = Json.obj("jsonrpc" -> Json.fromString("2.0"), "id" -> Json.fromInt(1), "method" -> Json.fromString("tools/list"))
-    val req = request(Method.POST, "/mcp", body, List("Bearer " + agentToken), "application/json").putHeaders(Header.Raw(CIString("Cookie"), "unrelated=value"), Header.Raw(CIString("Accept"), "application/json, text/event-stream"))
+    val req = TestHttp.mcp(request("/mcp", Some(agentToken)), body).putHeaders(Header.Raw(CIString("Cookie"), "unrelated=value"))
     assertEquals(run(application(new Service)(req)).status, Status.Unauthorized)
   }
 }

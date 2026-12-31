@@ -54,6 +54,8 @@ All fields are required. This is an illustrative configuration, not production s
 
 The service must explicitly grant the selected scope. The worker identity must be an Agent with Read; the collector must be a Collector with Capture. The source namespace is the collector **credential ID**, not its actor ID. Semantic `workContext` must be configured on the service. Credentials are independently checked; failure never substitutes one identity for the other. Keep token files private. Reads are bounded and reject nonregular files; token encoding is base64url text with at most one trailing newline.
 
+Use the matching [UEBA-only Ontology server](../README.md#http-compatibility). `http.maxRequestBytes` and `http.maxResponseBytes` bound the compact binary bodies. Canonical capsule digest inputs and capture content retain their existing formats. A missing, malformed or old-format receipt does not establish that a write failed; there is no JSON fallback.
+
 This extension does not automatically expose mutation tools. The service's `/mcp` endpoint supplies `graph_find`, `graph_read` and `graph_apply` separately, under an explicitly configured Agent credential and its actual capabilities. Collector configuration is not permission to mutate the graph or issue Human judgments.
 
 ## Capture and lifecycle contract

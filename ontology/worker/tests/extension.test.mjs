@@ -6,6 +6,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import extension from '../.cache/worker/src/extension.js';
+import { encodeUeba, UEBA_MEDIA_TYPE } from '../.cache/generated/typescript/BaboonSharedRuntime.js';
+import { Failure } from '../.cache/generated/typescript/ontology/api/index.js';
 
 function host(path) {
   const handlers = new Map(); const statuses = [];
@@ -57,8 +59,8 @@ test('unavailable alignment returns ordinary full context unchanged and emits no
   const requests = [];
   const server = createServer((request, response) => {
     requests.push({ path: request.url, method: request.method });
-    response.writeHead(503, { 'Content-Type': 'application/json', 'X-Ontology-Version': '0.1.0' });
-    response.end('{"code":"unavailable","message":"fixture unavailable"}');
+    response.writeHead(503, { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Ontology-Version': '0.1.0' });
+    response.end(encodeUeba(Failure.binCodec(), new Failure('unavailable', 'fixture unavailable')));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const directory = await mkdtemp(join(tmpdir(), 'ontology-worker-extension-'));

@@ -9,13 +9,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { captureSourceId } from '../.cache/worker/src/capture.js';
 import extension from '../.cache/worker/src/extension.js';
 import * as C from '../.cache/generated/typescript/ontology/api/index.js';
-import { BaboonCodecContext } from '../.cache/generated/typescript/BaboonSharedRuntime.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '../.cache/generated/typescript/BaboonSharedRuntime.js';
 
 const root = process.env.ONTOLOGY_PI_SDK_ROOT;
 if (typeof root !== 'string') throw Error('explicit SDK root required');
 const sdk = await import(pathToFileURL(resolve(root, 'dist/index.js')).href);
 const encode = (codec, value) => codec.encode(BaboonCodecContext.Default, value);
-const decode = (codec, value) => codec.decode(BaboonCodecContext.Default, value);
 const sha = value => createHash('sha256').update(value).digest('hex');
 
 async function listen(handler) {
@@ -29,11 +28,11 @@ async function listen(handler) {
 async function body(request) {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks);
 }
-function json(response, codec, value) {
-  response.writeHead(200, { 'Content-Type': 'application/json', 'X-Ontology-Version': '0.1.0' });
-  response.end(JSON.stringify(encode(codec, value)));
+function reply(response, message, value) {
+  response.writeHead(200, { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Ontology-Version': '0.1.0' });
+  response.end(encodeUeba(message.binCodec(), value));
 }
 
 test('actual SDK captures finalized native messages and injects only request-local derived context', { timeout: 60_000 }, async () => {
@@ -50,25 +49,31 @@ test('actual SDK captures finalized native messages and injects only request-loc
   const service = await listen(async (request, response) => {
     const operation = request.url.split('/').at(-1); order.push(operation);
     const isCollector = request.headers.authorization === 'Bearer ' + collectorToken;
-    if (operation === 'whoami') return json(response, C.Identity.jsonCodec(),
+    assert.equal(request.headers.accept, UEBA_MEDIA_TYPE);
+    if (operation === 'whoami') return reply(response, C.Identity,
       new C.Identity(isCollector ? collector : agent, ['scope'], isCollector ? [C.Capability.Capture] : [C.Capability.Read]));
+    assert.equal(request.headers['content-type'], UEBA_MEDIA_TYPE);
     const raw = await body(request);
+    assert(raw.length <= 8192);
     if (operation === 'ingest') {
-      assert(isCollector); const value = decode(C.IngestRequest.jsonCodec(), raw); captures.push(value); frontier++;
-      return json(response, C.IngestResult.jsonCodec(), new C.IngestResult('scope', value.requestId, value.eventId, 'collector-credential', new C.Ref(captureSourceId('collector-credential', value.eventId), 1), [], frontier, false));
+      assert(isCollector); const value = decodeUeba(C.IngestRequest.binCodec(), raw); captures.push(value); frontier++;
+      return reply(response, C.IngestResult, new C.IngestResult('scope', value.requestId, value.eventId, 'collector-credential', new C.Ref(captureSourceId('collector-credential', value.eventId), 1), [], frontier, false));
     }
-    if (operation === 'status') return json(response, C.CurationStatus.jsonCodec(), new C.CurationStatus('scope', frontier * 2n, frontier, frontier, C.CurationState.Idle, undefined, frontier * 2n, undefined));
+    if (operation === 'status') {
+      assert.equal(decodeUeba(C.ScopeRequest.binCodec(), raw).scope, 'scope');
+      return reply(response, C.CurationStatus, new C.CurationStatus('scope', frontier * 2n, frontier, frontier, C.CurationState.Idle, undefined, frontier * 2n, undefined));
+    }
     if (operation === 'capsule') {
-      const input = decode(C.CapsuleRequest.jsonCodec(), raw);
+      const input = decodeUeba(C.CapsuleRequest.binCodec(), raw);
       const payload = new C.CapsulePayload('scope', 'work', context(input.reportedContext), cut(), input.previousCapsuleId,
         new C.CapsulePolicyIdentity('fixture-policy', sha('policy')), [], new C.CapsuleManifest([], [], []), 'controlled-derived-capsule');
       const value = new C.Capsule(randomUUID(), input.requestId, agent, payload, sha(JSON.stringify(encode(C.CapsulePayload.jsonCodec(), payload))),
         new C.CapsuleLimits(100, 8192), new Date().toISOString(), trace());
-      capsules.set(value.id, value); return json(response, C.Capsule.jsonCodec(), value);
+      capsules.set(value.id, value); return reply(response, C.Capsule, value);
     }
     if (operation === 'delivery') {
-      const input = decode(C.DeliveryRequest.jsonCodec(), raw); deliveries.push(input);
-      return json(response, C.DeliveryReceipt.jsonCodec(), new C.DeliveryReceipt(randomUUID(), input.requestId, agent, input.scope, input.capsuleId,
+      const input = decodeUeba(C.DeliveryRequest.binCodec(), raw); deliveries.push(input);
+      return reply(response, C.DeliveryReceipt, new C.DeliveryReceipt(randomUUID(), input.requestId, agent, input.scope, input.capsuleId,
         input.capsulePayloadDigest, input.workContext, context(input.reportedContext), input.boundary, input.reportedAt, input.reportedBoundaryPayload,
         new Date().toISOString(), trace(), capsules.get(input.capsuleId).payload.cut, C.DeliveryCutComparison.SameGraphAndCoverage));
     }
@@ -76,7 +81,7 @@ test('actual SDK captures finalized native messages and injects only request-loc
   });
   const provider = await listen(async (request, response) => {
     assert.equal(request.url, '/v1/chat/completions');
-    providerRequests.push(await body(request)); order.push('provider');
+    providerRequests.push(JSON.parse((await body(request)).toString('utf8'))); order.push('provider');
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const first = providerRequests.length === 1;
     for (const chunk of [

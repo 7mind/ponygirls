@@ -1,11 +1,7 @@
-import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
-import { parseJson } from '../../web/src/json.js';
-import { WireValidation, type WireCodecIdentity } from '../../web/src/wire-validation.js';
+import { UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { Failure } from '../../generated/typescript/ontology/api/index.js';
+import { WireValidation, type Message } from '../../web/src/wire-validation.js';
 
-export interface Codec<T> extends WireCodecIdentity {
-  encode(context: BaboonCodecContext, value: T): unknown;
-  decode(context: BaboonCodecContext, value: unknown): T;
-}
 export type Operation = 'whoami' | 'scopes' | 'find' | 'read' | 'status' | 'apply' | 'ingest' | 'capsule' | 'delivery';
 export type RequestOutcome = 'not-sent' | 'rejected' | 'unknown';
 export class WorkerFailure extends Error {
@@ -44,7 +40,7 @@ async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Pro
   try { return await Promise.race([operation(), cancelled]); }
   finally { signal.removeEventListener('abort', abort); }
 }
-async function responseJson(response: Response, maxBytes: number, signal: AbortSignal): Promise<unknown> {
+async function responseBytes(response: Response, maxBytes: number, signal: AbortSignal): Promise<Uint8Array> {
   if (response.body === null) throw new WorkerFailure('empty-response', 'unknown');
   const reader = response.body.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
@@ -63,7 +59,7 @@ async function responseJson(response: Response, maxBytes: number, signal: AbortS
     const bytes = new Uint8Array(length);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    return bytes;
   } finally {
     cancel();
     signal.removeEventListener('abort', cancel);
@@ -73,17 +69,17 @@ async function responseJson(response: Response, maxBytes: number, signal: AbortS
 export class OntologyHttp {
   constructor(private readonly settings: HttpSettings, private readonly credentials: Credentials,
     private readonly fetcher: typeof fetch, private readonly validation: WireValidation) { validateHttp(settings); }
-  get<T>(operation: 'whoami' | 'scopes', output: Codec<T>, signal: AbortSignal): Promise<T> {
+  get<T>(operation: 'whoami' | 'scopes', output: Message<T>, signal: AbortSignal): Promise<T> {
     return this.request(operation, undefined, output, signal);
   }
-  post<I, O>(operation: Exclude<Operation, 'whoami' | 'scopes'>, value: I, input: Codec<I>, output: Codec<O>, signal: AbortSignal): Promise<O> {
-    let body: string;
-    try { body = JSON.stringify(this.validation.normalize(input, input.encode(BaboonCodecContext.Default, value))); }
+  post<I, O>(operation: Exclude<Operation, 'whoami' | 'scopes'>, value: I, input: Message<I>, output: Message<O>, signal: AbortSignal): Promise<O> {
+    let body: Uint8Array<ArrayBuffer>;
+    try { body = this.validation.encode(input, value); }
     catch { throw new WorkerFailure('invalid-request', 'not-sent'); }
-    if (Buffer.byteLength(body, 'utf8') > this.settings.maxRequestBytes) throw new WorkerFailure('request-capacity', 'not-sent');
+    if (body.byteLength > this.settings.maxRequestBytes) throw new WorkerFailure('request-capacity', 'not-sent');
     return this.request(operation, body, output, signal);
   }
-  private async request<T>(operation: Operation, body: string | undefined, output: Codec<T>, caller: AbortSignal): Promise<T> {
+  private async request<T>(operation: Operation, body: Uint8Array<ArrayBuffer> | undefined, output: Message<T>, caller: AbortSignal): Promise<T> {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(this.settings.deadlineMs)]);
     let dispatched = false;
     try {
@@ -93,24 +89,25 @@ export class OntologyHttp {
       dispatched = true;
       const response = await bounded(() => this.fetcher(this.settings.origin + '/api/v1/' + operation, {
         method: body === undefined ? 'GET' : 'POST', body,
-        headers: { 'Content-Type': 'application/json', 'X-Ontology-Version': API_VERSION,
+        headers: { Accept: UEBA_MEDIA_TYPE, 'X-Ontology-Version': API_VERSION,
+          ...(body === undefined ? {} : { 'Content-Type': UEBA_MEDIA_TYPE }),
           Origin: this.settings.origin, Authorization: 'Bearer ' + token },
         credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
       }), signal);
       if (response.headers.get('X-Ontology-Version') !== API_VERSION ||
-          !/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+          response.headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE) {
         void response.body?.cancel().catch(() => {});
         throw new WorkerFailure('invalid-response-envelope', 'unknown');
       }
-      const json = await responseJson(response, this.settings.maxResponseBytes, signal);
+      const bytes = await responseBytes(response, this.settings.maxResponseBytes, signal);
       if (!response.ok) {
-        const code = typeof json === 'object' && json !== null && 'code' in json && typeof json.code === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(json.code)
-          ? json.code : 'request-rejected';
+        const failure = this.validation.decode(Failure, bytes);
+        const code = /^[a-z][a-z0-9-]{0,63}$/.test(failure.code) ? failure.code : 'request-rejected';
         const readOnly = ['whoami', 'scopes', 'find', 'read', 'status'].includes(operation);
         const beforeCapsuleWrite = operation === 'capsule' && code === 'stale-frontier';
         throw new WorkerFailure(code, readOnly || beforeCapsuleWrite ? 'rejected' : 'unknown');
       }
-      return output.decode(BaboonCodecContext.Default, this.validation.normalize(output, json));
+      return this.validation.decode(output, bytes);
     } catch (error) {
       if (error instanceof WorkerFailure && (dispatched || error.outcome === 'not-sent')) throw error;
       throw new WorkerFailure(dispatched ? 'transport-outcome-unknown' : 'request-unavailable', dispatched ? 'unknown' : 'not-sent');

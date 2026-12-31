@@ -3,9 +3,9 @@ import { mkdir, mkdtemp, writeFile, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { preview } from 'vite';
-import { chromium, type Page, type Route } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import * as C from '../src/contracts.js';
-import type { Codec } from '../src/client.js';
+import { decode, reply, requestBytes } from './wire.js';
 import { checkTheme, checkNarrowLayout, type ThemeObservation } from './theme.js';
 import { assessmentRecords } from './assessment-fixture.js';
 
@@ -78,12 +78,9 @@ let saved: C.Presentation | undefined;
 let droppedAcknowledgment = false;
 let mismatchedChoice = false;
 let preparedCount = 0;
-const committed = new Map<string, { input: unknown; judgment: C.Judgment }>();
+const committed = new Map<string, { input: Buffer; judgment: C.Judgment }>();
 let badScope = false;
-const submissions: unknown[] = [];
-const encode = <T>(codec: Codec<T>, value: T): unknown => codec.encode(C.BaboonCodecContext.Default, value);
-const decode = <T>(codec: Codec<T>, value: unknown): T => codec.decode(C.BaboonCodecContext.Default, value);
-const reply = <T>(route: Route, codec: Codec<T>, value: T, status: number) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(encode(codec, value)), headers: { 'Cache-Control': 'no-store' } });
+const submissions: Buffer[] = [];
 const server = await preview({ root, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
 const address = server.httpServer.address();
 assert(address !== null && typeof address === 'object');
@@ -97,29 +94,27 @@ try {
   await page.route('**/api/v1/*', async route => {
     const request = route.request();
     const operation = new URL(request.url()).pathname.split('/').at(-1);
-    assert.equal(request.headers()['x-ontology-version'], '0.1.0');
-    const body = request.postData();
-    const data: unknown = body === null ? null : JSON.parse(body);
+    const data = requestBytes(request);
     if (operation === 'login') {
-      assert.equal(typeof decode(C.LoginRequest.jsonCodec(), data).token, 'string');
+      assert.equal(typeof decode(C.LoginRequest, data).token, 'string');
       authenticated = true;
-      return reply(route, C.LoginResult.jsonCodec(), new C.LoginResult(identity, versions), 200);
+      return reply(route, C.LoginResult, new C.LoginResult(identity, versions), 200);
     }
-    if (!authenticated) return reply(route, C.Failure.jsonCodec(), new C.Failure('unauthorized', 'Fixture authentication required'), 401);
-    if (operation === 'limits') return reply(route, C.QueryLimitsResult.jsonCodec(), new C.QueryLimitsResult(100), 200);
-    if (operation === 'whoami') return reply(route, C.Identity.jsonCodec(), identity, 200);
+    if (!authenticated) return reply(route, C.Failure, new C.Failure('unauthorized', 'Fixture authentication required'), 401);
+    if (operation === 'limits') return reply(route, C.QueryLimitsResult, new C.QueryLimitsResult(100), 200);
+    if (operation === 'whoami') return reply(route, C.Identity, identity, 200);
     assert.equal(request.headers()['x-ontology-actor'], human.id);
     if (operation === 'scopes') {
       const a = new C.ScopeSummary('a', generation, 3n, 2n, C.CurationState.Running, undefined, generation, 4n, pendingAttempt);
       const b = new C.ScopeSummary('b', 0n, 0n, 0n, C.CurationState.Idle, undefined, 0n, undefined, undefined);
-      return reply(route, C.ScopesResult.jsonCodec(), new C.ScopesResult([a, b]), 200);
+      return reply(route, C.ScopesResult, new C.ScopesResult([a, b]), 200);
     }
     if (operation === 'status') {
-      const input = decode(C.ScopeRequest.jsonCodec(), data);
-      return reply(route, C.CurationStatus.jsonCodec(), new C.CurationStatus(input.scope, input.scope === 'a' ? generation : 0n, input.scope === 'a' ? 3n : 0n, input.scope === 'a' ? 2n : 0n, input.scope === 'a' ? C.CurationState.Running : C.CurationState.Idle, undefined, input.scope === 'a' ? 4n : undefined, input.scope === 'a' ? pendingAttempt : undefined), 200);
+      const input = decode(C.ScopeRequest, data);
+      return reply(route, C.CurationStatus, new C.CurationStatus(input.scope, input.scope === 'a' ? generation : 0n, input.scope === 'a' ? 3n : 0n, input.scope === 'a' ? 2n : 0n, input.scope === 'a' ? C.CurationState.Running : C.CurationState.Idle, undefined, input.scope === 'a' ? 4n : undefined, input.scope === 'a' ? pendingAttempt : undefined), 200);
     }
     if (operation === 'read') {
-      const input = decode(C.ReadRequest.jsonCodec(), data);
+      const input = decode(C.ReadRequest, data);
       let selected: C.GraphRecord[] = input.scope === 'a' ? records : [];
       if (input.targets.length > 0) {
         const wanted = new Set(input.targets.map(value => value.id));
@@ -134,19 +129,19 @@ try {
           }
         }
       }
-      return reply(route, C.ReadResult.jsonCodec(), new C.ReadResult(badScope && input.scope === 'b' ? 'a' : input.scope, input.scope === 'a' ? generation : 0n, selected, undefined), 200);
+      return reply(route, C.ReadResult, new C.ReadResult(badScope && input.scope === 'b' ? 'a' : input.scope, input.scope === 'a' ? generation : 0n, selected, undefined), 200);
     }
     if (operation === 'find') {
-      const input = decode(C.FindRequest.jsonCodec(), data);
+      const input = decode(C.FindRequest, data);
       const items = input.scope === 'a' && goal.content.text.toLowerCase().includes(input.query.toLowerCase()) ? [new C.SearchHit(goal.ref, 'outcome', goal.content.text, C.Standing.Active, goal.applicability)] : [];
-      return reply(route, C.FindResult.jsonCodec(), new C.FindResult(input.scope, generation, items, undefined), 200);
+      return reply(route, C.FindResult, new C.FindResult(input.scope, generation, items, undefined), 200);
     }
     if (operation === 'sources') {
-      const input = decode(C.SourceRequest.jsonCodec(), data);
-      return reply(route, C.SourceResult.jsonCodec(), new C.SourceResult(input.scope, input.scope === 'a' ? [sourceEvent, absentEvent, executionEvent] : [], input.scope === 'a' ? 3n : 0n, undefined), 200);
+      const input = decode(C.SourceRequest, data);
+      return reply(route, C.SourceResult, new C.SourceResult(input.scope, input.scope === 'a' ? [sourceEvent, absentEvent, executionEvent] : [], input.scope === 'a' ? 3n : 0n, undefined), 200);
     }
     if (operation === 'present') {
-      const input = decode(C.PresentRequest.jsonCodec(), data);
+      const input = decode(C.PresentRequest, data);
       const reserved = ref(reservedPresentationBase + preparedCount);
       assert(!records.some(record => record.value.ref.id === reserved.id), 'Fixture reservation must remain unpublished');
       const choices: C.PresentedSelection[] = [];
@@ -157,12 +152,13 @@ try {
         if ([source.ref.id, contract.ref.id, questionBinding.ref.id].includes(target.id)) { choices.push(new C.PresentedSelection_Whole(target)); adoptionTargets.push(target); }
       }
       const payload = new C.PresentationPayload(input.scope, input.expectedGeneration, input.targets, records.filter(value => input.targets.some(target => target.id === value.value.ref.id) || [goal.ref.id, source.ref.id].includes(value.value.ref.id)), [source.ref], new C.PresentationManifest(choices, adoptionTargets));
-      saved = new C.Presentation(id(40 + preparedCount), human, reserved, payload, digest(JSON.stringify(encode(C.PresentationPayload.jsonCodec(), payload))), time, new C.RequestTrace(id(240 + preparedCount), '/api/v1/present', C.RequestTransport.Cookie));
+      saved = new C.Presentation(id(40 + preparedCount), human, reserved, payload, digest(JSON.stringify(C.PresentationPayload.jsonCodec().encode(C.BaboonCodecContext.Default, payload))), time, new C.RequestTrace(id(240 + preparedCount), '/api/v1/present', C.RequestTransport.Cookie));
       preparedCount += 1;
-      return reply(route, C.Presentation.jsonCodec(), saved, 200);
+      return reply(route, C.Presentation, saved, 200);
     }
     if (operation === 'judge') {
-      const input = decode(C.JudgmentRequest.jsonCodec(), data);
+      assert(data !== null);
+      const input = decode(C.JudgmentRequest, data);
       assert(saved !== undefined);
       assert.equal(input.presentationId, saved.id);
       submissions.push(data);
@@ -178,12 +174,12 @@ try {
         mismatchedChoice = true;
         const selected = input.action.selection;
         const wrong = new C.ReviewAction_Choose(new C.PresentedSelection_Alternative(selected.target, selected.definition, selected.index, 'Wrong acknowledgement label'));
-        return reply(route, C.Judgment.jsonCodec(), new C.Judgment(judgment.id, judgment.scope, judgment.requestId, judgment.presentationId, wrong, judgment.rationale, judgment.actor, judgment.recordedAt, judgment.source, judgment.presentationSource, judgment.input), 200);
+        return reply(route, C.Judgment, new C.Judgment(judgment.id, judgment.scope, judgment.requestId, judgment.presentationId, wrong, judgment.rationale, judgment.actor, judgment.recordedAt, judgment.source, judgment.presentationSource, judgment.input), 200);
       }
-      return reply(route, C.Judgment.jsonCodec(), judgment, 200);
+      return reply(route, C.Judgment, judgment, 200);
     }
-    if (operation === 'judgments') return reply(route, C.JudgmentsResult.jsonCodec(), new C.JudgmentsResult([]), 200);
-    if (operation === 'logout') { authenticated = false; return reply(route, C.Ack.jsonCodec(), new C.Ack(true), 200); }
+    if (operation === 'judgments') return reply(route, C.JudgmentsResult, new C.JudgmentsResult([]), 200);
+    if (operation === 'logout') { authenticated = false; return reply(route, C.Ack, new C.Ack(true), 200); }
     throw new Error(`Unexpected fixture operation ${operation}`);
   });
   let releaseScripts!: () => void;
@@ -300,7 +296,7 @@ try {
   await page.getByRole('heading', { name: 'Judgment acknowledged by the server', exact: true }).waitFor();
   assert.equal(submissions.length, 4);
   assert.deepEqual(submissions[2], submissions[3]);
-  const chosen = decode(C.JudgmentRequest.jsonCodec(), submissions[3]);
+  const chosen = decode(C.JudgmentRequest, submissions[3]);
   assert(chosen.action instanceof C.ReviewAction_Choose && chosen.action.selection instanceof C.PresentedSelection_Alternative);
   assert.equal(chosen.action.selection.label, 'B');
   assert.equal(chosen.action.selection.index, 1);
@@ -315,7 +311,7 @@ try {
   await rationale.fill('Adopt this exact displayed binding only; no execution permission is supplied.');
   await page.getByRole('button', { name: 'Submit Human judgment', exact: true }).click();
   await page.getByRole('heading', { name: 'Judgment acknowledged by the server', exact: true }).waitFor();
-  const adopted = decode(C.JudgmentRequest.jsonCodec(), submissions[4]);
+  const adopted = decode(C.JudgmentRequest, submissions[4]);
   assert(adopted.action instanceof C.ReviewAction_Adopt);
   assert.equal(adopted.action.target.id, contract.ref.id);
   receipts.push('explicit adoption remains distinct from generic Accept and exact alternative choice');
@@ -369,7 +365,7 @@ try {
   });
   const lightPage = await lightContext.newPage();
   lightPage.on('pageerror', error => errors.push(error.message));
-  await lightPage.route('**/api/v1/*', route => reply(route, C.Failure.jsonCodec(), new C.Failure('unauthorized', 'Fixture login required'), 401));
+  await lightPage.route('**/api/v1/*', route => reply(route, C.Failure, new C.Failure('unauthorized', 'Fixture login required'), 401));
   let releaseLightScripts!: () => void;
   const lightGate = new Promise<void>(resolve => { releaseLightScripts = resolve; });
   await lightPage.route('**/assets/*.js', async route => { await lightGate; await route.continue(); });

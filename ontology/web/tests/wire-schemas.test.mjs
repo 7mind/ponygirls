@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import Ajv2020 from 'ajv/dist/2020.js';
 import * as C from '../.cache/fixtures/web/src/contracts.js';
 import { wirePlan } from '../.cache/fixtures/generated/typescript/GeneratedWirePlan.js';
+import { decodeUeba, encodeUeba } from '../.cache/fixtures/generated/typescript/BaboonSharedRuntime.js';
 import { WireValidation } from '../.cache/fixtures/web/src/wire-validation.js';
 import { extractRegistry } from '../.cache/schema-builder/scripts/schema-registry.js';
 import { compilePlan } from '../.cache/schema-builder/scripts/schema-plan.js';
@@ -17,6 +18,10 @@ const raw = JSON.parse(rawBytes);
 const fixtures = JSON.parse(await bytes('../../generated/wire/ontology-wire-fixtures.json'));
 const validation = new WireValidation(wirePlan);
 const codecMap = new Map(Object.entries(C).filter(([name]) => name.endsWith('_JsonCodec')).map(([, value]) => {
+  const codec = value.instance;
+  return [codec.baboonTypeIdentifier(), codec];
+}));
+const binaryCodecs = new Map(Object.entries(C).filter(([name]) => name.endsWith('_UEBACodec')).map(([, value]) => {
   const codec = value.instance;
   return [codec.baboonTypeIdentifier(), codec];
 }));
@@ -58,7 +63,13 @@ test('all registered codecs and every ADT member have executable roundtrip/schem
     assert.equal(validate(fixture.wire), true, `${fixture.typeId}/${fixture.label}: ${ajv.errorsText(validate.errors)}`);
     const normalized = validation.normalize(codec, fixture.wire);
     assert.deepEqual(normalized, fixture.wire);
-    assert.deepEqual(codec.encode(C.BaboonCodecContext.Default, codec.decode(C.BaboonCodecContext.Default, normalized)), fixture.wire);
+    const value = codec.decode(C.BaboonCodecContext.Default, normalized);
+    assert.deepEqual(codec.encode(C.BaboonCodecContext.Default, value), fixture.wire);
+    const binary = binaryCodecs.get(fixture.scalaTypeId);
+    const bytes = Buffer.from(fixture.ueba, 'base64');
+    assert(bytes.length <= 4 * 1024 * 1024);
+    assert.deepEqual(Buffer.from(encodeUeba(binary, value)), bytes, fixture.typeId);
+    assert.deepEqual(decodeUeba(binary, bytes), value, fixture.typeId);
   }
   for (const entry of wirePlan.registry.filter(value => value.parent === value.typeId)) {
     for (const member of wirePlan.registry.filter(value => value.parent === entry.typeId && value.tag !== null)) {

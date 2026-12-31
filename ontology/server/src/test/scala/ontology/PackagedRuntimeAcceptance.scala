@@ -29,9 +29,8 @@ object PackagedRuntimeAcceptance extends IOApp {
       Header.Raw(CIString("X-Ontology-Version"), Wire.versions.current),
       Header.Raw(CIString("Authorization"), "Bearer " + f.agentToken))
   private[ontology] def scopes(client: Client[IO], f: RuntimeFixture): IO[ScopesResult] =
-    client.run(request(f, "/api/v1/scopes")).use { response =>
-      check(response.status == Status.Ok, "scope request rejected") *>
-        response.body.compile.to(Array).map(bytes => Wire.decode(ScopesResult.codecJson, Wire.parse(bytes)))
+    client.run(TestHttp.accept(request(f, "/api/v1/scopes"))).use { response =>
+      check(response.status == Status.Ok, "scope request rejected") *> TestHttp.decode(response, ScopesResult.codecUeba)
     }
   private def await[A](operation: IO[A])(ready: A => Boolean): IO[A] =
     IO.defer(operation.flatMap(value => if (ready(value)) IO.pure(value) else IO.sleep(25.millis) *> await(operation)(ready)))
@@ -71,10 +70,8 @@ object PackagedRuntimeAcceptance extends IOApp {
     _ <- check(assets.nonEmpty, "packaged index has no script or style assets")
     _ <- assets.traverse_(path => asset(client, f, web, path))
     command = ApplyRequest(f.scope, UUID.randomUUID(), 0L, List(Operation.Create("claim", TestAuthoring.applicability(TestApplicability.unresolved), ContentInput.Statement("Controlled packaged runtime account", Modality.Assertion), Nil)), None)
-    _ <- client.run(request(f, "/api/v1/apply").withMethod(Method.POST)
-      .withEntity(Wire.encode(ApplyRequest.codecJson, command).noSpaces)
-      .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))).use { response =>
-        check(response.status == Status.Ok, "packaged graph command rejected") *> response.body.compile.drain
+    _ <- client.run(TestHttp.post(request(f, "/api/v1/apply"), ApplyRequest.codecUeba, command)).use { response =>
+        check(response.status == Status.Ok, "packaged graph command rejected") *> TestHttp.decode(response, ApplyResult.codecUeba)
       }
     current <- await(scopes(client, f))(s => s.items.size == 1 && s.items.head.coveredFrontier == 1L && s.items.head.rdfGeneration.contains(s.items.head.generation)).timeout(progressDeadline)
     _ <- check(current.items.head.generation == 2L, "unexpected publication generation")

@@ -109,38 +109,38 @@ object WireSchemas {
     val root = obj(field(schemas, component))
     Json.fromJsonObject(root.add("$schema", Json.fromString("https://json-schema.org/draft/2020-12/schema")).add("$defs", Json.fromJsonObject(definitions)))
   }
-  def validate[A](codec: BaboonJsonCodec[A], value: Json): Unit = {
+  def validate[A](codec: BaboonJsonCodec[A], value: Json, rejectNul: Boolean = false): Unit = {
     configuration(codec.baboonDomainIdentifier == plan.domain && codec.baboonDomainVersion == plan.version)
     val component = plan.types.getOrElse(codec.baboonTypeIdentifier, throw Fault("config", "codec has no compiled wire schema"))
-    visit(Rule.Reference(component), value, 0, Set.empty)
+    visit(Rule.Reference(component), value, 0, Set.empty, rejectNul)
   }
   private def integer(value: Json, strings: Boolean): Option[BigInt] = value.asNumber.flatMap(_.toBigInt).orElse {
     if (!strings) None else value.asString.filter(text => text.length <= 20 && IntegerText.pattern.matcher(text).matches()).map(BigInt(_))
   }
-  private def visit(rule: Rule, value: Json, depth: Int, references: Set[String]): Unit = rule match {
+  private def visit(rule: Rule, value: Json, depth: Int, references: Set[String], rejectNul: Boolean): Unit = rule match {
     case Rule.Reference(component) =>
       configuration(!references.contains(component))
       val target = plan.nodes.getOrElse(component, throw Fault("config", "unresolved wire schema reference"))
-      visit(target, value, depth, references + component)
-    case Rule.Nullable(child) => if (!value.isNull) visit(child, value, depth, references)
+      visit(target, value, depth, references + component, rejectNul)
+    case Rule.Nullable(child) => if (!value.isNull) visit(child, value, depth, references, rejectNul)
     case Rule.Record(fields) =>
       accepted(depth < MaxDepth)
       val input = value.asObject.getOrElse(throw Fault("bad-envelope", "object required"))
       accepted(input.keys.toSet == fields.keySet)
-      fields.foreach { case (name, child) => visit(child, input(name).get, depth + 1, Set.empty) }
+      fields.foreach { case (name, child) => visit(child, input(name).get, depth + 1, Set.empty, rejectNul) }
     case Rule.Sequence(element) =>
       accepted(depth < MaxDepth)
       val items = value.asArray.getOrElse(throw Fault("bad-envelope", "array required"))
-      items.foreach(visit(element, _, depth + 1, Set.empty))
+      items.foreach(visit(element, _, depth + 1, Set.empty, rejectNul))
     case Rule.Adt(members) =>
       accepted(depth < MaxDepth)
       val input = value.asObject.getOrElse(throw Fault("bad-envelope", "ADT wrapper required"))
       accepted(input.size == 1)
       val (tag, body) = input.toVector.head
       val component = members.getOrElse(tag, throw Fault("bad-envelope", "unknown ADT tag"))
-      visit(Rule.Reference(component), body, depth + 1, Set.empty)
+      visit(Rule.Reference(component), body, depth + 1, Set.empty, rejectNul)
     case Rule.Enumeration(values) => accepted(value.asString.exists(values.contains))
-    case Rule.Text => accepted(value.isString)
+    case Rule.Text => accepted(value.asString.exists(text => !rejectNul || !text.contains('\u0000')))
     case Rule.Bool => accepted(value.isBoolean)
     case Rule.Uuid => accepted(value.asString.exists(text => UuidText.pattern.matcher(text).matches()))
     case Rule.I32 => accepted(integer(value, false).exists(number => number >= BigInt(Int.MinValue) && number <= BigInt(Int.MaxValue)))
