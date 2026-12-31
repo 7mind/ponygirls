@@ -51,9 +51,10 @@ object Accounts {
 
   /** The identities Reins retains beside the library's own: the id of every account that is not an application.
     * Reins keeps resources by the owner it derives from an account's id, the tailnet node first, and no row says
-    * whether an account has one. So an account is deleted only where the rows prove that nobody ever signed in to
-    * it; any other is disabled and keeps its row, and its id is never given to another account. An applicant has no
-    * session and can hold no resource: the id of an application is not retained. */
+    * whether an account has one. So no account is ever deleted, by a reconciliation or by an administrator, whether
+    * or not anybody signed in to it: one that nobody can sign in to any more is disabled and keeps its row, and its
+    * id is never given to another account. An applicant has no session and can hold no resource: an application is
+    * deleted, and its id is not retained. */
   private def retaining(connection: Connection, fingerprints: IdentityHistory): IdentityHistory = id =>
     fingerprints.retained(id) || Using.resource(connection.prepareStatement(
       "SELECT EXISTS(SELECT 1 FROM ponygirls_imperative_users WHERE id=? AND status<>'pending')")) { statement =>
@@ -61,11 +62,12 @@ object Accounts {
       Using.resource(statement.executeQuery())(found => found.next() && found.getBoolean(1))
     }
 
-  /** The demo's account rows, with what `retaining` states over PostgreSQL. The in-memory rows show a history neither
-    * a disabled account nor one that is gone, so the ids are noted here, beside the rows and for as long as they
-    * last: every unit of work that may write first notes the accounts that are active, and an account is active
-    * when the unit that disables it begins. Where it cannot equal PostgreSQL: the id of an account that was deleted,
-    * which is one that nobody signed in to, stays retained here and is free again there. */
+  /** The demo's account rows, with what `retaining` states over PostgreSQL. The in-memory rows show a history no
+    * disabled account, so the ids are noted here, beside the rows and for as long as they last: every unit of work
+    * that may write first notes the accounts that are active, and an account is active when the unit that disables
+    * it begins. No account that was active is ever removed, so the noted ids are those of the rows that are not
+    * applications, as on PostgreSQL, but for an account in the rest of the unit that made it active, which asks no
+    * more about its name. */
   private[accounts] final class MemoryRows {
     private val retained = new AtomicReference(Set.empty[String])
     private val rows = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => id => fingerprints.retained(id) || retained.get.contains(id))
