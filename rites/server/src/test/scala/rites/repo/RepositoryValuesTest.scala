@@ -1,5 +1,7 @@
 package rites.repo
 
+import java.time.Instant
+
 final class RepoPathTest extends munit.FunSuite {
   import RepoPath.Refusal.*
   test("byte length is measured on valid UTF-8 only") {
@@ -31,6 +33,41 @@ final class RepositoryValuesTest extends munit.FunSuite {
     for (n <- List(40, 64)) assert(CommitId.parse("f0" * (n / 2)).isRight)
     for (n <- List(39, 41, 63, 65)) assertEquals(CommitId.parse("f" * n), Left(CommitId.Refusal.InvalidLength))
     for (s <- List("A", "g", ":")) assertEquals(CommitId.parse(s * 40), Left(CommitId.Refusal.InvalidDigit))
+  }
+  test("remote URLs cannot be empty, oversized, or split by white space or controls") {
+    import Remote.Refusal.*
+    val repo = RepositoryId.parse("test").toOption.get
+    def parse(url: String) = Remote.build(repo, url, None)
+    assertEquals(parse(""), Left(EmptyUrl))
+    val longest = "🐎" * 2048
+    assertEquals(parse(longest).map(_.url), Right(longest))
+    assertEquals(parse(longest + "a"), Left(UrlTooLong))
+    for (c <- List('\u0000', '\n', '\u007f', '\u0080')) assertEquals(parse(s"file://x${c}y"), Left(ControlCharacter))
+    for (c <- List(' ', '\u00a0', '\u2003')) assertEquals(parse(s"file://x${c}y"), Left(WhiteSpace))
+  }
+  test("commit identities have bounded fields and no header delimiters") {
+    import CommitMeta.Refusal.*
+    def build(name: String, email: String) = CommitMeta.build("commit", name, email, Instant.EPOCH)
+    val name = "🐎" * 200
+    val email = "é" * 254
+    assert(build(name, email).isRight)
+    assertEquals(build("", email), Left(EmptyName))
+    assertEquals(build(name + "a", email), Left(NameTooLong))
+    assertEquals(build(name, ""), Left(EmptyEmail))
+    assertEquals(build(name, email + "a"), Left(EmailTooLong))
+    for (c <- List('<', '>', '\n', '\u0000', '\u007f', '\u0080')) {
+      assertEquals(build(s"A${c}B", email), Left(InvalidNameCharacter))
+      assertEquals(build(name, s"a${c}b"), Left(InvalidEmailCharacter))
+    }
+    assertEquals(build("A B", "a b"), Left(InvalidEmailCharacter))
+  }
+  test("commit messages require text and dates start at the epoch") {
+    import CommitMeta.Refusal.*
+    def build(message: String, at: Instant) = CommitMeta.build(message, "A B", "a@b", at)
+    assert(build("subject\n\nbody", Instant.EPOCH).isRight)
+    for (blank <- List("", " \t\n\u2003")) assertEquals(build(blank, Instant.EPOCH), Left(BlankMessage))
+    assertEquals(build("before\u0000after", Instant.EPOCH), Left(NulInMessage))
+    assertEquals(build("msg", Instant.EPOCH.minusNanos(1)), Left(BeforeEpoch))
   }
   test("branch syntax, control characters, UTF-8 byte limit and proposal namespace") {
     import BranchName.Refusal.*

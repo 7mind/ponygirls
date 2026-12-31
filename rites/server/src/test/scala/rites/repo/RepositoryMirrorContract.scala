@@ -20,7 +20,7 @@ trait MirrorFixture {
   def tip(branch: BranchName): Option[CommitId]
   def file(commit: CommitId, path: String): Option[Vector[Byte]]
   final val repository = RepositoryId.parse("sample").toOption.get
-  final def remote = Remote(repository, url, None)
+  final def remote = Remote.build(repository, url, None).toOption.get
   final def base(tree: Tree): CommitId = prepare(tree, None)
 }
 
@@ -30,7 +30,7 @@ object MemoryLeg extends MirrorLeg {
     val url = "memory:origin"
     private var trees = Map.empty[CommitId, CommitId]
     def prepare(tree: Tree, parent: Option[CommitId]): CommitId = {
-      val commit = mirror.prepare(url, parent, tree, CommitMeta("seed", "A", "a@example.org", Instant.EPOCH))
+      val commit = mirror.prepare(url, parent, tree, CommitMeta.build("seed", "A", "a@example.org", Instant.EPOCH).toOption.get)
       trees += commit -> MemoryRepositoryMirror.treeId(tree)
       commit
     }
@@ -46,7 +46,7 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
   protected def path(s: String) = RepoPath.parse(s).toOption.get
   protected def branch(s: String) = BranchName.parse(s).toOption.get
   protected val proposal = ProposalBranch.from(branch("rites/unit")).toOption.get
-  protected val meta = CommitMeta("Change\n\nBody\n", "Renée", "r@example.org", Instant.parse("2026-03-01T04:05:06Z"))
+  protected val meta = CommitMeta.build("Change\n\nBody\n", "Renée", "r@example.org", Instant.parse("2026-03-01T04:05:06Z")).toOption.get
   protected def bytes(s: String) = s.getBytes(UTF_8).toVector
   protected def regular(s: String) = Leaf(EntryKind.File, bytes(s))
   protected def put(name: String, data: String): Change = Change.Put(path(name), FileMode.Regular, bytes(data))
@@ -153,7 +153,8 @@ abstract class RepositoryMirrorContract(leg: MirrorLeg) extends munit.FunSuite {
     val changes = edits(delete("erase"), put("file", "after"), put("nested/é", "added"))
     val b = ok(mirror.commit(repository, a, changes, meta))
     assertEquals(ok(mirror.commit(repository, a, changes, meta)), b)
-    val c = ok(mirror.commit(repository, a, changes, meta.copy(message = "other")))
+    val other = CommitMeta.build("other", meta.authorName, meta.authorEmail, meta.at).toOption.get
+    val c = ok(mirror.commit(repository, a, changes, other))
     assertNotEquals(c, b)
     val target = proposal.branch
     assertEquals(ok(mirror.push(remote, b, proposal)), Pushed.Stale)

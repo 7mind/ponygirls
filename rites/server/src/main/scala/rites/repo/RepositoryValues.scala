@@ -70,7 +70,41 @@ object RepoPath {
 final case class GitCredential(username: String, token: String) {
   override def toString: String = "GitCredential(<redacted>)"
 }
-final case class Remote(repository: RepositoryId, url: String, credential: Option[GitCredential])
-final case class CommitMeta(message: String, authorName: String, authorEmail: String, at: Instant)
+
+final class Remote private (val repository: RepositoryId, val url: String, val credential: Option[GitCredential])
+object Remote {
+  enum Refusal { case EmptyUrl, UrlTooLong, ControlCharacter, WhiteSpace }
+  def build(repository: RepositoryId, url: String, credential: Option[GitCredential]): Either[Refusal, Remote] = {
+    import Refusal.*
+    if (url.isEmpty) Left(EmptyUrl)
+    else if (url.codePointCount(0, url.length) > 2048) Left(UrlTooLong)
+    else if (url.exists(c => Character.isISOControl(c))) Left(ControlCharacter)
+    else if (url.exists(c => c.isWhitespace || Character.isSpaceChar(c))) Left(WhiteSpace)
+    else Right(new Remote(repository, url, credential))
+  }
+}
+
+final class CommitMeta private (val message: String, val authorName: String, val authorEmail: String, val at: Instant)
+object CommitMeta {
+  enum Refusal {
+    case EmptyName, NameTooLong, InvalidNameCharacter, EmptyEmail, EmailTooLong, InvalidEmailCharacter
+    case BlankMessage, NulInMessage, BeforeEpoch
+  }
+  private def invalid(c: Char): Boolean = c == '<' || c == '>' || Character.isISOControl(c)
+  def build(message: String, authorName: String, authorEmail: String, at: Instant): Either[Refusal, CommitMeta] = {
+    import Refusal.*
+    if (authorName.isEmpty) Left(EmptyName)
+    else if (authorName.codePointCount(0, authorName.length) > 200) Left(NameTooLong)
+    else if (authorName.exists(invalid)) Left(InvalidNameCharacter)
+    else if (authorEmail.isEmpty) Left(EmptyEmail)
+    else if (authorEmail.codePointCount(0, authorEmail.length) > 254) Left(EmailTooLong)
+    else if (authorEmail.exists(c => c == ' ' || invalid(c))) Left(InvalidEmailCharacter)
+    else if (message.isBlank) Left(BlankMessage)
+    else if (message.contains('\u0000')) Left(NulInMessage)
+    else if (at.isBefore(Instant.EPOCH)) Left(BeforeEpoch)
+    else Right(new CommitMeta(message, authorName, authorEmail, at))
+  }
+}
+
 enum FileMode { case Regular, Executable }
 enum EntryKind { case File, Executable, Directory, Symlink, Submodule }

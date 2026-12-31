@@ -47,8 +47,8 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     val marker = root.resolve("executed")
     val command = Files.writeString(root.resolve("command"), s"#!/bin/sh\n: > '$marker'\nexit 1\n")
     require(command.toFile.setExecutable(true))
-    val upload = remote.copy(url = s"--upload-pack=$command")
-    val receive = remote.copy(url = s"--receive-pack=$command")
+    val upload = Remote.build(repository, s"--upload-pack=$command", None).toOption.get
+    val receive = Remote.build(repository, s"--receive-pack=$command", None).toOption.get
     refused(mirror.head(upload, proposal.branch), RemoteFailed(Operation.Head))
     assert(Files.notExists(marker), "head executed the URL option")
     refused(mirror.fetch(upload, a), RemoteFailed(Operation.Fetch))
@@ -123,7 +123,8 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
       |printf '%s' "$$answer" | sha256sum >> '$observed'
       |exit 1
       |""".stripMargin)
-    val remote = f.remote.copy(credential = Some(credential))
+    val remote = Remote.build(f.repository, f.url, Some(credential)).toOption.get
+    assert(!credential.toString.contains(credential.token))
     assert(!remote.toString.contains(credential.token))
     refused(git.head(remote, proposal.branch), RemoteFailed(Operation.Head))
     val lines = Files.readAllLines(observed)
@@ -134,7 +135,7 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
 
   check("a failed or timed out probe is not a missing commit or a capability answer") { f =>
     val id = f.base(Map("path" -> regular("a")))
-    refused(f.mirror.fetch(f.remote.copy(url = "--help"), id), RemoteFailed(Operation.Fetch))
+    refused(f.mirror.fetch(Remote.build(f.repository, "--help", None).toOption.get, id), RemoteFailed(Operation.Fetch))
     val seconds = 1
     val slow = interceptGit(f, seconds, "exec sleep 30\n")
     val start = System.nanoTime()
