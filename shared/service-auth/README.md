@@ -1354,8 +1354,11 @@ a change left, of whatever service); no imperative row names it as `approvedBy` 
 `createdBy`; and the service retains nothing under its name (`IdentityHistory.retained`). All three, always: that
 nobody ever signed in to an account does not make it unused, because what is kept under a name would be the next
 holder's however it came there. So the deletion of an unused account loses its row and nothing else, and leaves
-nothing under its name. A service that never gives a name twice answers `retained` for every account that was ever
-active (Reins, Chronicle): there the library deletes applications only. A disabling writes what `setEnabled(false)` writes and removes the flag; the identity
+nothing under its name. That rests on the service: its `retained` has to answer for every place of its own data
+that keeps an account's id beyond the account's row (Haystack, Blabber). A service that cannot ask every such
+place deletes no account that was active: it answers `retained` for each of them (Reins, Chronicle), or the
+sessions it gives the core leave `holds` unstated (Manure). There the library deletes applications only, a
+duplicate is disabled and stays listed, and the list offers no deletion. A disabling writes what `setEnabled(false)` writes and removes the flag; the identity
 row is not touched and keeps naming the account, which is what says who superseded it and lets the assignment be
 undone. A deletion tells the service that an account that was active stopped standing (`revokeSessions`,
 `revokeTokens`, `updated`) before the row goes, and deletes the enrollments of the name and every identity row that
