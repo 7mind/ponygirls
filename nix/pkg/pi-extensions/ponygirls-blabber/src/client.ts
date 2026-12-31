@@ -41,7 +41,7 @@ export const CLIENT_CODE = {
   network: "network",
   /** The caller's signal ended the request. */
   aborted: "aborted",
-  /** A response that is not the contract's JSON. */
+  /** A response that is not the contract's UEBA value. */
   invalidResponse: "invalid-response",
   /** A redirect; credentials and bodies are never forwarded. */
   redirectRefused: "redirect-refused",
