@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -237,33 +237,31 @@ func TestUnreachableControlIsReportedBeforeTheDeadline(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer m.shutdown()
-		ask := func(operation, key string) string {
-			client, server := net.Pipe()
-			go handle(m, server)
-			return exchange(t, client, fmt.Sprintf(`{"operation":"%s","owner":"%s","authKey":"%s"}`+"\n", operation, id, key))
+		ask := func(operation wireNetworkRequest) wireGatewayReply {
+			return exchange(t, memoryDial(m), message(id, operation))
 		}
-		if reply := ask("connect", key); reply != `{"state":"connecting","url":""}` {
-			t.Fatalf("connect: %s", reply)
+		if reply := ask(wireNetworkRequestConnect{key}); reply != (wireGatewayReplyStatus{State: wireNetworkStateConnecting}) {
+			t.Fatalf("connect: %+v", reply)
 		}
 		time.Sleep(setupTimeout - diagnosisReserve - time.Nanosecond)
 		synctest.Wait()
-		if reply := ask("status", ""); reply != `{"state":"connecting","url":""}` {
-			t.Fatalf("gave up early: %s", reply)
+		if reply := ask(wireNetworkRequestStatus{}); reply != (wireGatewayReplyStatus{State: wireNetworkStateConnecting}) {
+			t.Fatalf("gave up early: %+v", reply)
 		}
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
-		const failed = `{"state":"failed","url":"","reason":"unreachable"}`
-		if reply := ask("status", ""); reply != failed {
-			t.Fatalf("at the end of the wait: %s", reply)
+		failed := wireGatewayReplyStatus{State: wireNetworkStateFailed, Reason: new("unreachable")}
+		if reply := ask(wireNetworkRequestStatus{}); !reflect.DeepEqual(reply, failed) {
+			t.Fatalf("at the end of the wait: %+v", reply)
 		}
 		// The deadline itself must neither replace the explanation nor repeat it.
 		time.Sleep(diagnosisReserve)
 		synctest.Wait()
-		if reply := ask("status", ""); reply != failed || log.count("failed") != 1 || log.count(string(id)+": failed: unreachable: dial tcp 192.0.2.1:443: i/o timeout") != 1 {
-			t.Fatalf("after the deadline: %s, log %q", reply, log.lines)
+		if reply := ask(wireNetworkRequestStatus{}); !reflect.DeepEqual(reply, failed) || log.count("failed") != 1 || log.count(string(id)+": failed: unreachable: dial tcp 192.0.2.1:443: i/o timeout") != 1 {
+			t.Fatalf("after the deadline: %+v, log %q", reply, log.lines)
 		}
-		if reply := ask("disconnect", ""); reply != `{"state":"off","url":""}` || log.count(string(id)+": removed") != 1 {
-			t.Fatalf("disconnect: %s, log %q", reply, log.lines)
+		if reply := ask(wireNetworkRequestDisconnect{}); reply != (wireGatewayReplyStatus{State: wireNetworkStateOff}) || log.count(string(id)+": removed") != 1 {
+			t.Fatalf("disconnect: %+v, log %q", reply, log.lines)
 		}
 		if log.count("synthetic_A1") != 0 || log.count(string(id)+": connecting with a new key") != 1 {
 			t.Fatalf("log %q", log.lines)
@@ -285,11 +283,9 @@ func TestRefusalReachesTheOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		client, server := net.Pipe()
-		go handle(m, server)
-		reply := exchange(t, client, fmt.Sprintf(`{"operation":"status","owner":"%s","authKey":""}`+"\n", id))
-		if reply != `{"state":"failed","url":"","reason":"refused","detail":"invalid key: API key does not exist"}` {
-			t.Fatalf("status of a refused enrollment: %s", reply)
+		reply := exchange(t, memoryDial(m), message(id, wireNetworkRequestStatus{}))
+		if !reflect.DeepEqual(reply, wireGatewayReplyStatus{State: wireNetworkStateFailed, Reason: new("refused"), Detail: new("invalid key: API key does not exist")}) {
+			t.Fatalf("status of a refused enrollment: %+v", reply)
 		}
 	})
 }

@@ -59,7 +59,8 @@ func proxyContract(t *testing.T, backend func(http.Handler) (string, http.RoundT
 	h := g.handler(testNode)
 	const path = "/api/auth?a=one%20two"
 	const peer = "fd7a:115c:a1e0::3"
-	const body = "json payload"
+	const body = "\x00\x01\xff\n"
+	const ueba = "application/x-baboon-ueba"
 	request := func() *http.Request {
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		r.TLS = &tls.ConnectionState{ServerName: testNode}
@@ -74,6 +75,8 @@ func proxyContract(t *testing.T, backend func(http.Handler) (string, http.RoundT
 		}
 		r.Header.Set("Connection", "Origin")
 		r.Header.Set("Cookie", "sid=untrusted")
+		r.Header.Set("Accept", ueba)
+		r.Header.Set("Content-Type", ueba)
 		r.Header.Set("X-CSRF-Token", "csrf")
 		r.Header.Set("Authorization", "Bearer synthetic")
 		var origins []string
@@ -93,6 +96,7 @@ func proxyContract(t *testing.T, backend func(http.Handler) (string, http.RoundT
 		for name, value := range map[string]string{
 			"X-Forwarded-For": peer, "X-Real-IP": peer, "X-Forwarded-Host": publicAuthority, "X-Forwarded-Proto": "https",
 			"Cookie": r.Header.Get("Cookie"), "Authorization": r.Header.Get("Authorization"), "X-CSRF-Token": r.Header.Get("X-CSRF-Token"),
+			"Accept": ueba, "Content-Type": ueba,
 		} {
 			if !slices.Equal(got.header.Values(name), []string{value}) {
 				t.Errorf("wrong %s: %v", name, got.header.Values(name))
@@ -237,10 +241,11 @@ func TestDisconnectWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
-	if err := ws.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+	const payload = "\x00\xff\n"
+	if err := ws.Write(ctx, websocket.MessageBinary, []byte(payload)); err != nil {
 		t.Fatal(err)
 	}
-	if kind, data, err := ws.Read(ctx); err != nil || kind != websocket.MessageText || string(data) != "hello" || ws.Subprotocol() != protocols[0] {
+	if kind, data, err := ws.Read(ctx); err != nil || kind != websocket.MessageBinary || string(data) != payload || ws.Subprotocol() != protocols[0] {
 		t.Fatalf("upgrade/echo: %q, %v", data, err)
 	}
 	if _, err := m.Disconnect(id); err != nil {

@@ -103,13 +103,19 @@ export class WebSocketTransport implements Transport {
     });
     socket.on("ping", () => { if (isOpen()) events.ping(); });
     socket.on("message", (data, binary) => {
-      if (binary || !Buffer.isBuffer(data)) { close(); return; }
-      if (isOpen()) events.received(data.toString("utf8"));
+      if (!isOpen()) return;
+      if (!binary || !Buffer.isBuffer(data)) {
+        closed = true;
+        socket.close(1003, "Expected binary UEBA");
+        events.disconnected("protocol-error");
+        return;
+      }
+      events.received(data);
     });
-    return { isOpen, close, buffered: () => socket.bufferedAmount, send: text => {
-      const bytes = Buffer.byteLength(text);
+    return { isOpen, close, buffered: () => socket.bufferedAmount, send: data => {
+      const bytes = data.byteLength;
       if (!isOpen() || bytes > MAX_FRAME_BYTES || socket.bufferedAmount + bytes > MAX_BUFFERED_BYTES) throw new Error("Reins transport unavailable");
-      socket.send(text, error => { if (error) close(); });
+      socket.send(data, { binary: true }, error => { if (error) close(); });
     } };
   }
 }

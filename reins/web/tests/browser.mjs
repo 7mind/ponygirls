@@ -1320,10 +1320,14 @@ await scenario("the addresses of the account pages are not the page's: it keeps 
 
 // The shared account module as the page loads it, over a server without runtime accounts: it has access tokens only.
 const withAccounts = async (page) => {
-  await page.evaluate(() => {
-    const answer = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-    window.fetch = async (path) => (path === '/api/account/v1'
-      ? answer(200, { user: { id: 'u-1', actor: 'a-1', login: 'mira', displayName: 'Mira' }, tokens: [], scopes: ['api'] }) : answer(404, { error: { code: 'not-found', message: '' } }));
+  await page.evaluate(async () => {
+    const { encodeAccountResponse, UEBA_MEDIA_TYPE } = await import('/assets/account/account-ueba.js');
+    window.fetch = async (path, init) => {
+      if (new Headers(init.headers).get('Accept') !== UEBA_MEDIA_TYPE) return new Response(null, { status: 406 });
+      const answer = (status, body) => new Response(encodeAccountResponse('GET', path, status, body), { status, headers: { 'Content-Type': UEBA_MEDIA_TYPE } });
+      return path === '/api/account/v1'
+        ? answer(200, { user: { id: 'u-1', actor: 'a-1', login: 'mira', displayName: 'Mira' }, tokens: [], scopes: ['api'] }) : answer(404, { error: { code: 'not-found', message: '' } });
+    };
   });
   await page.addScriptTag({ type: 'module', url: '/assets/account/account.js' });
   await settle(page);

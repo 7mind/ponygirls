@@ -41,10 +41,10 @@ const (
 )
 
 type status struct {
-	State  string `json:"state"`
-	URL    string `json:"url"`
-	Reason reason `json:"reason,omitzero"`
-	Detail string `json:"detail,omitzero"` // with refused: the coordination server's words
+	State  string
+	URL    string
+	Reason reason
+	Detail string // with refused: the coordination server's words
 }
 
 // Why a node is not serving. The cause is for the gateway log only.

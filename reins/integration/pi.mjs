@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from '../web/node_modules/playwright-core/index.mjs';
 import { withDemo } from './server.mjs';
+import { accepts, account, decode, encode, writes } from './wire.mjs';
 
 const sdk = process.env.PI_MONOREPO_ROOT;
 const extensions = process.env.PI_REINS_EXTENSIONS;
@@ -86,14 +87,16 @@ const exercise = backend => withDemo(async ({ root, base }) => {
   const browser = await chromium.launch({ headless: true });
   try {
     const phone = await operator(browser, base, 390);
-    const account = '/api/account/v1';
-    const headers = { origin: base, 'x-account-request': '1', 'sec-fetch-site': 'same-origin' };
+    const headers = { origin: base, 'x-account-request': '1', 'sec-fetch-site': 'same-origin', ...accepts };
     const profile = await phone.request.get(base + account, { headers });
     assert.ok(profile.ok());
-    const { user } = await profile.json();
-    const token = await phone.request.post(base + account + '/tokens', { headers: { ...headers, 'x-account-actor': user.actor }, data: { name: 'isolated-host', scopes: ['api'] } });
+    const { user } = decode('GET', account, profile.status(), profile.headers()['content-type'], await profile.body());
+    const path = account + '/tokens';
+    const token = await phone.request.post(base + path, { headers: { ...headers, ...writes, 'x-account-actor': user.actor },
+      data: Buffer.from(encode(path, { name: 'isolated-host', scopes: ['api'] })) });
     assert.ok(token.ok());
-    const { runtime, store, cwd, bindings, errors, turns } = await startPi(root, base, (await token.json()).secret);
+    const { secret } = decode('POST', path, token.status(), token.headers()['content-type'], await token.body());
+    const { runtime, store, cwd, bindings, errors, turns } = await startPi(root, base, secret);
     try {
       const { session } = runtime;
       const question = store.ask(cwd, { sessionId: session.sessionId, toolCallId: 'fixture', question: 'Choose a direction', context: 'test only',

@@ -173,8 +173,7 @@ private[reins] object Room {
   val Empty: Room = Room(Map.empty, Map.empty, Vector.empty, 0L)
   val ReplyDeadline: FiniteDuration = 30.seconds
   // A whole tail travels in one frame, so that a reader never holds half of one. Plain text takes at most three
-  // bytes a unit on the way in and two characters a unit on the way out, which keeps this many units with their
-  // entries below Wire.FrameBytes, as a bridge's frame is measured and as a browser measures the server's.
+  // UTF-8 bytes per UTF-16 unit, which keeps this many units with their entries below Wire.FrameBytes.
   val MaxTailEntries = 200
   val MaxTailSize: Int = 256 * 1024
   val MaxEntryText = 8000
@@ -193,8 +192,7 @@ private[reins] object Room {
 
   // UTF-16 units, as the bridge counts them.
   private def weight(e: Entry): Int = e.text.length + e.label.length + e.at.length
-  // Text as a bridge cleans it. An escaped control character takes six times its length on the wire, and a tail
-  // of them would not fit the one frame it travels in.
+  // Text as a bridge cleans it.
   private def plain(text: String): Boolean = text.forall(c => !Character.isISOControl(c) || c == '\n' || c == '\t')
   private def valid(e: Entry): Boolean =
     e.text.length <= MaxEntryText && e.label.length <= MaxEntryLabel && e.at.length <= MaxEntryTime && plain(e.text) && plain(e.label) && plain(e.at)

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { wire } from "./wire.ts";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -157,7 +158,7 @@ test("opting into the inbox retires a prompt-only route before it can address th
   const shared = bridge.connection().presence;
   assert.ok(shared?.inbox && shared.prompts);
   assert.notEqual(shared.projectKey, before.projectKey);
-  original.events.received(JSON.stringify({ Dispatch: { ticket: "1", command: { Prompt: { text: "obsolete" } } } }));
+  original.events.received(wire("1", { Prompt: { text: "obsolete" } }));
   assert.deepEqual(session.prompts, []);
 });
 

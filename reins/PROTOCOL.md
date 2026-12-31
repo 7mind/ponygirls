@@ -23,9 +23,11 @@ Browser ─ HTTPS/WSS · cookie ── tsnet node ──────────
 
 ## Live protocol
 
-The wire authority is [reins.baboon](models/reins.baboon). This is the first version, with no older client or stored frame format. The service advertises `current` and `minimum` at `GET /api/versions`. Both endpoints require the exact `reins.<version>` subprotocol. Browser clients additionally offer `actor.<actor>` from the account response as their second protocol; the server selects the first only if the second names the actual cookie owner. The actor is a public account binding, not a secret. Revalidate the account before reconnecting. Never put a credential in a URL or subprotocol.
+The wire authority is [reins.baboon](models/reins.baboon). The service advertises `current` and `minimum` in `VersionInfo` at `GET /api/versions`. For structured HTTP requests, including this probe, send `Accept: application/x-baboon-ueba`. A structured request body requires the same `Content-Type` without parameters. Each body contains one compact UEBA value. A wrong Accept gets 406; a wrong body type gets 415. Network failures are status-only. The account SSO callback remains a browser navigation.
 
-One generated JSON value per text message, at most 1 MiB. The server rejects duplicate fields, unknown fields, ambiguous alternatives and invalid Unicode. Fields whose type is `opt` use explicit JSON `null` when absent. Check the discriminator as well as a reply's correlation id.
+Both WebSocket endpoints require the exact `reins.ueba.<version>` subprotocol. Browser clients additionally offer `actor.<actor>` from the account response as their second protocol; the server selects the first only if the second names the actual cookie owner. The actor is a public account binding, not a secret. Revalidate the account before reconnecting. Never put a credential in a URL or subprotocol.
+
+One compact UEBA `ClientFrame` or `ServerFrame` per binary message, at most 1 MiB. No outer type metadata. Text messages, trailing bytes, unknown alternatives, invalid UTF-8 and NUL are rejected. Check the discriminator as well as a reply's correlation id. This replaces the text protocol without fallback; upgrade server, gateway and clients together. The relay has no persisted frames to convert.
 
 | Sender | Frame | Meaning |
 | --- | --- | --- |
@@ -67,4 +69,4 @@ A bridge's project key represents the host's selected inbox store and canonical 
 - A whole tail fits one frame, so a reader never holds half of one: without control characters, 256 KiB of text with its entries stay below the 1 MiB frame limit in either direction. A `Transcript` before `Publish`, or with an entry that breaks a limit, ends the connection.
 - If the bridge cannot read its session's journal, it replaces the tail with an empty one and reads again from the start; the inbox and prompts go on.
 - An account can have 64 bridges, so its tails can hold about 32 MiB at most. No limit spans accounts: give the server memory for the accounts it has.
-- The model has one version and no path for an older peer. A Pi whose extension is older than the server's model is refused when it announces itself, and so is a newer Pi by an older server; neither is listed. Upgrade the server first, then the hosts: a running Pi has its new extension when it is started again.
+- The model has one version and no path for an older peer. A Pi offering the old subprotocol is refused at upgrade, before it can announce itself. Restart Pi to load its new extension.

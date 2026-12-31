@@ -9,11 +9,11 @@ import { isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { loopbackPort, withProcess, withServer } from './server.mjs';
+import { accepts, account, decode, encode, network, writes } from './wire.mjs';
+import { NetworkRequest_Connect, NetworkRequest_Disconnect, NetworkRequest_Status } from '../web/.cache/test/generated/typescript/reins/api/index.js';
 
 const host = 'reins.example.invalid';
 const origin = `https://${host}`;
-const account = '/api/account/v1';
-const network = '/api/v1/network';
 const secret = () => randomBytes(32).toString('base64url');
 
 async function privateFile(root, name, value) {
@@ -34,17 +34,24 @@ async function cluster(run) {
 
 function api(port) {
   return (path, body, auth, expected) => new Promise((resolve, reject) => {
-    const headers = { host, origin, 'content-type': 'application/json', 'x-account-request': '1',
+    const method = body === null ? 'GET' : 'POST';
+    const structured = path.startsWith('/api/');
+    const headers = { host, origin, ...(structured ? (method === 'GET' ? accepts : writes) : {}), 'x-account-request': '1',
       'sec-fetch-site': 'same-origin', 'x-forwarded-for': '127.0.0.1', ...auth };
-    const req = request({ host: '127.0.0.1', port, path, headers, method: body === null ? 'GET' : 'POST', agent: false }, response => {
-      let text = '';
-      response.setEncoding('utf8').on('data', data => { text += data; }).on('error', reject).on('end', () => {
-        if (response.statusCode !== expected) reject(new Error(`${path}: expected HTTP ${expected}, got ${response.statusCode}`));
-        else resolve({ headers: response.headers, text });
+    const req = request({ host: '127.0.0.1', port, path, headers, method, agent: false }, response => {
+      const chunks = [];
+      response.on('data', data => chunks.push(data)).on('error', reject).on('end', () => {
+        if (response.statusCode !== expected) return reject(new Error(`${path}: expected HTTP ${expected}, got ${response.statusCode}`));
+        const bytes = Buffer.concat(chunks);
+        try {
+          const value = !structured ? bytes.toString('utf8') : path === network && expected >= 400 ? null
+            : decode(method, path, expected, response.headers['content-type'], bytes);
+          resolve({ headers: response.headers, value });
+        } catch (error) { reject(error); }
       });
     });
     req.on('error', reject).setTimeout(5000, () => req.destroy(new Error('HTTP deadline exceeded')));
-    req.end(body === null ? undefined : JSON.stringify(body));
+    req.end(body === null ? undefined : encode(path, body));
   });
 }
 
@@ -84,35 +91,36 @@ async function verify(root, database) {
     const { session, tokenId } = await serve(async () => {
       const page = await call('/', null, {}, 200);
       assert.match(page.headers['content-type'], /^text\/html/);
-      const modules = Array.from(page.text.matchAll(/<script [^>]*src="([^"]+)"/g), m => m[1]);
+      const modules = Array.from(page.value.matchAll(/<script [^>]*src="([^"]+)"/g), m => m[1]);
       assert.ok(modules.length > 0);
       for (const src of modules) assert.match((await call('/' + src, null, {}, 200)).headers['content-type'], /javascript/);
       const login = await call(account + '/login', { login: 'operator', password }, {}, 200);
       const cookie = login.headers['set-cookie'][0];
       assert.ok(cookie.startsWith('__Host-') && /;\s*Secure/i.test(cookie) && /;\s*HttpOnly/i.test(cookie) && /;\s*SameSite=Strict/i.test(cookie));
-      const session = { cookie: cookie.split(';')[0], 'x-account-actor': JSON.parse(login.text).user.actor };
+      const session = { cookie: cookie.split(';')[0], 'x-account-actor': login.value.user.actor };
       const issued = await call(account + '/tokens', { name: 'fixture', scopes: ['api'] }, session, 200);
-      await call(network, { Status: {} }, { ...session, origin: 'https://other.invalid' }, 403);
-      const connect = await call(network, { Connect: { authKey: 'tskey-auth-synthetic' } }, session, 200);
-      assert.equal(JSON.parse(connect.text).state, 'Connecting');
-      return { session, tokenId: JSON.parse(issued.text).token.id };
+      await call(network, new NetworkRequest_Status(), { ...session, origin: 'https://other.invalid' }, 403);
+      const connect = await call(network, new NetworkRequest_Connect('tskey-auth-synthetic'), session, 200);
+      assert.equal(connect.value.state, 'Connecting');
+      return { session, tokenId: issued.value.token.id };
     });
     await serve(async () => {
-      const profile = JSON.parse((await call(account, null, session, 200)).text);
+      const profile = (await call(account, null, session, 200)).value;
       assert.ok(profile.tokens.some(t => t.id === tokenId));
-      assert.equal(JSON.parse((await call(network, { Status: {} }, session, 200)).text).state, 'Online');
-      assert.equal(JSON.parse((await call(network, { Disconnect: {} }, session, 200)).text).state, 'Off');
+      const change = async operation => (await call(network, operation, session, 200)).value;
+      assert.equal((await change(new NetworkRequest_Status())).state, 'Online');
+      assert.equal((await change(new NetworkRequest_Disconnect())).state, 'Off');
       // The gateway's dummy tailnet refuses this key; its words cross the control socket and the native server.
-      await call(network, { Connect: { authKey: 'tskey-auth-refused' } }, session, 200);
+      await change(new NetworkRequest_Connect('tskey-auth-refused'));
       let refused;
       for (const deadline = Date.now() + 5000; ; await sleep(50)) {
-        refused = JSON.parse((await call(network, { Status: {} }, session, 200)).text);
+        refused = await change(new NetworkRequest_Status());
         if (refused.state !== 'Connecting') break;
         assert.ok(Date.now() < deadline, 'the refused enrollment stayed connecting');
       }
       assert.deepEqual([refused.state, refused.failure, refused.url], ['Failed', 'Refused', '']);
       assert.ok(refused.detail.length > 0);
-      assert.equal(JSON.parse((await call(network, { Disconnect: {} }, session, 200)).text).state, 'Off');
+      assert.equal((await change(new NetworkRequest_Disconnect())).state, 'Off');
       await call(account + '/logout', {}, session, 200);
       await call(account, null, session, 401);
     });
