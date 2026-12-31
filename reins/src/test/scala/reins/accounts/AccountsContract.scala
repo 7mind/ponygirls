@@ -37,7 +37,10 @@ private object Fixtures {
     lifecycle(resources)
   }
 
+  /** `events`: what the service gave its writer of account events, one text for each event. */
   final class Running(val accounts: Accounts, val events: IO[Vector[String]])
+  /** The fields of an event that was written with them; none for an event of which the kind alone was written. */
+  def fields(written: String): Option[Map[String, String]] = io.circe.parser.decode[Map[String, String]](written).toOption
   def header(name: String, value: String): Header.Raw = Header.Raw(CIString(name), value)
   def bearer(secret: String): Header.Raw = header("Authorization", "Bearer " + secret)
   def actor(value: String): Header.Raw = header(AccountPlane.ActorHeader, value)
@@ -309,6 +312,22 @@ abstract class AccountsContract extends Spec2[zio.IO] {
         _ <- c.reply(c.get("/policy"), Status.Ok)
         session <- c.reply(back, Status.SeeOther).map(visit.outcome).flatMap(visit.session)
         _ <- c.admitted(c.browser(session), Use.Browser)
+      } yield ())
+    }
+
+    "write an administrator's deletion of an account with the account and the administrator" in { (scene: SignIn.Scene) =>
+      val c = new Client(scene.running.accounts)
+      val visit = new SignIn.Visit(c)
+      val person = "sven"
+      fromCats(for {
+        _ <- visit.arrive(person).flatMap(visit.session)
+        admin <- c.login
+        profile <- c.json(c.get("", admin.cookie), Status.Ok)
+        _ <- c.reply(c.post(s"/admin/users/$person/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
+        _ <- c.reply(c.post(s"/admin/users/$person/delete", empty, admin.cookie, admin.binding), Status.Ok)
+        written <- scene.running.events
+        _ <- IO(assert(written.flatMap(fields).map(_.removed("clientAddress")) == Vector(Map("event" -> AccountEventKind.Deleted.text,
+          "actor" -> profile.hcursor.downField("user").get[String]("id").toOption.get, "target" -> person))))
       } yield ())
     }
   }

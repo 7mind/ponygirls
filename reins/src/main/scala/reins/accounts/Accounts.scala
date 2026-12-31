@@ -8,9 +8,10 @@ import java.time.Clock
 import org.http4s.{Header, Method, Request, Response, Status}
 import org.http4s.dsl.io.{->, /, Root}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage, BearerSecretPasswords,
-  CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService, DeclaredInstallation,
-  ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher, SharedAccountStorage}
+import ponygirls.auth.{AccountEvent, AccountEventKind, AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage,
+  BearerSecretPasswords, CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService,
+  DeclaredInstallation, ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher,
+  SharedAccountStorage}
 import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookie, SessionCookies}
 import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
 import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
@@ -85,7 +86,16 @@ object Accounts {
       IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false), BearerSecretPasswords.Refused,
       DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
     _ <- Resource.eval(service.install(snapshot))
-  } yield new Adapter(snapshot, service, audit)
+  } yield new Adapter(snapshot, service, event => audit(written(event)))
+
+  /** What Reins writes of an account event: its kind alone. An event that ends or deletes an account is written with
+    * all its fields, as one JSON object in one line: its kind does not name the account, and nothing else records an
+    * account that was deleted. */
+  private def written(event: AccountEvent): String = event.kind match {
+    case AccountEventKind.SsoSuperseded | AccountEventKind.Deleted =>
+      Json.obj(event.fields.map((name, value) => name -> Json.fromString(value))*).noSpaces
+    case kind => kind.text
+  }
 
   private val Cookies = SessionCookies("__Host-reins", "reins-dev", CookieValue.Exact)
   private val BodyTimeout = 10.seconds
@@ -135,14 +145,14 @@ object Accounts {
     case _ => Status.BadRequest
   }
 
-  private final class Adapter(snapshot: Snapshot, service: DeclarativeAccountService[Snapshot], audit: String => IO[Unit]) extends Accounts {
+  private final class Adapter(snapshot: Snapshot, service: DeclarativeAccountService[Snapshot], audit: AccountEvent => IO[Unit]) extends Accounts {
     override val origin: String = snapshot.origin.toString
     private val secure = snapshot.origin.getScheme == "https"
     private val callers = new ServiceCallers[Snapshot, Captured](service, ServiceCallerSettings(_.policy, Cookies, SecureAttribute.Last,
       RequestAmbiguity.OneHostAnyCookie, CallerReads.CredentialOnly))
     private val plane = new AccountPlane[Snapshot](service, AccountPlaneSettings(
       current = () => snapshot, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last,
-      respond = respond, failureCode = code, status = status, audit = event => audit(event.kind.text), endSession = _ => IO.unit,
+      respond = respond, failureCode = code, status = status, audit = audit, endSession = _ => IO.unit,
       clientAddress = request => ClientAddress.resolve(request.remoteAddr.fold("unknown")(_.toString), values(request, "X-Forwarded-For").toVector,
         peer => secure && (peer == "127.0.0.1" || peer == "::1")),
       admitted = _ => (), delivered = (response, _) => response, bodyTimeout = BodyTimeout, retryAfterOn503 = true))

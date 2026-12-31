@@ -19,11 +19,13 @@ private object SignIn {
 
   private def person(id: String, team: String): String =
     s"""{ id = $id, scope = "people.example.org", subject = "subject-of-$id", login = $id, asserted { team = [$team] } }"""
-  /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. */
+  /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. `sven`, whom one case alone
+    * signs in, is admitted. */
   val Block: String = s"""
     otherwise = deny
     providers = [{ name = people, kind = dummy, enabled = true, label = "People", settings { people = [
-      ${person("stan", "staff")}, ${person("gail", "guests")}, ${person("ruth", "staff")}, ${person("dana", "nobody")} ] } }]
+      ${person("stan", "staff")}, ${person("gail", "guests")}, ${person("ruth", "staff")}, ${person("dana", "nobody")},
+      ${person("sven", "staff")} ] } }]
     rules = [
       { name = staff, provider = people, asserted { team = staff }, outcome = admit }
       { name = guests, provider = people, asserted { team = [guests] }, outcome = review }
