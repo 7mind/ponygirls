@@ -62,13 +62,13 @@ function result(value: RunResult): RunResult {
 // One uint32 big-endian payload length and one compact UEBA value. The cap
 // includes the prefix. The supervisor needs to recognize completion before
 // EOF to arm the child-tree drain deadline, even when the pipe stays open.
-export function frameComplete(frame: Uint8Array): boolean {
-  return frame.byteLength > 4 && frame.byteLength <= MAX_FRAME_BYTES &&
+export function frameComplete(frame: Uint8Array, maxBytes = MAX_FRAME_BYTES): boolean {
+  return frame.byteLength > 4 && frame.byteLength <= maxBytes &&
     new DataView(frame.buffer, frame.byteOffset, 4).getUint32(0) === frame.byteLength - 4;
 }
 
-function parse<T>(codec: BaboonBinCodec<T>, frame: Uint8Array): T {
-  if (!frameComplete(frame)) invalid();
+export function decodeFrame<T>(codec: BaboonBinCodec<T>, frame: Uint8Array, maxBytes: number): T {
+  if (!frameComplete(frame, maxBytes)) invalid();
   try {
     return decodeUeba(codec, frame.subarray(4));
   } catch {
@@ -76,9 +76,13 @@ function parse<T>(codec: BaboonBinCodec<T>, frame: Uint8Array): T {
   }
 }
 
-function serialize<T>(codec: BaboonBinCodec<T>, value: T): Uint8Array {
+export class FrameTooLarge extends ProtocolError {
+  constructor() { super("invalid-frame"); }
+}
+
+export function encodeFrame<T>(codec: BaboonBinCodec<T>, value: T, maxBytes: number): Uint8Array {
   const bytes = encodeUeba(codec, value);
-  if (bytes.byteLength + 4 > MAX_FRAME_BYTES) invalid();
+  if (bytes.byteLength + 4 > maxBytes) throw new FrameTooLarge();
   const frame = new Uint8Array(bytes.byteLength + 4);
   new DataView(frame.buffer).setUint32(0, bytes.byteLength);
   frame.set(bytes, 4);
@@ -86,17 +90,17 @@ function serialize<T>(codec: BaboonBinCodec<T>, value: T): Uint8Array {
 }
 
 export function decodeRunRequest(frame: Uint8Array): RunRequest {
-  return request(parse(RunRequest.binCodec(), frame));
+  return request(decodeFrame(RunRequest.binCodec(), frame, MAX_FRAME_BYTES));
 }
 
 export function encodeRunRequest(value: RunRequest): Uint8Array {
-  return serialize(RunRequest.binCodec(), request(value));
+  return encodeFrame(RunRequest.binCodec(), request(value), MAX_FRAME_BYTES);
 }
 
 export function decodeRunResult(frame: Uint8Array): RunResult {
-  return result(parse(RunResult.binCodec(), frame));
+  return result(decodeFrame(RunResult.binCodec(), frame, MAX_FRAME_BYTES));
 }
 
 export function encodeRunResult(value: RunResult): Uint8Array {
-  return serialize(RunResult.binCodec(), result(value));
+  return encodeFrame(RunResult.binCodec(), result(value), MAX_FRAME_BYTES);
 }

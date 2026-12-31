@@ -1,0 +1,56 @@
+model rites.tools
+version "0.1.0"
+
+// The Pi SDK's Type.Number inputs allow fractional values (including timeouts).
+data Replacement { oldText: str newText: str }
+root adt ToolRequest {
+  data Read { path: str offset: opt[f64] limit: opt[f64] }
+  data Bash { command: str timeout: opt[f64] }
+  data Edit { path: str edits: lst[Replacement] }
+  data Write { path: str content: str }
+  data Grep {
+    pattern: str path: opt[str] glob: opt[str] ignoreCase: opt[bit]
+    literal: opt[bit] context: opt[f64] limit: opt[f64]
+  }
+  data Find { pattern: str path: opt[str] limit: opt[f64] }
+  data Ls { path: opt[str] limit: opt[f64] }
+}
+
+enum TruncationLimit { Lines Bytes }
+data Truncation {
+  content: str truncated: bit truncatedBy: opt[TruncationLimit]
+  totalLines: f64 totalBytes: f64 outputLines: f64 outputBytes: f64
+  lastLinePartial: bit firstLineExceedsLimit: bit maxLines: f64 maxBytes: f64
+}
+adt ToolDetails {
+  data Read { truncation: opt[Truncation] imageUnsupportedByModel: opt[str] }
+  data Bash { truncation: opt[Truncation] fullOutputPath: opt[str] fullOutputError: opt[str] }
+  data Edit { diff: str patch: str firstChangedLine: opt[f64] }
+  data Grep { truncation: opt[Truncation] matchLimitReached: opt[f64] linesTruncated: opt[bit] }
+  data Find { truncation: opt[Truncation] resultLimitReached: opt[f64] }
+  data Ls { truncation: opt[Truncation] entryLimitReached: opt[f64] }
+}
+
+data ToolImage { base64: str mimeType: str }
+adt ToolOutput {
+  data ReadText { text: str }
+  data ReadImage { image: ToolImage note: str }
+  data Bash {
+    output: str truncated: bit fullOutputPath: opt[str] fullOutputError: opt[str]
+    exitCode: f64 wallTimeSeconds: f64
+  }
+}
+
+data ToolCost { input: f64 output: f64 cacheRead: f64 cacheWrite: f64 total: f64 totalFromProvider: opt[bit] }
+data ToolUsage {
+  input: f64 output: f64 cacheRead: f64 cacheWrite: f64 cacheWrite1h: opt[f64]
+  reasoning: opt[f64] imageOutput: opt[f64] totalTokens: f64 cost: ToolCost
+}
+
+// Every final built-in result, including a tool error, has one text block.
+// A successful image read additionally supplies one image after its text note.
+root data ToolResult {
+  text: str textSignature: opt[str] image: opt[ToolImage]
+  details: opt[ToolDetails] structuredContent: opt[ToolOutput]
+  usage: opt[ToolUsage] isError: opt[bit] terminate: opt[bit]
+}
