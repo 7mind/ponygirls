@@ -103,12 +103,20 @@ async function manualRun(page) {
   const deadline = Date.now() + 100_000;
   for (;;) {
     const state = await page.evaluate(async ({ repositoryId, riteId }) => {
+      const { UEBA_MEDIA_TYPE, decodeUeba } = await import('/generated/typescript/BaboonSharedRuntime.js');
+      const { RunsResult } = await import('/generated/typescript/rites/api/index.js');
       const response = await fetch(`/api/repositories/${repositoryId}/rites/${riteId}/runs`, {
-        headers: { 'Accept': 'application/json', 'X-Rites-Version': '0.2.0', 'X-Rites-User': 'owner' },
+        headers: { 'Accept': UEBA_MEDIA_TYPE, 'X-Rites-Version': '0.2.0', 'X-Rites-User': 'owner' },
       });
-      if (!response.ok) return { error: response.status };
-      const body = await response.json();
-      return body.items[0] ?? { pending: true };
+      if (!response.ok || response.headers.get('Content-Type') !== UEBA_MEDIA_TYPE || !response.body) return { error: response.status };
+      const bytes = new Uint8Array(1024 * 1024);
+      let offset = 0;
+      for await (const chunk of response.body) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      const item = decodeUeba(RunsResult.binCodec(), bytes.subarray(0, offset)).items[0];
+      return item?.toJSON() ?? { pending: true };
     }, { repositoryId: plan.repositoryId, riteId: plan.riteId });
     if (state.id) runId = state.id;
     if (state.state === 'Published') break;

@@ -4,8 +4,8 @@ A browser-managed, multi-user repository agent service: a native Scala
 coordinator schedules Markdown prompts, runs Pi's TypeScript SDK, and publishes
 GitHub pull requests or GitLab merge requests.
 
-Controlled native, browser and configured-model acceptance passed. See
-[VALIDATION.md](VALIDATION.md) for source-bound results and coverage limits.
+See [VALIDATION.md](VALIDATION.md) for historical native, browser and
+configured-model acceptance results. Those results predate the UEBA cutover.
 This implementation has not been deployed and has not created proposals on real
 remote repositories; a package build alone is not application acceptance.
 
@@ -126,10 +126,19 @@ nix build .#checks.x86_64-linux.backend-source .#onDemand.backend-coassembly
 ```
 
 The browser API is the single current `0.2.0` schema; the internal lockstep worker
-protocol is `0.1.0`. Baboon produces Scala and TypeScript from `models/`. Scala
-consumes the shared canonical Baboon runtime. The worker boundary independently
-validates UTF-8 byte bounds, exact shapes, canonical UUIDs, versions and terminal
-outcome consistency before using generated codecs.
+protocol is `0.1.0`. Baboon produces Scala and TypeScript from `models/`. Deploy
+the web assets, coordinator and worker together; there is no JSON fallback or
+stored-data migration. Every `/api/` call, including `GET /api/version`, requires
+`Accept: application/x-baboon-ueba`. A structured request also requires that exact
+`Content-Type` without parameters. Logout has neither body nor `Content-Type`.
+Requests with incompatible negotiation are rejected before effects (empty 406 or
+415). Structured bodies, successes and `Failure` replies are single compact UEBA
+values selected by route and status, without a length prefix or type envelope.
+
+The [worker protocol](worker/README.md) additionally frames each value with a
+byte length. Its boundaries enforce byte bounds, full consumption, run identity,
+versions and consistent terminal outcomes. Config files, Pi SDK calls and
+third-party APIs keep their own formats.
 
 A `Completed` frame alone is insufficient: the coordinator also checks run
 identity, process exit and bounded output/deadlines. Completion does not establish

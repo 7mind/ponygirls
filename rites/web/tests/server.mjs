@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { decodeRequest, encodeResponse, UEBA_MEDIA_TYPE } from './wire.mjs';
 
 const WEB_ROOT = fileURLToPath(new URL('..', import.meta.url)); // rites/web
 const BROWSER_ROOT = path.join(WEB_ROOT, '..', 'target', 'browser'); // rites/target/browser
@@ -226,15 +227,15 @@ export const fixture = {
   db,
 };
 
-function sendJson(res, status, value, headers = {}) {
-  const body = JSON.stringify(value);
-  res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+function send(res, status, value, headers = {}) {
+  const body = encodeResponse(res.req.method, res.req.url, status, value);
+  res.writeHead(status, { 'Content-Type': UEBA_MEDIA_TYPE, ...headers });
   res.end(body);
 }
 
 function failure(res, status, code, echoUser = null) {
   const headers = echoUser === null ? {} : { 'X-Rites-User': echoUser };
-  sendJson(res, status, { code }, headers);
+  send(res, status, { code }, headers);
 }
 
 function readBody(req) {
@@ -250,7 +251,7 @@ function readBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -316,40 +317,39 @@ function validateCredentialSave(body) {
 async function handleApi(req, res, url) {
   const { pathname } = url;
   const method = req.method;
-  const hasBody = method !== 'GET' && method !== 'HEAD';
-
-  // Mutations must be same-origin with JSON bodies, like the real backend.
-  if (hasBody) {
-    const origin = req.headers.origin;
-    if (origin !== undefined && origin !== url.origin) {
-      return failure(res, 403, 'bad-origin');
-    }
+  const mutation = method !== 'GET' && method !== 'HEAD';
+  const accept = req.headers.accept;
+  if (accept !== UEBA_MEDIA_TYPE) {
+    db.contractViolations.push({ method, path: pathname, reason: 'missing UEBA opt-in' });
+    res.writeHead(406, { 'Cache-Control': 'no-store' });
+    return res.end();
   }
+  if (mutation && req.headers.origin !== url.origin) return failure(res, 403, 'bad-origin');
 
   let body = null;
-  if (hasBody) {
-    const contentType = String(req.headers['content-type'] ?? '');
+  const contentType = req.headers['content-type'] ?? null;
+  if (mutation) {
     let raw;
     try {
       raw = await readBody(req);
     } catch (error) {
       return failure(res, error.status ?? 500, error.code ?? 'network');
     }
-    if (contentType !== 'application/json') {
-      db.contractViolations.push({ method, path: pathname, reason: `bad Content-Type on mutation: ${contentType || '(none)'}` });
-      return failure(res, 400, 'bad-content-type');
+    const empty = pathname === '/api/logout';
+    if (empty ? contentType !== null || raw.length !== 0 : contentType !== UEBA_MEDIA_TYPE) {
+      db.contractViolations.push({ method, path: pathname, reason: 'bad mutation media or body' });
+      res.writeHead(415, { 'Cache-Control': 'no-store' });
+      return res.end();
     }
-    if (raw !== '') {
+    if (!empty) {
       try {
-        body = JSON.parse(raw);
+        body = decodeRequest(method, pathname, raw);
       } catch {
         return failure(res, 400, 'malformed');
       }
     }
-    db.calls.push({ method, path: pathname, body, xRitesUser: req.headers['x-rites-user'] ?? null, contentType });
-  } else {
-    db.calls.push({ method, path: pathname, body: null, xRitesUser: req.headers['x-rites-user'] ?? null, contentType: null });
   }
+  db.calls.push({ method, path: pathname, body, xRitesUser: req.headers['x-rites-user'] ?? null, accept, contentType });
 
   // Held-response tests: every request matching a pending hold fragment is
   // parked until releaseHeld(); the response then reflects the request's own
@@ -360,7 +360,7 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/version' && method === 'GET') {
-    return sendJson(res, 200, { current: '0.2.0', minimum: '0.2.0', supported: ['0.2.0'] });
+    return send(res, 200, { current: '0.2.0', minimum: '0.2.0', supported: ['0.2.0'] });
   }
 
   if (pathname === '/api/login' && method === 'POST') {
@@ -370,7 +370,7 @@ async function handleApi(req, res, url) {
     }
     const token = randomUUID();
     db.sessions.set(token, user.id);
-    return sendJson(res, 200, {
+    return send(res, 200, {
       user: { id: user.id, login: user.login },
       versions: { current: '0.2.0', minimum: '0.2.0', supported: ['0.2.0'] },
       sessionTtlSeconds: '3600',
@@ -388,16 +388,16 @@ async function handleApi(req, res, url) {
     if (expected !== undefined && expected !== cookieUserId) {
       return failure(res, 403, 'identity-mismatch', cookieUserId);
     }
-    const match = /(?:^|;\s*)rites_session=([0-9a-f-]+)/.exec(cookie);
+    const match = /(?:^|;\s*)rites_session=([0-9a-f-]+)/.exec(req.headers.cookie ?? '');
     if (match) db.sessions.delete(match[1]);
-    return sendJson(res, 200, { ok: true }, cookieUserId === null ? {} : { 'X-Rites-User': cookieUserId });
+    return send(res, 200, { ok: true }, cookieUserId === null ? {} : { 'X-Rites-User': cookieUserId });
   }
 
   if (pathname === '/api/me' && method === 'GET') {
     const userId = currentUser(req);
     if (!userId) return failure(res, 401, 'unauthenticated');
     const user = db.users.find(u => u.id === userId);
-    return sendJson(res, 200, { id: user.id, login: user.login });
+    return send(res, 200, { id: user.id, login: user.login });
   }
 
   // Everything below requires a session.
@@ -408,13 +408,13 @@ async function handleApi(req, res, url) {
   // Authenticated responses echo the actual user of the request (evaluated at
   // reply time, so held responses reflect the request's own cookie).
   const reply = (status, value) => {
-    sendJson(res, status, value, { 'X-Rites-User': currentUser(req) ?? userId });
+    send(res, status, value, { 'X-Rites-User': currentUser(req) ?? userId });
   };
   const fail = (status, code) => reply(status, { code });
 
   // Mutation identity contract, mirroring the backend: the UI must send
   // X-Rites-User equal to the cookie user, verified BEFORE any effect.
-  if (hasBody) {
+  if (mutation) {
     const expectedHeader = req.headers['x-rites-user'];
     if (expectedHeader === undefined || expectedHeader === null || expectedHeader === '') {
       db.contractViolations.push({ method, path: pathname, reason: 'missing X-Rites-User on mutation' });
@@ -634,8 +634,8 @@ async function handleApi(req, res, url) {
       // so the fixture sends a partial body instead. The client can neither
       // retry nor know the outcome and must reuse the same idempotency key.
       db.dropRunResponses -= 1;
-      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Rites-User': currentUser(req) ?? userId });
-      res.write('{"run": {"id": "');
+      res.writeHead(200, { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Rites-User': currentUser(req) ?? userId });
+      res.write(encodeResponse(method, pathname, 200, { run }).subarray(0, -1));
       res.end();
       return undefined;
     }
@@ -661,21 +661,17 @@ async function handleApi(req, res, url) {
   if (pathname === '/api/status' && method === 'GET') {
     if (db.statusMode === 'fail') return fail(503, 'status-unavailable');
     if (db.statusMode === 'chunked-stall') {
-      // 200 headers plus a partial JSON body, then the stream stalls forever:
+      // 200 headers plus a partial UEBA body, then the stream stalls forever:
       // the client must keep the deadline armed through body consumption.
-      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Rites-User': userId });
-      res.write('{"queuedRuns": "2", "activeRu');
+      res.writeHead(200, { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Rites-User': userId });
+      res.write(encodeResponse(method, pathname, 200, { queuedRuns: '2', activeRuns: '1', schedulerEnabled: true }).subarray(0, -1));
       return undefined;
     }
     if (db.statusMode === 'huge') {
       // A fast but oversized body: the client must cap streamed bytes.
-      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Rites-User': userId });
-      let sent = 0;
-      while (sent < 2 * 1024 * 1024) {
-        const chunk = 'x'.repeat(64 * 1024);
-        res.write(`"${chunk}"`);
-        sent += chunk.length + 3;
-      }
+      res.writeHead(200, { 'Content-Type': UEBA_MEDIA_TYPE, 'X-Rites-User': userId });
+      const chunk = Buffer.alloc(64 * 1024);
+      for (let sent = 0; sent < 2 * 1024 * 1024; sent += chunk.length) res.write(chunk);
       res.end();
       return undefined;
     }

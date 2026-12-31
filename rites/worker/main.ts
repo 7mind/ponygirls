@@ -75,7 +75,7 @@ function statExisting(path: string, label: string, wantDirectory: boolean): stri
 function emitResult(runId: string, outcome: RunOutcome, failureCode: string | null): void {
   const code = failureCode === null ? undefined : failureCode;
   const frame = encodeRunResult(new RunResult(RunRequest.BaboonDomainVersion, runId, outcome, code));
-  writeSync(1, Buffer.concat([Buffer.from(frame), Buffer.from("\n")]));
+  writeSync(1, frame);
 }
 
 function main(): void {

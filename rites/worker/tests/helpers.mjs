@@ -6,6 +6,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { encodeRunRequest, decodeRunResult } from "../../target/worker/protocol/protocol.js";
+import { ModelSelection } from "../../target/worker/generated/typescript/rites/worker/ModelSelection.js";
+import { RunRequest } from "../../target/worker/generated/typescript/rites/worker/RunRequest.js";
 
 /**
  * Prepare the RITES_* run environment for tests that invoke the worker or
@@ -61,14 +64,9 @@ export function requestFrame(overrides) {
   const model = overrides.model === undefined ? "fixture-model" : overrides.model;
   const runId = overrides.runId === undefined ? RUN_ID : overrides.runId;
   const thinkingLevel = overrides.thinkingLevel === undefined ? "off" : overrides.thinkingLevel;
-  return Buffer.from(
-    JSON.stringify({
-      protocolVersion: "0.1.0",
-      runId,
-      prompt,
-      model: { provider, model, thinkingLevel },
-    }) + "\n",
-  );
+  return Buffer.from(encodeRunRequest(new RunRequest(
+    RunRequest.BaboonDomainVersion, runId, prompt, new ModelSelection(provider, model, thinkingLevel),
+  )));
 }
 
 /**
@@ -237,17 +235,14 @@ export function runSupervisor(options) {
 }
 
 /**
- * Decode exactly one newline-terminated protocol line, failing loudly.
+ * Decode exactly one length-prefixed UEBA result, preserving the fixture's
+ * plain-object projection for assertions.
  *
  * @param {Buffer} stdout
  */
-export function parseResultLine(stdout) {
-  const text = stdout.toString("utf8");
-  const lines = text.split("\n");
-  if (lines.length !== 2 || lines[1] !== "") {
-    throw new Error(`expected exactly one output line, got ${JSON.stringify(text)}`);
-  }
-  return JSON.parse(lines[0]);
+export function parseResultFrame(stdout) {
+  const { protocolVersion, runId, outcome, failureCode } = decodeRunResult(stdout);
+  return { protocolVersion, runId, outcome, failureCode: failureCode ?? null };
 }
 
 /**
@@ -267,10 +262,19 @@ export function stubWorkerRuntime(behavior) {
     "import { spawn } from 'node:child_process';",
     "const chunks = [];",
     "for (;;) { const b = Buffer.alloc(4096); let n; try { n = readSync(0, b, 0, 4096); } catch { n = 0; } if (n === 0) break; chunks.push(b.subarray(0, n)); }",
-    "const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));",
-    "const out = value => writeSync(1, Buffer.from(JSON.stringify(value) + '\\n'));",
+    `import { decodeRunRequest, encodeRunResult } from ${JSON.stringify(new URL('../../target/worker/protocol/protocol.js', import.meta.url).href)};`,
+    "const request = decodeRunRequest(Buffer.concat(chunks));",
+    "const out = value => writeSync(1, encodeRunResult({ ...value, failureCode: value.failureCode ?? undefined }));",
   ];
-  if (behavior === "wrong-runid") {
+  if (behavior === "fragmented") {
+    lines.push(
+      "const result = encodeRunResult({ protocolVersion: request.protocolVersion, runId: request.runId, outcome: 'Completed' });",
+      "writeSync(1, result.subarray(0, 2));",
+      "setTimeout(() => writeSync(1, result.subarray(2)), 10);",
+    );
+  } else if (behavior === "legacy") {
+    lines.push("writeSync(1, JSON.stringify({ protocolVersion: request.protocolVersion, runId: request.runId, outcome: 'Completed', failureCode: null }) + '\\n');");
+  } else if (behavior === "wrong-runid") {
     lines.push(
       "out({ protocolVersion: '0.1.0', runId: '00000000-0000-4000-8000-000000000000', outcome: 'Completed', failureCode: null });",
       "process.exit(0);",
