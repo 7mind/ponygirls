@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
 from bridge import Bridge, NoRedirect, ownership, loopback
+from ingest_ueba import IngestCodecs, MEDIA_TYPE, is_ueba
 from assessment_v3 import decode, propositions_for
 from source_observations_v3 import FrozenSources, normalized_source_text, observe_trace, scalar_range, utf8
 
@@ -175,6 +176,7 @@ class PreparedIngest:
     principal: str
     request_id: str
     body: bytes
+    projection: bytes
     source_digest: str
 
 
@@ -184,24 +186,28 @@ class IngestReceipt:
     session_id: str
     revision: int
     job_id: str
-    raw: bytes
+    raw: bytes | None
 
     @classmethod
-    def parse(cls, value, request_id):
+    def parse(cls, value, request_id, raw=None):
         require(type(value) is dict and set(value) == {'requestId', 'sessionId', 'revision', 'jobId'}, 'exact-ingest-receipt-required')
         require(uuid_text(value['requestId']) == request_id and type(value['revision']) is int and value['revision'] == 1, 'fresh-ingest-receipt-mismatch')
-        return cls(request_id, uuid_text(value['sessionId']), value['revision'], uuid_text(value['jobId']), json_bytes(value))
+        return cls(request_id, uuid_text(value['sessionId']), value['revision'], uuid_text(value['jobId']), raw)
 
     @classmethod
-    def parse_wire(cls, raw, request_id):
-        parsed = cls.parse(decode(raw), request_id)
-        return cls(parsed.request_id, parsed.session_id, parsed.revision, parsed.job_id, raw)
+    def parse_wire(cls, raw, request_id, codecs):
+        require(len(raw) <= MAX_RECEIPT_BYTES, 'ingest-receipt-size-exceeded')
+        try:
+            value = codecs.decode('IngestReceipt', raw)
+        except ValueError as error:
+            raise SetupFailure('invalid-ingest-receipt') from error
+        return cls.parse(value, request_id, raw)
 
     def wire(self):
         return {'requestId': self.request_id, 'sessionId': self.session_id, 'revision': self.revision, 'jobId': self.job_id}
 
 
-def prepare_ingest(document, run_id, limits, request_id):
+def prepare_ingest(document, run_id, limits, request_id, codecs):
     doc_id = identifier(document['id']); identifier(run_id); uuid_text(request_id)
     require(document['principal'] in PRINCIPALS, 'closed-synthetic-principal-required')
     messages = []
@@ -221,9 +227,9 @@ def prepare_ingest(document, run_id, limits, request_id):
             'gitCommit': None, 'producer': 'synthetic', 'model': None, 'startedAt': '2026-01-01T00:00:00Z', 'endedAt': None,
             'tags': ['synthetic-relevance']}, 'messages': messages,
         'files': [{'path': 'synthetic.jsonl', 'sha256': sha, 'content': raw.decode('utf-8')}]}
-    body = json_bytes(payload)
+    body = codecs.encode('IngestRequest', payload)
     require(len(body) <= limits.max_body_bytes, 'native-body-limit-exceeded')
-    return PreparedIngest(doc_id, document['principal'], request_id, body, sha)
+    return PreparedIngest(doc_id, document['principal'], request_id, body, json_bytes(payload), sha)
 
 
 def token_path(owned, config, principal, scope):
@@ -249,6 +255,8 @@ def read_token(path):
 
 
 class IngestClient(Protocol):
+    codecs: IngestCodecs
+
     def submit(self, prepared: PreparedIngest) -> IngestReceipt: ...
 
 
@@ -266,8 +274,9 @@ def ingest_deadline():
 
 
 class TrustedIngestClient:
-    def __init__(self, manifest, limits, opener, check_owned):
+    def __init__(self, manifest, limits, opener, check_owned, codecs):
         self.manifest = manifest; self.limits = limits; self.opener = opener; self.check_owned = check_owned
+        self.codecs = codecs
 
     def submit(self, prepared):
         owned, config = self.manifest.configuration()
@@ -276,13 +285,13 @@ class TrustedIngestClient:
         self.check_owned(owned)
         token = read_token(token_path(owned, config, prepared.principal, 'Ingest'))
         request = Request(owned['origin'].rstrip('/') + '/api/ingest', data=prepared.body,
-                          headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, method='POST')
+                          headers={'Content-Type': MEDIA_TYPE, 'Accept': MEDIA_TYPE, 'Authorization': 'Bearer ' + token}, method='POST')
         try:
             with ingest_deadline(), self.opener.open(request, timeout=INGEST_SECONDS) as response:
                 require(response.status == 200, 'trusted-ingest-http-status')
+                require(is_ueba(response), 'expected-ueba-ingest-receipt')
                 raw = response.read(MAX_RECEIPT_BYTES + 1)
-                require(len(raw) <= MAX_RECEIPT_BYTES, 'ingest-receipt-size-exceeded')
-            receipt = IngestReceipt.parse_wire(raw, prepared.request_id)
+                receipt = IngestReceipt.parse_wire(raw, prepared.request_id, self.codecs)
         finally:
             self.check_owned(owned)
             self.manifest.configuration()
@@ -296,20 +305,23 @@ def provision_with_client(client, manifest, fixture, directory, limits):
     documents = fixture['documents']
     require(bool(documents), 'nonempty-fixture-required')
     require(len({d['id'] for d in documents}) == len(documents), 'duplicate-document-identity')
-    prepared = [prepare_ingest(doc, owned['runId'], limits, str(uuid.uuid4())) for doc in documents]
+    prepared = [prepare_ingest(doc, owned['runId'], limits, str(uuid.uuid4()), client.codecs) for doc in documents]
     # Validate every credential before the first send; reread freshly per request too.
     for item in prepared:
         read_token(token_path(owned, config, item.principal, 'Ingest'))
     receipts = {}
     for item in prepared:
-        save_bytes(directory / (item.document_id + '.request.json'), item.body)
+        save_bytes(directory / (item.document_id + '.request.json'), item.projection)
+        save_bytes(directory / (item.document_id + '.request.ueba'), item.body)
         try:
             receipt = client.submit(item)
+            require(receipt.raw is not None, 'missing-original-ingest-receipt')
         except Exception as error:
             save_json(directory / 'setup-failure.json', {'policy': POLICY, 'document': item.document_id, 'stage': 'ingest',
                 'errorType': type(error).__name__, 'requestSha256': digest(item.body), 'claim': 'setup failure; no automatic retry'})
             raise
-        wire = receipt.wire(); save_bytes(directory / (item.document_id + '.receipt.json'), receipt.raw)
+        wire = receipt.wire(); save_json(directory / (item.document_id + '.receipt.json'), wire)
+        save_bytes(directory / (item.document_id + '.receipt.ueba'), receipt.raw)
         receipts[item.document_id] = wire
         save_json(directory / (item.document_id + '.proof.json'), {'principal': item.principal, 'requestSha256': digest(item.body),
             'receiptSha256': digest(receipt.raw), 'sourceDigest': item.source_digest, 'bodyBytes': len(item.body)})
@@ -334,9 +346,9 @@ def phase_output(directory, manifest, phase):
         raise
 
 
-def provision_documents(manifest, fixture, directory, limits):
+def provision_documents(manifest, fixture, directory, limits, codecs):
     with phase_output(directory,manifest,'provision'):
-        client = TrustedIngestClient(manifest, limits, build_opener(ProxyHandler({}), NoRedirect()), ownership)
+        client = TrustedIngestClient(manifest, limits, build_opener(ProxyHandler({}), NoRedirect()), ownership, codecs)
         return provision_with_client(client, manifest, fixture, directory, limits)
 
 

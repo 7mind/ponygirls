@@ -82,7 +82,7 @@ class RunnerIntegrationContracts(unittest.TestCase):
 
     def test_freeze_covers_transitive_local_runtime_imports_and_independent_executor_codecs(self):
         root=Path(run_real.__file__).parent
-        local=set(); pending=[root/'run_real.py',root/'agent_probe.mjs',root/'resolve-live-generated.mjs']
+        local=set(); pending=[root/'run_real.py',root/'agent_probe.mjs',root/'resolve-live-generated.mjs',root/'ingest_ueba.mjs']
         while pending:
             path=pending.pop()
             if path in local:
@@ -109,7 +109,8 @@ class RunnerIntegrationContracts(unittest.TestCase):
             self.assertTrue(all((workflow/p.name).read_bytes()==p.read_bytes() for p in local))
             self.assertEqual((project/'generated/typescript/current.ts').read_bytes(),codec.read_bytes())
             self.assertFalse((project/'immutable-unavailable-publisher').exists())
-            for name in ('source_observations_v3.py', 'text_presentation_v1.py', 'text_presentation_v1.mjs'):
+            for name in ('source_observations_v3.py', 'text_presentation_v1.py', 'text_presentation_v1.mjs',
+                         'ingest_ueba.py', 'ingest_ueba.mjs', 'probe_transport.mjs'):
                 missing=copy.deepcopy(inputs); missing['frozenInputs']=[item for item in missing['frozenInputs'] if item['path']!=str(root/name)]
                 other=directory/('missing-'+name); other.mkdir()
                 with self.subTest(dependency=name), self.assertRaisesRegex(ValueError,'frozenInputs'):

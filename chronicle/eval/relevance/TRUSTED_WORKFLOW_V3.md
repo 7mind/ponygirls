@@ -2,15 +2,16 @@
 
 `workflow_v3.py` is an **owner-only in-process helper**, not an MCP tool, model
 SDK, agent controller, provider loop or executable provisioning service. It never
-launches PostgreSQL, a native server or a model. Existing workflow/Bridge files
-and historical seeds are unchanged. No retained protocol-version or generated
-codec-project layout is assumed: read probes use the actual MCP JSON tool shapes.
+launches PostgreSQL, a native server or a model. Historical seeds are unchanged.
+Ingestion invokes the bound Node executable for local UEBA conversion only;
+read probes use the actual MCP JSON tool shapes.
 
 ## Bound inputs and entry points
 
 ```python
 from pathlib import Path
 from workflow_v3 import BoundFile, WorkflowManifest, IngestLimits
+from ingest_ueba import IngestCodecs
 
 manifest = WorkflowManifest(
     owned=BoundFile(Path('/absolute/owned.json'), owned_sha256),
@@ -19,6 +20,7 @@ manifest = WorkflowManifest(
     fixture=BoundFile(Path('/absolute/fixture.json'), fixture_sha256),
 )
 limits = IngestLimits.from_config(manifest.native_config.json())
+codecs = IngestCodecs(bound_node, frozen_workflow, frozen_executor_project)
 ```
 
 `model_catalog` is the SQL-derived **index profile/embedding space catalog**, not
@@ -33,7 +35,7 @@ checked; caller remains responsible for launching that exact frozen config.
 
 Production entry points, with all arguments explicit:
 
-- `provision_documents(manifest, fixture, directory, limits) -> receipts`
+- `provision_documents(manifest, fixture, directory, limits, codecs) -> receipts`
 - `verify_publication(sql, manifest, fixture, fixture_sha, receipts, output, rubric)
   -> (catalog, eligibility_proof)`
 - `fixed_retrieval(manifest, fixture, task, mode, catalog, output) -> wrapper`
@@ -51,7 +53,7 @@ PostgreSQL PID/executable/data/listener/credentials and enforce the existing 5s
 statement / 8s process deadlines. It runs against the pinned PostgreSQL 18.6,
 UTF-8 controlled database with the repository migrations and pgvector installed.
 The helper emits SELECT/CTE reads only. It creates no SQL credential manifest,
-external controller or subprocess. Timeouts/errors fail setup; they do not
+external controller or SQL subprocess. Timeouts/errors fail setup; they do not
 increase deadlines or establish a product regression.
 
 ## Trusted ingestion boundary
@@ -63,7 +65,7 @@ message envelope. The request also satisfies the bound (possibly smaller)
 limits before any send. All documents and credential prerequisites are checked
 before the first ingest submission.
 
-`prepare_ingest(document, run_id, limits, request_id)` preserves supplied message
+`prepare_ingest(document, run_id, limits, request_id, codecs)` preserves supplied message
 roles (missing old-adapter role is `user`), text and raw JSONL fidelity, sets
 parent/timestamp null and consecutive recordIndex, and computes exact UTF-8 file
 and concatenated source digests. Paths are fixed safe relative raw file paths;
@@ -86,11 +88,14 @@ is an explicit incompatible prerequisite, not silently replaced. Receipt UUIDs,
 request identity and fresh revision 1 are validated. Headers/tokens are never
 written to artifacts.
 
-`<doc>.request.json` is the **exact sent body**. `<doc>.receipt.json` retains exact
-HTTP receipt bytes, including whitespace. `receipts.json` is the separate parsed
-receipt map. Per-document proof hashes bind exact request/receipt bytes and source
-JSONL digest, sizes and principal, without credentials. A prior implementation
-hashed a reserialized receipt; a preserved regression RED preceded correction.
+`<doc>.request.ueba` is the **exact sent body**. `<doc>.receipt.ueba` retains the
+exact HTTP receipt. Both are compact Baboon values (`IngestRequest` and
+`IngestReceipt`). Only `application/x-baboon-ueba` is accepted, with no trailing
+data. The `.request.json` and `.receipt.json` counterparts are local projections;
+`receipts.json` is the separate parsed receipt map. Per-document proof hashes and
+body sizes bind the original binary bytes, not re-encoded projections. The raw
+source digest still covers the JSONL content. No headers or credentials go into
+these artifacts.
 
 This is deliberately separate from the unchanged small read-only Bridge budgets:
 65536 bytes/call, 1048576 cumulative bytes, 64 calls, 60 seconds. No subclass,
