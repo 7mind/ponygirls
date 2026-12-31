@@ -11,6 +11,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { liveValue, postData } from "./wire.mjs";
 import { prerequisites } from "./prerequisites.mjs";
 import { writePasswordHash } from "./credentials.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
@@ -115,7 +116,7 @@ try {
     const dialogs = [], errors = [], puts = [];
     page.on("dialog", (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     page.on("pageerror", (error) => errors.push(error.message));
-    page.on("request", (request) => { if (request.url().endsWith("/api/v1/put")) puts.push(request.postDataJSON()); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/v1/put")) puts.push(postData(request)); });
     page.puts = puts;
     // The page's requests and live sockets with their timings, printed by `diagnose()`.
     const opened = Date.now();
@@ -123,7 +124,7 @@ try {
     const traffic = new Map();
     page.on("request", (request) => {
       const { pathname } = new URL(request.url());
-      const body = request.method() === "POST" && pathname.startsWith("/api/v1/") ? request.postDataJSON() : null;
+      const body = request.method() === "POST" && pathname.startsWith("/api/v1/") ? postData(request) : null;
       traffic.set(request, { at: since(), what: `${request.method()} ${pathname}${body !== null && typeof body.key === "string" ? ` ${body.key}` : ""}`, outcome: "pending" });
     });
     page.on("response", (response) => { traffic.get(response.request()).outcome = `${response.status()} at +${since()} ms`; });
@@ -344,7 +345,7 @@ try {
       await page.getByLabel("Title", { exact: true }).fill("Committed original");
       const sent = [];
       await page.route("**/api/v1/put", async (route) => {
-        sent.push(route.request().postDataJSON());
+        sent.push(postData(route.request()));
         if (sent.length === 1) {
           const committed = await route.fetch();
           assert.equal(committed.status(), 200, "the failure must happen after the actual commit");
@@ -716,7 +717,7 @@ try {
         let withheld = 0;
         await page.routeWebSocket("**/api/v1/live", (socket) => {
           const upstream = socket.connectToServer();
-          upstream.onMessage((message) => { if (JSON.parse(String(message)).kind === "changed") withheld++; else socket.send(message); });
+          upstream.onMessage((message) => { if (liveValue(message).kind === "changed") withheld++; else socket.send(message); });
         });
         // A read of revision 1, answered later to a page mounted after the confirmation: a floor set while no page was there rejects it.
         let captured;
@@ -764,7 +765,7 @@ try {
         const reads = [];
         if (row.mount === "after") {
           await page.route("**/api/v1/get", (route) => route.fulfill(captured), { times: 1 });
-          page.on("request", (request) => { if (request.url().endsWith("/api/v1/get")) reads.push(request.postDataJSON().key); });
+          page.on("request", (request) => { if (request.url().endsWith("/api/v1/get")) reads.push(postData(request).key); });
           await page.evaluate((hash) => { location.hash = hash; }, recordHash(key));
         }
         if (row.mount === "before" && row.read === "held") {
@@ -805,7 +806,7 @@ try {
     const withheld = { count: 0 };
     await page.routeWebSocket("**/api/v1/live", (socket) => {
       const upstream = socket.connectToServer();
-      upstream.onMessage((message) => { if (JSON.parse(String(message)).kind === "changed") withheld.count++; else socket.send(message); });
+      upstream.onMessage((message) => { if (liveValue(message).kind === "changed") withheld.count++; else socket.send(message); });
     });
     return withheld;
   };
@@ -841,7 +842,7 @@ try {
       const key = "ui:held-history";
       const withheld = await withholdAnnouncements(page);
       const reads = [];
-      page.on("request", (request) => { if (request.url().endsWith("/api/v1/get")) reads.push(request.postDataJSON().key); });
+      page.on("request", (request) => { if (request.url().endsWith("/api/v1/get")) reads.push(postData(request).key); });
       const histories = [];
       await page.route("**/api/v1/history", (route) => { histories.push(route); });
       await page.goto(`${base}/${recordHash(key)}`);

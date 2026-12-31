@@ -44,10 +44,12 @@ WebSocket upgrades. With `proxy.enable = false` (external edge: TLS
 terminates elsewhere and forwards Host-intact), the edge must reproduce
 this contract itself — UI shell from the package's `web/dist` with
 `Cache-Control: no-cache`, `/api/` and `/mcp` proxied with upgrades,
-caching and buffering off, and the same typed 503 (no cookie changes) on
-backend outage; `publicUrl` still drives the server allowlists. A stopped backend or gateway timeout produces a typed
-HTTP 503 response with `Cache-Control: no-store` and no cookie changes;
-application authentication failures remain 401. The frontend reports
+caching and buffering off, and the same 503 behavior on backend outage;
+`publicUrl` still drives the server allowlists. Forward `Accept`, `Content-Type`
+and binary messages unchanged. A stopped backend or gateway timeout produces
+HTTP 503 with `Cache-Control: no-store` and no cookie changes. The `/api/`
+proxy sends an empty body, not a fabricated UEBA failure. `/mcp` keeps its
+JSON outage response. Application authentication failures remain 401. The frontend reports
 service unavailability without discarding the persistent session cookie.
 Restarting the backend with the same token configuration restores access
 on refresh or retry, within the cookie's normal lifetime.
@@ -162,7 +164,8 @@ a namespace change needs a reviewed migration, never a fresh database.
   document differs; use a fresh request ID and the current revision to
   explicitly write the intended value.
 - Upgrade procedure: backup → deploy new package → restart (migrations
-  run before listen) → verify `/api/v1/health` + `whoami` + a replayed
+  run before listen) → verify `/api/v1/health` (send `Accept: application/x-baboon-ueba`)
+  + `whoami` + a replayed
   write → keep the old package generation until verified.
 
 **PostgreSQL lexical upgrade (retrieval v6).** Stop old readers and workers and take a tested pre-upgrade
@@ -250,7 +253,7 @@ delay heartbeat handling; visibility/resume and time-jump detection recover
 on return. No uninterrupted background-delivery guarantee is made.
 
 The NixOS reverse proxy enables WebSocket upgrades. An external proxy must
-also forward upgrades for `/api/v1/live`; otherwise the panel reports failed
+also forward upgrades for `/api/v1/live` and its binary UEBA messages; otherwise the panel reports failed
 connection attempts and eventually stops. Ordinary API reads and writes
 still report their own outcomes independently of live-channel health.
 

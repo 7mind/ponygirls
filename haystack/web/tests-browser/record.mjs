@@ -13,7 +13,8 @@ import { chromium } from "playwright-core";
 import { prerequisites } from "./prerequisites.mjs";
 import { writePasswordHash } from "./credentials.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { postData } from "./wire.mjs";
 import { SearchRequest, SearchResult, SearchSort } from "../../generated/typescript/haystack/api/index.ts";
 import { RECORD_READ_TIMEOUT_MS } from "../src/record-reads.ts";
 
@@ -64,12 +65,12 @@ try {
   const docOf = (over) => JSON.stringify({ title: "t", description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], ...over });
   const withFields = (over, fields) => docOf(over).replace('"fields":{}', `"fields":${fields}`);
   const search = async (query) => {
-    const context = BaboonCodecContext.Default;
     const response = await fetch(`${base}/api/v1/search`, { method: "POST", signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "application/json", "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify(SearchRequest.jsonCodec().encode(context, new SearchRequest(query, undefined, 100, undefined, new SearchSort("key", "asc")))) });
+      headers: { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE, "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${agentToken}` },
+      body: encodeUeba(SearchRequest.binCodec(), new SearchRequest(query, undefined, 100, undefined, new SearchSort("key", "asc"))) });
     assert.equal(response.status, 200);
-    return SearchResult.jsonCodec().decode(context, await response.json()).items.map((item) => `${item.project}:${item.item}`);
+    assert.equal(response.headers.get("Content-Type"), UEBA_MEDIA_TYPE);
+    return decodeUeba(SearchResult.binCodec(), new Uint8Array(await response.arrayBuffer())).items.map((item) => `${item.project}:${item.item}`);
   };
 
   // NOTE: raw JSON text — a JS number literal would round before serialization.
@@ -368,7 +369,7 @@ try {
       const held = [];
       let heldChanged = () => {};
       const hold = (about) => async (route) => {
-        const body = route.request().postDataJSON();
+        const body = postData(route.request());
         if (!about(body)) { await route.fallback(); return; }
         const gate = new Promise((resolve) => { held.push({ body, resolve, request: route.request() }); });
         heldChanged();

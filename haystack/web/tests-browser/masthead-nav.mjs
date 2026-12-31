@@ -11,6 +11,7 @@ import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { liveBytes, liveValue, postData, reply } from "./wire.mjs";
 
 const executablePath = process.env.HAYSTACK_CHROMIUM;
 assert.ok(typeof executablePath === "string" && executablePath.startsWith("/"), "HAYSTACK_CHROMIUM must name the pinned browser executable");
@@ -50,33 +51,32 @@ async function open(browser, viewport) {
   const context = await browser.newContext({ viewport });
   const inbox = {};
   inbox.released = new Promise((resolve) => { inbox.release = resolve; });
-  const json = (route, status, value) => route.fulfill({ status, contentType: "application/json", headers: { "Cache-Control": "no-store" }, body: JSON.stringify(value) });
   await context.route(/\/api\//, async (route) => {
-    const body = route.request().method() === "POST" ? route.request().postDataJSON() : null;
+    const body = route.request().method() === "POST" ? postData(route.request()) : null;
     switch (new URL(route.request().url()).pathname) {
-      case "/api/v1/whoami": await json(route, 200, { userId: USER, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
+      case "/api/v1/whoami": await reply(route, 200, { userId: USER, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
       // The links of a record, which has none, and the masthead's Inbox count.
       case "/api/v1/search":
-        if (body.query.startsWith("linked-to:")) { await json(route, 200, { items: [], cursor: null }); return; }
+        if (body.query.startsWith("linked-to:")) { await reply(route, 200, { items: [], cursor: null }); return; }
         await inbox.released;
-        await json(route, 200, { items: Array.from({ length: INBOX }, (_, index) => summary(index, { humanAttention: "required" })), cursor: null });
+        await reply(route, 200, { items: Array.from({ length: INBOX }, (_, index) => summary(index, { humanAttention: "required" })), cursor: null });
         return;
-      case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: body.key === WIDE_RECORD ? { table: { type: "md", content: WIDE_TABLE } } : {},
+      case "/api/v1/get": await reply(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: body.key === WIDE_RECORD ? { table: { type: "md", content: WIDE_TABLE } } : {},
         type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
-      case "/api/v1/history": await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
-      case "/api/v1/find": await json(route, 200, { records: Array.from({ length: ROWS }, (_, index) => ({ summary: summary(index, {}), score: null, description: { text: "d", cut: false }, evidence: [] })),
+      case "/api/v1/history": await reply(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
+      case "/api/v1/find": await reply(route, 200, { records: Array.from({ length: ROWS }, (_, index) => ({ summary: summary(index, {}), score: null, description: { text: "d", cut: false }, evidence: [] })),
         cursor: null, mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" }); return;
-      case "/api/v1/complete": await json(route, 200, { suggestions: [] }); return;
-      case "/api/v1/find-analyze": await json(route, 200, { valid: true, spans: [] }); return;
-      case "/api/account/v1": await json(route, 200, { user: { id: USER, login: USER, displayName: "Operator", actor: "actor-op" }, tokens: [], scopes: ["api"] }); return;
-      default: await json(route, 404, { error: { code: "not-found", message: "not-found" } });
+      case "/api/v1/complete": await reply(route, 200, { suggestions: [] }); return;
+      case "/api/v1/find-analyze": await reply(route, 200, { valid: true, spans: [] }); return;
+      case "/api/account/v1": await reply(route, 200, { user: { id: USER, login: USER, displayName: "Operator", actor: "actor-op" }, tokens: [], scopes: ["api"] }); return;
+      default: await reply(route, 404, { error: { code: "not-found", message: "not-found" } });
     }
   });
   await context.routeWebSocket(/\/api\/v1\/live$/, (socket) => {
     socket.onMessage((message) => {
-      const frame = JSON.parse(String(message));
-      if (frame.kind === "ping") socket.send(JSON.stringify({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
+      const frame = liveValue(message);
+      if (frame.kind === "ping") socket.send(liveBytes({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
     });
   });
   const page = await context.newPage();

@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { prerequisites } from "./prerequisites.mjs";
 import { writePasswordHash } from "./credentials.mjs";
+import { postData, reply, requestValue } from "./wire.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
 
 const PAGE = 20;
@@ -120,11 +121,11 @@ try {
     await context.addInitScript(() => {
       window.nativeDialogs = [];
       for (const name of ["alert", "confirm", "prompt"]) window[name] = (...args) => { window.nativeDialogs.push([name, ...args]); return null; };
-      // The lists' pages of 20 as the page sends them (a reload of a longer loaded chain asks for larger pages).
+      // Capture the exact request synchronously, including requests aborted before reaching the network.
       window.listSearches = [];
       const send = window.fetch.bind(window);
       window.fetch = (resource, init) => {
-        if (String(resource).endsWith("/api/v1/find") && JSON.parse(String(init.body)).limit === 20) window.listSearches.push(JSON.parse(String(init.body)).query);
+        if (String(resource).endsWith("/api/v1/find")) window.listSearches.push(Array.from(init.body));
         return send(resource, init);
       };
     });
@@ -148,6 +149,9 @@ try {
     };
     return { context, page, done, sockets };
   }
+  // Only the lists' pages of 20 (a reload of a longer loaded chain asks for larger pages).
+  const listSearches = async (page) => (await page.evaluate(() => window.listSearches))
+    .map((bytes) => requestValue("/api/v1/find", Uint8Array.from(bytes))).filter((query) => query.limit === PAGE).map((query) => query.query);
   const scrollList = `#/browse?${new URLSearchParams({ q: "project:scroll" })}`;
   /** What a list without a column in force asks for its first page (find specification R41): every member of the request. */
   const firstPage = (text) => ({ query: text, limit: PAGE, cursor: null, sort: { field: "modified-at", direction: "desc" }, preferRelevance: true, evidence: true });
@@ -185,7 +189,7 @@ try {
     const { page, done } = await open({ hash: scrollList });
     await waitRows(page, PAGE);
     await frames(page);
-    assert.deepEqual(await page.evaluate(() => window.listSearches), ["project:scroll"], "one search: the first resync does not reload the list (spec §5 rule 6, H-03)");
+    assert.deepEqual(await listSearches(page), ["project:scroll"], "one search: the first resync does not reload the list (spec §5 rule 6, H-03)");
     await done();
   });
 
@@ -222,7 +226,10 @@ try {
     const { page, done } = await open({ hash: scrollList });
     const cursors = [];
     page.on("request", (request) => {
-      if (request.url().endsWith("/api/v1/find") && request.postDataJSON().query === "project:scroll" && request.postDataJSON().cursor) cursors.push(request.postDataJSON().cursor);
+      if (request.url().endsWith("/api/v1/find")) {
+        const body = postData(request);
+        if (body.query === "project:scroll" && body.cursor) cursors.push(body.cursor);
+      }
     });
     await waitRows(page, PAGE);
     await counter(page).getByText(`${PAGE} loaded · more available`, { exact: true }).waitFor();
@@ -247,10 +254,10 @@ try {
     const started = new Promise((resolve) => { arrived = resolve; });
     const held = new Promise((resolve) => { release = resolve; });
     await page.route("**/api/v1/find", async (route) => {
-      if (route.request().postDataJSON().cursor !== null) { arrived(); await held; }
+      if (postData(route.request()).cursor !== null) { arrived(); await held; }
       await route.continue();
     });
-    const stale = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().cursor !== null);
+    const stale = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && postData(response.request()).cursor !== null);
     try {
       await toEnd(page);
       await started;
@@ -268,10 +275,10 @@ try {
     await waitRows(page, PAGE);
     const attempts = [];
     await page.route("**/api/v1/find", async (route) => {
-      const cursor = route.request().postDataJSON().cursor;
+      const cursor = postData(route.request()).cursor;
       if (cursor !== null) {
         attempts.push(cursor);
-        if (attempts.length === 1) { await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "injected failure", spans: [], currentRevision: null }) }); return; }
+        if (attempts.length === 1) { await reply(route, 503, { code: "unavailable", message: "injected failure", spans: [], currentRevision: null }); return; }
       }
       await route.continue();
     });
@@ -302,9 +309,9 @@ try {
   await check("legacy URL filters become the exact visible applied expression", async () => {
     const { page, done } = await open();
     const expression = '(((id:"ui:note" OR project:scroll) project:"scroll") tag:"odd") archived:"all"';
-    const result = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === expression);
+    const result = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && postData(response.request()).query === expression);
     await page.goto(`${base}/#/browse?${new URLSearchParams({ q: 'id:"ui:note" OR project:scroll', project: "scroll", tag: "odd", archive: "show" })}`);
-    assert.deepEqual((await result).request().postDataJSON(), firstPage(expression), "the visible expression is all that selects: there is no hidden project scope");
+    assert.deepEqual(postData((await result).request()), firstPage(expression), "the visible expression is all that selects: there is no hidden project scope");
     await waitRows(page, PAGE);
     assert.equal(await query(page).inputValue(), expression);
     const params = new URLSearchParams(new URL(page.url()).hash.split("?")[1]);
@@ -314,9 +321,9 @@ try {
     await page.reload();
     await waitRows(page, PAGE);
     assert.equal(await query(page).inputValue(), expression, "canonical URL does not compose the scopes twice");
-    const archive = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === "archived:true");
+    const archive = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && postData(response.request()).query === "archived:true");
     await nav(page).getByRole("link", { name: "Archive", exact: true }).click();
-    assert.deepEqual((await archive).request().postDataJSON(), firstPage("archived:true"));
+    assert.deepEqual(postData((await archive).request()), firstPage("archived:true"));
     await list(page).getByRole("button", { name: "ui:old", exact: true }).waitFor();
     assert.equal(await query(page).inputValue(), "archived:true", "navigation presets also use the expression");
     assert.equal(await list(page).getByRole("button", { name: "Archived", exact: true }).getAttribute("aria-pressed"), "true", "the Archived shortcut reflects the preset expression");
@@ -326,7 +333,7 @@ try {
   await check("unsafe legacy URL filters show a migration error without searching", async () => {
     const { page, done } = await open();
     const searches = [];
-    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(request.postDataJSON()); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(postData(request)); });
     for (const draft of ['tag:"unfinished', "type:fact OR", "(type:fact", 'link:["depends-on","p:i"', 'link:["depends-on",]', 'link:["depends-on"]', 'field["/n"]', 'field["/n"] >=']) {
       const hash = `#/browse?${new URLSearchParams({ q: draft, project: "scroll", archive: "show" })}`;
       await page.goto(`${base}/${hash}`);
@@ -405,7 +412,7 @@ try {
   await check("one expression, filter shortcuts, clear, keyboard focus and explicit Search keep the draft separate", async () => {
     const { page, done } = await open();
     const searches = [];
-    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(request.postDataJSON().query); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(postData(request).query); });
     const input = query(page);
     await input.fill("type:todo OR type:fact");
     for (const role of ["radio", "checkbox"]) assert.equal(await page.getByRole(role).count(), 0);
@@ -447,9 +454,9 @@ try {
     assert.equal(await syntax.evaluate((element) => element === document.activeElement), true, "focus returns to the trigger");
     const expression = "  type:todo  ";
     await input.fill(expression);
-    const applied = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === expression);
+    const applied = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && postData(response.request()).query === expression);
     await searchButton(page).click();
-    assert.deepEqual((await applied).request().postDataJSON(), firstPage(expression), "no invisible constraint is sent");
+    assert.deepEqual(postData((await applied).request()), firstPage(expression), "no invisible constraint is sent");
     assert.equal(await input.inputValue(), expression, "the applied query is exactly the visible text, including whitespace");
     await list(page).getByRole("button", { name: "ui:todo", exact: true }).waitFor();
     assert.equal(await list(page).getByText("Draft · press Enter to apply").count(), 0);
@@ -637,18 +644,19 @@ try {
       window.completionFragments = [];
       const original = window.fetch.bind(window);
       window.fetch = (resource, init) => {
-        if (String(resource).endsWith("/api/v1/complete")) window.completionFragments.push(JSON.parse(String(init.body)).query);
+        if (String(resource).endsWith("/api/v1/complete")) window.completionFragments.push(Array.from(init.body));
         return original(resource, init);
       };
     });
-    const fragments = () => page.evaluate(() => window.completionFragments);
+    const fragments = async () => (await page.evaluate(() => window.completionFragments))
+      .map((bytes) => requestValue("/api/v1/complete", Uint8Array.from(bytes)).query);
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     let first;
     const firstSeen = new Promise((resolve) => { first = resolve; });
     let served = 0;
     await page.route("**/api/v1/complete", async (route) => {
-      if (++served === 1) { first(); await held; await route.fulfill({ json: { suggestions: ["type:"] } }); }
+      if (++served === 1) { first(); await held; await reply(route, 200, { suggestions: ["type:"] }); }
       else await route.continue();
     });
     try {
@@ -688,7 +696,7 @@ try {
     const nextHeld = () => held.length > 0 ? Promise.resolve(held.shift()) : new Promise((resolve) => { arrived = () => resolve(held.shift()); });
     const answer = async (route, suggestions) => {
       const response = page.waitForResponse((value) => value.url().endsWith("/api/v1/complete"));
-      await route.fulfill({ json: { suggestions } });
+      await reply(route, 200, { suggestions });
       await (await response).finished();
       await frames(page);
     };
@@ -704,7 +712,7 @@ try {
     // A search submitted before its suggestions arrive: they do not open over the results.
     await input.fill("hello");
     route = await nextHeld();
-    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === "hello");
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && postData(request).query === "hello");
     await input.press("Enter");
     await submitted;
     await answer(route, ['id:"ui:note"']);
@@ -721,7 +729,7 @@ try {
     const selected = () => listbox.locator('[role="option"][aria-selected="true"] .suggest-label').allTextContents();
     /** What the popup's key legend says Enter does. */
     const enterDoes = () => list(page).locator(".query-suggest .suggest-enter").textContent();
-    const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === text);
+    const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && postData(request).query === text);
     // "ui" begins no field and no operator: the keys that contain it are offered and none of them is preselected.
     await input.fill("ui");
     await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).waitFor();
@@ -843,7 +851,7 @@ try {
     await page.clock.runFor(250);
     await shown(["type:", "tag:", "tags:"]);
     await input.press("z");
-    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === "tz");
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && postData(request).query === "tz");
     await input.press("Enter");
     await submitted;
     assert.equal(await input.inputValue(), "tz");
@@ -903,7 +911,7 @@ try {
     await list(page).getByRole("button", { name: "ui:old", exact: true }).waitFor();
     assert.equal(await input.inputValue(), `(${typed}) archived:"all"`);
     // status:archived is a selector to the server: it finds the archived record without archived:all.
-    const answered = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === "buried status:archived");
+    const answered = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && postData(response.request()).query === "buried status:archived");
     await input.fill("buried status:archived");
     await searchButton(page).click();
     await answered;
@@ -962,28 +970,28 @@ try {
     await searchButton(page).click();
     await firstTitle(page, title);
     await waitRows(page, PAGE);
-    const searches = await page.evaluate(() => window.listSearches.length);
+    const searches = (await listSearches(page)).length;
     await searchButton(page).click();
     const confirmation = list(page).getByRole("status").filter({ hasText: "No changes" });
     await confirmation.waitFor();
-    assert.equal(await page.evaluate(() => window.listSearches.length), searches + 1, "the unchanged list was searched again");
+    assert.equal((await listSearches(page)).length, searches + 1, "the unchanged list was searched again");
     assert.equal((await titles(page))[0], title);
     // The toast is transient: a record and Back return to the retained list, not loaded again, without it.
     const kept = await rowKeys(page);
-    const loads = await page.evaluate(() => window.listSearches.length);
+    const loads = (await listSearches(page)).length;
     await list(page).getByRole("button", { name: "refresh:probe", exact: true }).click();
     await page.getByRole("button", { name: "Back to Browse", exact: true }).waitFor();
     await page.goBack();
     await waitRows(page, PAGE);
     assert.equal(await confirmation.count(), 0, "no stale toast after the round trip");
     assert.deepEqual(await rowKeys(page), kept, "the retained rows are intact");
-    assert.equal(await page.evaluate(() => window.listSearches.length), loads, "the retained list was not loaded again");
+    assert.equal((await listSearches(page)).length, loads, "the retained list was not loaded again");
     // A Search answered after the reader left (its response held until then) applies its rows but confirms nothing.
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     let holding = true;
     await page.route("**/api/v1/find", async (route) => {
-      const body = route.request().postDataJSON();
+      const body = postData(route.request());
       if (holding && body.query === "" && body.limit === PAGE) { holding = false; await held; }
       await route.continue();
     });
@@ -1077,14 +1085,14 @@ try {
     await page.evaluate(() => window.releaseRoutes());
     await page.waitForFunction((hash) => location.hash === hash, sorted);
     await waitRows(page, PAGE);
-    const reloads = await page.evaluate(() => window.listSearches.length);
+    const reloads = (await listSearches(page)).length;
     await page.goBack();
     // The extended route (Modified, descending) is shown and its list has settled: with its kept rows, or searched again.
     await page.waitForFunction(() => [...document.querySelectorAll("section.browse")].some((view) => view.getClientRects().length > 0
       && view.getAttribute("aria-busy") === "false" && view.querySelector('th[aria-sort="descending"]') !== null
       && view.querySelectorAll("tbody tr[data-row-id]").length > 0));
     assert.deepEqual(await rowKeys(page), extended, "the kept extended rows are shown, not their first page");
-    assert.equal(await page.evaluate(() => window.listSearches.length), reloads, "the kept route was not searched again");
+    assert.equal((await listSearches(page)).length, reloads, "the kept route was not searched again");
     assert.ok(Math.abs(await page.evaluate(() => window.scrollY) - scrolled) <= 2, "the document scroll is restored");
     await done();
   });

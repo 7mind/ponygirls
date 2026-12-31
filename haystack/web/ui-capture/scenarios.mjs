@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { ACTIVITY_PROJECT } from "./seed.mjs";
 import { DOCUMENT_PREFIX } from "../tests-browser/embedding-stub.mjs";
+import { postData, reply } from "../tests-browser/wire.mjs";
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { RetrieveRequest, RetrieveResult, RetrievalMode } from "../../generated/typescript/haystack/api/index.ts";
 
 const DESKTOP = { width: 1440, height: 900 };
 const SMALL = { width: 1024, height: 700 };
@@ -29,7 +32,7 @@ export async function open(env, { viewport = DESKTOP, dark = false, auth = true 
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.error("# pageerror", e.message));
   page.requests = [];
-  page.on("request", (r) => { if (r.url().includes("/api/")) page.requests.push({ url: new URL(r.url()).pathname, body: r.postData() }); });
+  page.on("request", (r) => { if (r.url().includes("/api/")) page.requests.push({ url: new URL(r.url()).pathname }); });
   return { ctx, page };
 }
 
@@ -226,9 +229,9 @@ export const scenarios = [
     name: "errors", title: "Search error and retry states",
     async run(env) {
       const { rec } = env;
-      const fault = (code, message) => ({ status: 500, contentType: "application/json", body: JSON.stringify({ code, message, spans: [], currentRevision: null }) });
+      const fault = (route, message) => reply(route, 500, { code: "internal", message, spans: [], currentRevision: null });
       let { ctx, page } = await open(env);
-      await page.route("**/api/v1/search", (route) => route.fulfill(fault("internal", "synthetic backend failure")));
+      await page.route("**/api/v1/search", (route) => fault(route, "synthetic backend failure"));
       await page.goto(`${env.base}/#/browse`);
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Browse", exact: true }).waitFor();
       await page.getByRole("alert").first().waitFor();
@@ -246,7 +249,7 @@ export const scenarios = [
       await ctx.close();
 
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/search", (route) => /"cursor":"/.test(route.request().postData() ?? "") ? route.fulfill(fault("internal", "synthetic page-2 failure")) : route.continue());
+      await page.route("**/api/v1/search", (route) => postData(route.request()).cursor ? fault(route, "synthetic page-2 failure") : route.continue());
       await page.goto(`${env.base}/#/browse`);
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Browse", exact: true }).waitFor();
       await page.locator(".records-panel tbody tr").first().waitFor();
@@ -257,7 +260,7 @@ export const scenarios = [
       await ctx.close();
 
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/search", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], cursor: null }) }));
+      await page.route("**/api/v1/search", (route) => reply(route, 200, { items: [], cursor: null }));
       await page.goto(`${env.base}/#/inbox`);
       await page.locator(".empty-state").waitFor();
       await rec.shot(page, "empty-inbox", { desc: "Attention inbox with no records (server response replaced by an empty page): dashed empty-state card above an empty table header", how: "fulfill POST /api/v1/search with an empty result and open /#/inbox", expect: [".empty-state"] });
@@ -265,7 +268,7 @@ export const scenarios = [
 
       ({ ctx, page } = await open(env));
       let slow = 0;
-      await page.route("**/api/v1/search", async (route) => { const cursor = /"cursor":"/.test(route.request().postData() ?? ""); if (cursor) { slow++; await sleep(4000); } await route.continue(); });
+      await page.route("**/api/v1/search", async (route) => { const cursor = postData(route.request()).cursor; if (cursor) { slow++; await sleep(4000); } await route.continue(); });
       await page.goto(`${env.base}/#/browse`);
       await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Browse", exact: true }).waitFor();
       await page.locator(".records-panel tbody tr").first().waitFor();
@@ -444,11 +447,18 @@ export const scenarios = [
 
       // Long list of tokens.
       await page.evaluate(async () => {
-        const account = await (await fetch("/api/account/v1", { credentials: "same-origin" })).json();
+        const { decodeAccountResponse, encodeAccountRequest, UEBA_MEDIA_TYPE } = await import("/account-ueba.js");
+        const api = "/api/account/v1";
+        const result = await fetch(api, { credentials: "same-origin", headers: { Accept: UEBA_MEDIA_TYPE } });
+        if (!result.ok || result.headers.get("Content-Type") !== UEBA_MEDIA_TYPE) throw new Error("account lookup failed");
+        const account = decodeAccountResponse("GET", api, result.status, new Uint8Array(await result.arrayBuffer()));
         for (let i = 1; i <= 14; i++) {
           const name = i % 4 === 0 ? `integration-token-with-a-very-long-descriptive-name-for-pipeline-${i}-` + "segment-".repeat(6) : `agent-token-${String(i).padStart(2, "0")}`;
-          const r = await fetch("/api/account/v1/tokens", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", Accept: "application/json", "X-Account-Actor": account.user.actor }, body: JSON.stringify({ name, scopes: ["api"] }) });
-          if (!r.ok) throw new Error("token seeding failed " + r.status);
+          const endpoint = `${api}/tokens`;
+          const r = await fetch(endpoint, { method: "POST", credentials: "same-origin", headers: { "Content-Type": UEBA_MEDIA_TYPE, Accept: UEBA_MEDIA_TYPE, "X-Account-Actor": account.user.actor },
+            body: encodeAccountRequest("POST", endpoint, { name, scopes: ["api"] }) });
+          if (!r.ok || r.headers.get("Content-Type") !== UEBA_MEDIA_TYPE) throw new Error("token seeding failed " + r.status);
+          decodeAccountResponse("POST", endpoint, r.status, new Uint8Array(await r.arrayBuffer()));
         }
       });
       await openDialog(page); await ready(page);
@@ -461,7 +471,7 @@ export const scenarios = [
       await ctx.close();
 
       // Error states with intercepted account routes.
-      const err = (status) => ({ status, contentType: "application/json", body: JSON.stringify({ error: { code: "synthetic", message: "synthetic" } }) });
+      const err = (status) => (route) => reply(route, status, { error: { code: "synthetic", message: "synthetic" } });
       ({ ctx, page } = await fresh());
       await page.route("**/api/account/v1", async (route) => { await sleep(3000); await route.continue(); });
       await openDialog(page); await page.waitForTimeout(500);
@@ -469,21 +479,21 @@ export const scenarios = [
       await ctx.close();
 
       ({ ctx, page } = await fresh());
-      await page.route("**/api/account/v1", (route) => route.fulfill(err(500)));
+      await page.route("**/api/account/v1", err(500));
       await openDialog(page);
       await page.getByRole("button", { name: "Retry loading settings" }).waitFor();
       await rec.shot(page, "account-error-load", { desc: "Account read fails (HTTP 500): generic 'service unavailable' error and a Retry button", how: "fulfill GET /api/account/v1 with 500", expect: [".account-error"] });
       await ctx.close();
 
       ({ ctx, page } = await fresh());
-      await page.route("**/api/account/v1", (route) => route.fulfill(err(401)));
+      await page.route("**/api/account/v1", err(401));
       await openDialog(page);
       await page.locator(".account-error:not([hidden])").waitFor();
       await rec.shot(page, "account-error-401", { desc: "Session no longer authorized (401) while the dialog is open: error text only; the page behind is unaware", how: "fulfill GET /api/account/v1 with 401", expect: [".account-error"] });
       await ctx.close();
 
       ({ ctx, page } = await fresh());
-      await page.route("**/api/account/v1/tokens", (route) => route.fulfill(err(403)));
+      await page.route("**/api/account/v1/tokens", err(403));
       await openDialog(page); await ready(page);
       await page.getByLabel("Token name").fill("will-be-forbidden");
       await page.getByRole("button", { name: "Create access token" }).click();
@@ -502,7 +512,7 @@ export const scenarios = [
 
       ({ ctx, page } = await fresh());
       await openDialog(page); await ready(page);
-      await page.route("**/api/account/v1/tokens/*/revoke", (route) => route.fulfill(err(403)));
+      await page.route("**/api/account/v1/tokens/*/revoke", err(403));
       page.once("dialog", (d) => d.accept());
       await page.getByRole("button", { name: /^Revoke / }).first().click();
       await page.locator(".account-error:not([hidden])").waitFor();
@@ -854,15 +864,15 @@ export const scenarios = [
       await shot(page, "syntax-1440", "click 'Query syntax' in the filter row", ["dialog[open]"]);
       await ctx.close();
 
-      const fault = { status: 500, contentType: "application/json", body: JSON.stringify({ code: "internal", message: "search-unavailable", spans: [], currentRevision: null }) };
+      const fault = (route) => reply(route, 500, { code: "internal", message: "search-unavailable", spans: [], currentRevision: null });
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/find", (route) => route.fulfill(fault));
+      await page.route("**/api/v1/find", fault);
       await gotoBrowse(page, env);
       await shown(page).getByRole("alert").waitFor();
       await shot(page, "error-1440", "fulfill the list's search with HTTP 500", ["[role=alert]"]);
       await ctx.close();
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/find", (route) => route.request().postDataJSON().cursor ? route.fulfill(fault) : route.continue());
+      await page.route("**/api/v1/find", (route) => postData(route.request()).cursor ? fault(route) : route.continue());
       await gotoBrowse(page, env);
       await atEnd(page);
       await shown(page).getByRole("button", { name: "Retry loading records", exact: true }).waitFor();
@@ -871,9 +881,9 @@ export const scenarios = [
       await ctx.close();
       ({ ctx, page } = await open(env));
       // The list (find) and the masthead's count (search) are both answered by an empty page.
-      await page.route("**/api/v1/search", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], cursor: null }) }));
-      await page.route("**/api/v1/find", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ records: [], cursor: null, mode: null, defaulted: false,
-        fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" }) }));
+      await page.route("**/api/v1/search", (route) => reply(route, 200, { items: [], cursor: null }));
+      await page.route("**/api/v1/find", (route) => reply(route, 200, { records: [], cursor: null, mode: null, defaulted: false,
+        fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" }));
       await gotoBrowse(page, env, "#/inbox");
       await shown(page).getByRole("heading", { name: "Inbox zero", exact: true }).waitFor();
       await shot(page, "inbox-empty-1440", "open #/inbox with every search answered by an empty page", [".empty"]);
@@ -997,7 +1007,7 @@ export const scenarios = [
         how: `open #/search?q=${attributes} (the mockup's author is pavel-agent; the harness has claude-agent)`, expect: [card("homelab:fact-flake-inputs-weekly-update"), `${CARDS} .hit-row-description`] });
       await both("browse-unavailable", list("mode:semantic rollback of a failed deploy"), { desc: "Mockup 4: the mode the query names is refused with the server's reason and Search lexically instead; nothing else is shown as its result",
         how: `route POST /api/v1/find to the 503 a server without an embedding endpoint answers (${NOT_CONFIGURED}); the browser leg find.mjs checks a real lexical-only server`, expect: [`${LIST} [data-notice="unavailable"]`],
-        prepare: (page) => page.route("**/api/v1/find", (route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: NOT_CONFIGURED, spans: [], currentRevision: null }) })) });
+        prepare: (page) => page.route("**/api/v1/find", (route) => reply(route, 503, { code: "unavailable", message: NOT_CONFIGURED, spans: [], currentRevision: null })) });
       {
         const { ctx, page } = await show(DESKTOP, search("mode:lexical zzqx nothing matches"));
         await rec.shot(page, "find-search-empty", { file: "haystack-search-empty-1440.png", desc: "No matches (a chosen lexical search)", how: "open #/search?q=mode:lexical zzqx nothing matches", expect: [`${CARDS} [data-empty="no-matches"]`] });
@@ -1059,12 +1069,12 @@ export const scenarios = [
 async function waitIndexed(env, project) {
   const deadline = Date.now() + 300000;
   for (;;) {
-    const response = await fetch(`${env.base}/api/v1/retrieve`, { method: "POST", headers: { "Content-Type": "application/json", "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${env.secrets["claude-agent"]}` },
-      body: JSON.stringify({ query: "x", mode: "Hybrid", project: project ?? null, includeArchived: true, offset: 0, limit: 1 }) });
-    const body = await response.json();
-    if (!response.ok) throw new Error(`retrieve failed: ${JSON.stringify(body).slice(0, 200)}`);
-    if (body.pending === "0") return;
-    if (Date.now() > deadline) throw new Error(`indexing did not finish: ${JSON.stringify(body).slice(0, 200)}`);
+    const response = await fetch(`${env.base}/api/v1/retrieve`, { method: "POST", headers: { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE, "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${env.secrets["claude-agent"]}` },
+      body: encodeUeba(RetrieveRequest.binCodec(), new RetrieveRequest("x", RetrievalMode.Hybrid, project ?? undefined, true, 0, 1)) });
+    if (!response.ok || response.headers.get("Content-Type") !== UEBA_MEDIA_TYPE) throw new Error(`retrieve failed: HTTP ${response.status}`);
+    const body = decodeUeba(RetrieveResult.binCodec(), new Uint8Array(await response.arrayBuffer()));
+    if (body.pending === 0n) return;
+    if (Date.now() > deadline) throw new Error(`indexing did not finish: ${body.pending} pending`);
     await sleep(500);
   }
 }

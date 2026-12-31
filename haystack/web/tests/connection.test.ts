@@ -1,7 +1,7 @@
 // Behavioral-Active-Blackbox-Atomic: controlled clock and transport; the
 // corresponding real transport/recovery paths run in tests-browser.
 import { test } from "node:test";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { BaboonCodecContext, decodeUeba, encodeUeba } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import { LiveFrame } from "../../generated/typescript/haystack/api/LiveFrame.ts";
 import assert from "node:assert/strict";
 import { ConnectionManager, type ConnectionRuntime, type LiveSocket, type LiveSocketEvents } from "../src/connection.ts";
@@ -9,18 +9,23 @@ import { ConnectionManager, type ConnectionRuntime, type LiveSocket, type LiveSo
 class TestPage extends EventTarget { visibilityState: DocumentVisibilityState = "visible"; }
 class TestSocket extends EventTarget implements LiveSocket {
   readyState = 0;
-  readonly frames: string[] = [];
-  send(data: string): void { assert.equal(this.readyState, 1); this.frames.push(data); }
+  binaryType: BinaryType = "blob";
+  readonly frames: Uint8Array[] = [];
+  send(data: Uint8Array): void { assert.equal(this.readyState, 1); this.frames.push(data); }
   open(): void { this.readyState = 1; this.dispatchEvent(new Event("open")); }
   close(code: number, reason: string): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
     this.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
   }
-  message(frame: unknown): void { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })); }
+  receive(data: unknown): void { this.dispatchEvent(new MessageEvent("message", { data })); }
+  message(frame: unknown): void {
+    const data = encodeUeba(LiveFrame.binCodec(), LiveFrame.jsonCodec().decode(BaboonCodecContext.Default, frame));
+    this.receive(this.binaryType === "arraybuffer" ? data.buffer : new Blob([data]));
+  }
   pong(): void {
-    const ping = LiveFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(this.frames[this.frames.length - 1]!));
-    this.message(LiveFrame.jsonCodec().encode(BaboonCodecContext.Default, new LiveFrame("pong", undefined, undefined, ping.nonce, ping.clientTs, 123)));
+    const ping = decodeUeba(LiveFrame.binCodec(), this.frames[this.frames.length - 1]!);
+    this.message({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs, serverTs: 123 });
   }
   override addEventListener<K extends keyof LiveSocketEvents>(type: K, listener: (event: LiveSocketEvents[K]) => void): void {
     super.addEventListener(type, listener as EventListener);
@@ -79,11 +84,23 @@ test("only a correlated pong establishes liveness", () => {
     assert.equal(f.manager.getStats().state, "NEW");
     socket.message({ kind: "pong", nonce: "unsolicited", clientTs: 1, serverTs: 2 });
     assert.equal(f.manager.getStats().state, "NEW");
-    const ping = JSON.parse(socket.frames[0]!);
-    socket.message({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs + 1, serverTs: 2 });
+    const ping = decodeUeba(LiveFrame.binCodec(), socket.frames[0]!);
+    socket.message({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs! + 1, serverTs: 2 });
     assert.equal(f.manager.getStats().state, "NEW");
     socket.pong(); assert.equal(f.manager.getStats().state, "ALIVE"); assert.equal(f.resyncs(), 1);
   } finally { f.manager.destroy(); }
+});
+
+test("legacy text and malformed binary messages stop a live connection", () => {
+  const changed = new LiveFrame("changed", "p:i", 7, undefined, undefined, undefined);
+  const frame = encodeUeba(LiveFrame.binCodec(), changed);
+  for (const data of [JSON.stringify(changed), frame.slice(0, -1).buffer, Uint8Array.of(...frame, 0).buffer]) {
+    const f = fixture();
+    try {
+      f.alive().receive(data);
+      assert.equal(f.manager.getStats().state, "STOPPED");
+    } finally { f.manager.destroy(); }
+  }
 });
 
 test("silent heartbeat loss overlaps a replacement and preserves the old socket through grace", () => {

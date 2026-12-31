@@ -50,37 +50,60 @@ test("buildDocumentJson carries tags verbatim", () => {
 // BG, specified: exercise the owned client against the actual generated current
 // codecs, not duplicate structural DTOs or historical hand-written envelopes.
 import { api, ApiError, AuthError, NetworkError } from "../src/api.ts";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { type BaboonBinCodec, type BaboonJsonCodec, BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import {
   Ack, AnalyzeResult, CompletionResult, DocumentPayload, Failure, HistoryResult, Identity,
   Item, Metadata, PutResult, RevisionInfo, SearchResult, Span, Summary,
-  ValuesResult,
+  ValuesResult, FindRequest, GetRequest, HistoryRequest, PutRequest, QueryRequest, SearchRequest, ValuesRequest,
 } from "../../generated/typescript/haystack/api/index.ts";
 const context = BaboonCodecContext.Default;
 const currentRequest = () => true;
 const metadata = new Metadata("2026-10-07T18:00:00Z", "agent", "2026-10-07T18:01:00Z", "op");
 const identity = new Identity("op", "human", "browser", "agent-activity");
 const documentJson = '{"title":"t","description":"d","fields":{"n":9007199254740993,"decimal":0.12345678901234567890123456789},"type":"fact","status":"actual","importance":"low","human-attention":"cleared","links":[],"tags":["mcp"]}';
-function response<T>(codec: { encode(ctx: BaboonCodecContext, value: T): unknown }, value: T, status = 200): Response {
-  return Response.json(codec.encode(context, value), { status });
+function binary(bytes: Uint8Array<ArrayBuffer>, status = 200): Response {
+  return new Response(bytes, { status, headers: { "Content-Type": UEBA_MEDIA_TYPE } });
+}
+function response<T>(codec: BaboonBinCodec<T>, value: T, status = 200): Response {
+  return binary(encodeUeba(codec, value), status);
+}
+function unauthorized(): Response {
+  return response(Failure.binCodec(), new Failure("unauthorized", "unauthorized", [], undefined), 401);
+}
+function requestBody(path: string, init: RequestInit): unknown {
+  const types: Record<string, { binCodec(): BaboonBinCodec<unknown>; jsonCodec(): BaboonJsonCodec<unknown> }> = {
+    "/api/v1/get": GetRequest, "/api/v1/put": PutRequest, "/api/v1/search": SearchRequest, "/api/v1/find": FindRequest,
+    "/api/v1/history": HistoryRequest, "/api/v1/values": ValuesRequest, "/api/v1/complete": QueryRequest, "/api/v1/find-analyze": QueryRequest,
+  };
+  const type = types[path]!;
+  assert.equal(new Headers(init.headers).get("Accept"), UEBA_MEDIA_TYPE);
+  assert.equal(new Headers(init.headers).get("Content-Type"), UEBA_MEDIA_TYPE);
+  assert.ok(init.body instanceof Uint8Array);
+  return type.jsonCodec().encode(context, decodeUeba(type.binCodec(), init.body));
 }
 
 test("logout/whoami consume generated current acknowledgement and identity shapes", async (t) => {
   const requests: Array<{ path: string; init: RequestInit }> = [];
-  const replies = [response(Identity.jsonCodec(), identity), response(Ack.jsonCodec(), new Ack(true))];
+  const replies = [response(Identity.binCodec(), identity), response(Ack.binCodec(), new Ack(true))];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => { requests.push({ path, init }); return replies.shift()!; });
   assert.deepEqual(await api.whoami(currentRequest), { userId: "op", type: "human", tokenId: "browser", activityProjectId: "agent-activity" });
   assert.equal((await api.logout()).ok, true);
   assert.deepEqual(requests.map(r => r.path), ["/api/v1/whoami", "/api/v1/logout"]);
-  for (const r of requests) assert.equal(new Headers(r.init.headers).get("X-Haystack-Version"), "1.0.0");
+  for (const r of requests) {
+    const headers = new Headers(r.init.headers);
+    assert.equal(headers.get("X-Haystack-Version"), Identity.BaboonDomainVersion);
+    assert.equal(headers.get("Accept"), UEBA_MEDIA_TYPE);
+    assert.equal(headers.has("Content-Type"), false);
+    assert.equal(r.init.body, undefined);
+  }
   assert.equal(requests[0]!.init.method, "GET");
 });
 
 test("get and historical get decode nested DocumentPayload without rounding or old route", async (t) => {
   const requests: Array<{ path: string; body: unknown }> = [];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    requests.push({ path, body: JSON.parse(init.body as string) });
-    return response(Item.jsonCodec(), new Item("p:i", 7, new DocumentPayload(documentJson), metadata));
+    requests.push({ path, body: requestBody(path, init) });
+    return response(Item.binCodec(), new Item("p:i", 7, new DocumentPayload(documentJson), metadata));
   });
   for (const item of [await api.get("p:i"), await api.historyGet("p:i", 3)]) {
     assert.equal(item.key, "p:i"); assert.equal(item.revision, 7);
@@ -95,8 +118,8 @@ test("put encodes DocumentPayload and current camelCase CAS/replay fields", asyn
   const requestId = "0193e8d5-6f5c-7a1b-8c2d-000000000001";
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     assert.equal(path, "/api/v1/put");
-    assert.deepEqual(JSON.parse(init.body as string), { key: "p:i", document: { json: documentJson }, expectedRevision: 7, requestId });
-    return response(PutResult.jsonCodec(), new PutResult("p:i", 8, metadata, true));
+    assert.deepEqual(requestBody(path, init), { key: "p:i", document: { json: documentJson }, expectedRevision: 7, requestId });
+    return response(PutResult.binCodec(), new PutResult("p:i", 8, metadata, true));
   });
   const result = await api.put("p:i", documentJson, 7, requestId);
   assert.equal(result.revision, 8); assert.equal(result.replayed, true); assert.equal(result.metadata.modifiedBy, "op");
@@ -105,8 +128,8 @@ test("put encodes DocumentPayload and current camelCase CAS/replay fields", asyn
 test("search uses generated defaults/explicit sort and projects docType for UI only", async (t) => {
   const requests: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    assert.equal(path, "/api/v1/search"); requests.push(JSON.parse(init.body as string));
-    return response(SearchResult.jsonCodec(), new SearchResult([
+    assert.equal(path, "/api/v1/search"); requests.push(requestBody(path, init));
+    return response(SearchResult.binCodec(), new SearchResult([
       new Summary("p:i", "p", "i", 2, "Title", "todo", "actual", "high", "required", ["mcp"], metadata.modifiedAt, "op"),
     ], "opaque"));
   });
@@ -121,10 +144,10 @@ test("search uses generated defaults/explicit sort and projects docType for UI o
 
 test("history/completion/values use sole current generated bodies and results", async (t) => {
   const requests: Array<{ path: string; method: string; body: unknown }> = [];
-  const replies = [response(HistoryResult.jsonCodec(), new HistoryResult([new RevisionInfo(2, metadata.modifiedAt, "op", "browser")])),
-    response(CompletionResult.jsonCodec(), new CompletionResult(["type:"])), response(ValuesResult.jsonCodec(), new ValuesResult(["fact"]))];
+  const replies = [response(HistoryResult.binCodec(), new HistoryResult([new RevisionInfo(2, metadata.modifiedAt, "op", "browser")])),
+    response(CompletionResult.binCodec(), new CompletionResult(["type:"])), response(ValuesResult.binCodec(), new ValuesResult(["fact"]))];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    requests.push({ path, method: init.method!, body: JSON.parse(init.body as string) }); return replies.shift()!;
+    requests.push({ path, method: init.method!, body: requestBody(path, init) }); return replies.shift()!;
   });
   assert.equal((await api.history("p:i")).revisions[0]!.revision, 2);
   assert.deepEqual((await api.complete("typ", 2)).suggestions, ["type:"]);
@@ -137,13 +160,13 @@ test("history/completion/values use sole current generated bodies and results", 
 });
 
 test("current direct Failure preserves diagnostics/status; outages and auth remain distinct", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => response(Failure.jsonCodec(), new Failure("invalid-query", "bad query", [new Span("bad", 1, 4)], undefined), 400));
+  t.mock.method(globalThis, "fetch", async () => response(Failure.binCodec(), new Failure("invalid-query", "bad query", [new Span("bad", 1, 4)], undefined), 400));
   await assert.rejects(api.search("bad"), (e: unknown) => e instanceof ApiError && e.code === "invalid-query" && e.status === 400 && e.spans?.[0]?.start === 1);
   for (const status of [502, 503, 504]) {
     t.mock.method(globalThis, "fetch", async () => new Response("gateway", { status }));
     await assert.rejects(api.whoami(currentRequest), NetworkError);
   }
-  t.mock.method(globalThis, "fetch", async () => new Response("auth", { status: 401 }));
+  t.mock.method(globalThis, "fetch", async () => unauthorized());
   await assert.rejects(api.whoami(currentRequest), AuthError);
   t.mock.method(globalThis, "fetch", async () => { throw new TypeError("offline"); });
   await assert.rejects(api.whoami(currentRequest), NetworkError);
@@ -154,60 +177,87 @@ test("malformed current item payload cannot fall back to an old document envelop
   await assert.rejects(api.get("p:i"), ApiError);
 });
 
+test("valid legacy JSON and malformed or mislabeled binary responses cannot establish an outcome", async (t) => {
+  const item = new Item("p:i", 7, new DocumentPayload(documentJson), metadata);
+  const bytes = encodeUeba(Item.binCodec(), item);
+  for (const reply of [Response.json(Item.jsonCodec().encode(context, item)), new Response(bytes), binary(bytes.slice(0, -1)), binary(Uint8Array.of(...bytes, 0))]) {
+    t.mock.method(globalThis, "fetch", async () => reply);
+    await assert.rejects(api.get("p:i"), ApiError);
+  }
+  const id = uuidv7();
+  t.mock.method(globalThis, "fetch", async () => Response.json({ code: "unauthorized", message: "proxy", spans: [] }, { status: 401 }));
+  await assert.rejects(api.put("p:i", documentJson, 7, id), ApiError);
+  assert.equal(api.pendingWrite()?.requestId, id);
+  api.clearSessionWrites();
+});
+
+test("local encoding failure neither wraps the CAS revision nor strands the write lane", async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return response(PutResult.binCodec(), new PutResult("p:i", 8, metadata, false));
+  });
+  await assert.rejects(api.put("p:i", documentJson, 2 ** 31, uuidv7()));
+  assert.equal(calls, 0);
+  assert.equal(api.pendingWrite(), undefined);
+  assert.equal((await api.put("p:i", documentJson, 7, uuidv7())).revision, 8);
+  assert.equal(calls, 1);
+});
+
 test("API replay lane retains exact current body after 503 and blocks edited drafts until replay", async (t) => {
   const bodies: unknown[] = []; let attempts = 0;
   t.mock.method(globalThis, "fetch", async (_path: string, init: RequestInit) => {
-    bodies.push(JSON.parse(init.body as string));
+    bodies.push(init.body);
     if (++attempts === 1) return new Response("lost reply", { status: 503 });
-    return response(PutResult.jsonCodec(), new PutResult("p:i", 8, metadata, true));
+    return response(PutResult.binCodec(), new PutResult("p:i", 8, metadata, true));
   });
-  await assert.rejects(api.put("p:i", documentJson, 7, "original-id"), NetworkError);
-  await assert.rejects(api.put("p:i", "edited", 7, "new-id"));
-  assert.equal(bodies.length, 1); assert.equal(api.pendingWrite()?.requestId, "original-id");
+  await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000001"), NetworkError);
+  await assert.rejects(api.put("p:i", "edited", 7, "0193e8d5-6f5c-7a1b-8c2d-000000000002"));
+  assert.equal(bodies.length, 1); assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000001");
   await api.retryPendingWrite(); assert.deepEqual(bodies[0], bodies[1]); assert.equal(api.pendingWrite(), undefined);
 });
 
 test("API session auth loss clears pending but an unreadable success keeps it uncertain", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({}));
-  await assert.rejects(api.put("p:i", documentJson, 7, "lost-id"), ApiError);
-  assert.equal(api.pendingWrite()?.requestId, "lost-id");
-  t.mock.method(globalThis, "fetch", async () => new Response("unauthenticated", { status: 401 }));
+  await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000003"), ApiError);
+  assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000003");
+  t.mock.method(globalThis, "fetch", async () => unauthorized());
   await assert.rejects(api.whoami(currentRequest), AuthError); assert.equal(api.pendingWrite(), undefined);
 });
 
 for (const status of [200, 401]) test(`superseded domain HTTP ${status} replies cannot affect replacement-session recovery`, async (t) => {
   for (const returnToOriginal of [false, true]) {
     api.clearSessionWrites();
-    t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+    t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
     await api.whoami(currentRequest);
     let release: ((value: Response) => void) | undefined;
     t.mock.method(globalThis, "fetch", () => new Promise<Response>((resolve) => { release = resolve; }));
     const old = api.get("p:i");
-    t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), new Identity("replacement", "human", "new-session", "agent-activity")));
+    t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), new Identity("replacement", "human", "new-session", "agent-activity")));
     await api.whoami(currentRequest);
     if (returnToOriginal) {
-      t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+      t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
       await api.whoami(currentRequest);
     }
     t.mock.method(globalThis, "fetch", async () => new Response("unavailable", { status: 503 }));
-    await assert.rejects(api.put("p:i", documentJson, 7, "replacement-domain-write"), NetworkError);
-    assert.equal(api.pendingWrite()?.requestId, "replacement-domain-write");
+    await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000004"), NetworkError);
+    assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000004");
     assert.ok(release !== undefined);
-    release(status === 200 ? response(Item.jsonCodec(), new Item("p:i", 7, new DocumentPayload(documentJson), metadata)) : new Response("unauthorized", { status }));
+    release(status === 200 ? response(Item.binCodec(), new Item("p:i", 7, new DocumentPayload(documentJson), metadata)) : unauthorized());
     await assert.rejects(old, error => error instanceof Error && !(error instanceof AuthError), "a superseded response is not current-session authentication loss");
-    assert.equal(api.pendingWrite()?.requestId, "replacement-domain-write");
+    assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000004");
   }
   api.clearSessionWrites();
 });
 
 test("current domain HTTP 401 still clears pending session writes", async (t) => {
   api.clearSessionWrites();
-  t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+  t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
   await api.whoami(currentRequest);
   t.mock.method(globalThis, "fetch", async () => new Response("unavailable", { status: 503 }));
-  await assert.rejects(api.put("p:i", documentJson, 7, "current-session-write"), NetworkError);
-  assert.equal(api.pendingWrite()?.requestId, "current-session-write");
-  t.mock.method(globalThis, "fetch", async () => new Response("unauthorized", { status: 401 }));
+  await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000005"), NetworkError);
+  assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000005");
+  t.mock.method(globalThis, "fetch", async () => unauthorized());
   await assert.rejects(api.get("p:i"), AuthError);
   assert.equal(api.pendingWrite(), undefined);
 });
@@ -215,37 +265,37 @@ test("current domain HTTP 401 still clears pending session writes", async (t) =>
 test("superseded identity replies cannot clear the replacement session's pending write", async (t) => {
   for (const status of [200, 401]) {
     api.clearSessionWrites();
-    t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+    t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
     await api.whoami(currentRequest);
     let release: ((value: Response) => void) | undefined;
     t.mock.method(globalThis, "fetch", () => new Promise<Response>((resolve) => { release = resolve; }));
     let isCurrent = true;
     const old = api.whoami(() => isCurrent);
     isCurrent = false;
-    t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), new Identity("replacement", "human", "new-session", "agent-activity")));
+    t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), new Identity("replacement", "human", "new-session", "agent-activity")));
     await api.whoami(currentRequest);
     t.mock.method(globalThis, "fetch", async () => new Response("unavailable", { status: 503 }));
-    await assert.rejects(api.put("p:i", documentJson, 7, `new-session-${status}`), NetworkError);
-    assert.equal(api.pendingWrite()?.requestId, `new-session-${status}`);
+    await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000006"), NetworkError);
+    assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000006");
     assert.ok(release !== undefined);
-    release(status === 200 ? response(Identity.jsonCodec(), identity) : new Response("unauthorized", { status }));
+    release(status === 200 ? response(Identity.binCodec(), identity) : unauthorized());
     await assert.rejects(old, error => error instanceof Error && !(error instanceof AuthError));
-    assert.equal(api.pendingWrite()?.requestId, `new-session-${status}`, "stale identity/auth failure must not discard the new session's recovery payload");
+    assert.equal(api.pendingWrite()?.requestId, "0193e8d5-6f5c-7a1b-8c2d-000000000006", "stale identity/auth failure must not discard the new session's recovery payload");
   }
   api.clearSessionWrites();
 });
 
 test("WebSocket auth loss and observed identity changes discard the previous session's pending lane", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+  t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
   await api.whoami(currentRequest);
   t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
-  await assert.rejects(api.put("p:i", documentJson, 7, "old-session-id"), NetworkError);
+  await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000007"), NetworkError);
   api.clearSessionWrites(); assert.equal(api.pendingWrite(), undefined);
-  t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), identity));
+  t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), identity));
   await api.whoami(currentRequest);
   t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
-  await assert.rejects(api.put("p:i", documentJson, 7, "old-session-id"), NetworkError);
-  t.mock.method(globalThis, "fetch", async () => response(Identity.jsonCodec(), new Identity("other", "human", "other-token", "agent-activity")));
+  await assert.rejects(api.put("p:i", documentJson, 7, "0193e8d5-6f5c-7a1b-8c2d-000000000007"), NetworkError);
+  t.mock.method(globalThis, "fetch", async () => response(Identity.binCodec(), new Identity("other", "human", "other-token", "agent-activity")));
   await api.whoami(currentRequest); assert.equal(api.pendingWrite(), undefined);
 });
 
@@ -262,8 +312,8 @@ const summary = new Summary("p:i", "p", "i", 2, "Title", "todo", "actual", "high
 test("J1: find sends the query, the limit, the cursor, the column order and the relevance preference, and always asks for evidence", async (t) => {
   const requests: Array<{ path: string; method: string; body: unknown }> = [];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    requests.push({ path, method: init.method!, body: JSON.parse(init.body as string) });
-    return new Response(HYBRID_ANSWER, { status: 200, headers: { "Content-Type": "application/json" } });
+    requests.push({ path, method: init.method!, body: requestBody(path, init) });
+    return response(FindResult.binCodec(), FindResult.jsonCodec().decode(context, JSON.parse(HYBRID_ANSWER)));
   });
   await api.find(firstPage);
   await api.find({ query: "tag:nix", limit: 100, cursor: "opaque", sort: { field: "title", direction: "asc" }, preferRelevance: false });
@@ -274,7 +324,7 @@ test("J1: find sends the query, the limit, the cursor, the column order and the 
 });
 
 test("J1: find reads every member of a relevance-ordered answer: mode, default, total, score as text, description, evidence with its marks", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => new Response(HYBRID_ANSWER, { status: 200 }));
+  t.mock.method(globalThis, "fetch", async () => response(FindResult.binCodec(), FindResult.jsonCodec().decode(context, JSON.parse(HYBRID_ANSWER))));
   assert.deepEqual(await api.find(firstPage), {
     records: [{
       summary: { project: "ponygirls", item: "fact-staging-deploy-rollback", revision: 4, title: "Staging deploys: how to roll back", type: "fact", status: "actual",
@@ -298,7 +348,7 @@ test("J1: find reads a column-ordered answer without search text, a defaulted le
       [new FindEvidence(FindEvidenceKind.Words, "tags", "/tags/0", 2, "mcp", false, false, [new FindMark(0, 3)])])],
       undefined, RetrievalMode.Lexical, true, "query embedding failed", true, 41n, undefined, 3n),
   ];
-  t.mock.method(globalThis, "fetch", async () => response(FindResult.jsonCodec(), answers.shift()!));
+  t.mock.method(globalThis, "fetch", async () => response(FindResult.binCodec(), answers.shift()!));
   const column = await api.find({ ...firstPage, query: "tag:mcp" });
   assert.deepEqual([column.cursor, column.mode, column.defaulted, column.fallbackReason, column.relevanceOrdered, column.total, column.nearestPerText, column.pending],
     ["next", undefined, false, undefined, false, undefined, undefined, 0]);
@@ -311,7 +361,7 @@ test("J1: find reads a column-ordered answer without search text, a defaulted le
 });
 
 test("J1: a refusal of find with one of the two fixed messages is a refusal; every other 503 is an outage; diagnostics and cursor faults are kept", async (t) => {
-  const fault = (status: number, code: string, message: string, spans: Span[]) => response(Failure.jsonCodec(), new Failure(code, message, spans, undefined), status);
+  const fault = (status: number, code: string, message: string, spans: Span[]) => response(Failure.binCodec(), new Failure(code, message, spans, undefined), status);
   for (const reason of ["semantic retrieval is not configured; lexical-only capability", "query embedding failed"]) {
     t.mock.method(globalThis, "fetch", async () => fault(503, "unavailable", reason, []));
     await assert.rejects(api.find(firstPage), (error: unknown) => error instanceof RetrievalUnavailable && error.reason === reason);
@@ -326,13 +376,19 @@ test("J1: a refusal of find with one of the two fixed messages is a refusal; eve
   await assert.rejects(api.find(firstPage), (error: unknown) => error instanceof ApiError && error.code === "invalid-query" && error.spans?.[0]?.message === "mode directive given twice" && error.spans[0].start === 20);
   t.mock.method(globalThis, "fetch", async () => fault(400, "invalid-cursor", "invalid cursor", []));
   await assert.rejects(api.find({ ...firstPage, cursor: "stale" }), (error: unknown) => error instanceof ApiError && error.code === "invalid-cursor");
-  t.mock.method(globalThis, "fetch", async () => new Response("unauthenticated", { status: 401 }));
+  t.mock.method(globalThis, "fetch", async () => unauthorized());
   await assert.rejects(api.find(firstPage), AuthError);
 });
 
 test("J1: an answer of find that contradicts its contract is a bad response, not a result", async (t) => {
   const record = (evidence: FindEvidence[]) => new FindRecord(summary, "0.016393442622950819672131147541", undefined, evidence);
   const words = (marks: FindMark[]) => new FindEvidence(FindEvidenceKind.Words, "title", "/title", 2, "Title", false, false, marks);
+  const hybrid = FindResult.jsonCodec().decode(context, JSON.parse(HYBRID_ANSWER));
+  const badMode = encodeUeba(FindResult.binCodec(), hybrid);
+  const semantic = encodeUeba(FindResult.binCodec(), hybrid.with({ mode: RetrievalMode.Semantic }));
+  const tag = badMode.findIndex((byte, index) => byte !== semantic[index]);
+  assert.notEqual(tag, -1);
+  badMode[tag] = 255;
   const contradictions: Array<[string, unknown]> = [
     ["a relevance-ordered answer without a total", FindResult.jsonCodec().encode(context, new FindResult([], undefined, RetrievalMode.Hybrid, true, undefined, true, undefined, 100, 0n))],
     ["a total in a column-ordered answer", FindResult.jsonCodec().encode(context, new FindResult([], undefined, undefined, false, undefined, false, 3n, undefined, 0n))],
@@ -344,22 +400,23 @@ test("J1: an answer of find that contradicts its contract is a bad response, not
     ["a score that is no decimal of 30 fractional digits", FindResult.jsonCodec().encode(context, new FindResult([new FindRecord(summary, "0.0164", undefined, [])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
     ["a hybrid answer that does not say how many nearest records it takes", { ...JSON.parse(HYBRID_ANSWER), nearestPerText: null }],
     ["a lexical answer that names nearest records", { ...JSON.parse(HYBRID_ANSWER), mode: "Lexical" }],
-    ["an unknown mode", { ...JSON.parse(HYBRID_ANSWER), mode: "Fuzzy" }],
+    ["an unknown mode", badMode],
     ["a negative count", { ...JSON.parse(HYBRID_ANSWER), pending: "-1" }],
-    ["no records member", { cursor: null }],
+    ["no records member", badMode.slice(0, 1)],
   ];
   for (const [name, body] of contradictions) {
-    t.mock.method(globalThis, "fetch", async () => Response.json(body));
+    const reply = body instanceof Uint8Array ? binary(new Uint8Array(body)) : response(FindResult.binCodec(), FindResult.jsonCodec().decode(context, body));
+    t.mock.method(globalThis, "fetch", async () => reply);
     await assert.rejects(api.find(firstPage), (error: unknown) => error instanceof ApiError && error.message === "bad response", name);
   }
 });
 
 test("J1: a changed query is analysed by the route of the unified language", async (t) => {
   const requests: Array<{ path: string; method: string; body: unknown }> = [];
-  const replies = [response(AnalyzeResult.jsonCodec(), new AnalyzeResult(true, [])),
-    response(AnalyzeResult.jsonCodec(), new AnalyzeResult(false, [new Span("mode must be lexical, semantic, or hybrid", 12, 16)]))];
+  const replies = [response(AnalyzeResult.binCodec(), new AnalyzeResult(true, [])),
+    response(AnalyzeResult.binCodec(), new AnalyzeResult(false, [new Span("mode must be lexical, semantic, or hybrid", 12, 16)]))];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    requests.push({ path, method: init.method!, body: JSON.parse(init.body as string) }); return replies.shift()!;
+    requests.push({ path, method: init.method!, body: requestBody(path, init) }); return replies.shift()!;
   });
   assert.deepEqual(await api.findAnalyze("deploy mode:lexical"), { valid: true, diagnostics: [] });
   const refused = await api.findAnalyze("deploy mode:fast");

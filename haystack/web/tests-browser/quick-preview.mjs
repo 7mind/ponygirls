@@ -8,6 +8,7 @@ import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { removeStoppedPreviewState, reservePreviewState } from "./preview-state.mjs";
+import { UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
 
 const chromiumPath = process.env.HAYSTACK_CHROMIUM;
 await prerequisites("preview");
@@ -84,7 +85,7 @@ try {
   await page.getByRole("button", { name: "Save as new revision", exact: true }).click();
   await page.getByText("Saved as revision 2", { exact: true }).waitFor();
   await stopPreview();
-  await assert.rejects(fetch(`${base}/api/v1/health`, { signal: AbortSignal.timeout(1000) }), TypeError);
+  await assert.rejects(fetch(`${base}/api/v1/health`, { headers: { Accept: UEBA_MEDIA_TYPE }, signal: AbortSignal.timeout(1000) }), TypeError);
   let cachedShell = false;
   try { await page.reload(); cachedShell = true; } catch (error) {
     assert.match(error.message, /ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE/);
@@ -97,14 +98,14 @@ try {
   // comes a moment after page.reload() failed and interrupts a page.goto sent before it.
   if (!cachedShell) { await page.waitForURL("chrome-error://chromewebdata/"); await page.goto("about:blank"); }
   const second = await startPreview();
-  const who = await ctx.request.get(`${base}/api/v1/whoami`);
+  const who = await ctx.request.get(`${base}/api/v1/whoami`, { headers: { Accept: UEBA_MEDIA_TYPE } });
   assert.equal(who.status(), 200, "restarting quick-ui.sh must accept the existing cookie");
   assert.ok(first.login === second.login && first.password === second.password, "preview credentials must remain stable across launches");
   await page.goto(base);
   await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Browse", exact: true }).waitFor();
   assert.equal(await page.getByLabel("Password", { exact: true }).count(), 0);
   await page.getByText("Retained preview edit", { exact: true }).waitFor();
-  assert.equal((await ctx.request.get(`${base}/api/v1/whoami`, { headers: { Cookie: `haystack-dev=${seedToken}` } })).status(), 401, "API seed must not authenticate as a browser cookie");
+  assert.equal((await ctx.request.get(`${base}/api/v1/whoami`, { headers: { Accept: UEBA_MEDIA_TYPE, Cookie: `haystack-dev=${seedToken}` } })).status(), 401, "API seed must not authenticate as a browser cookie");
   console.log("ok - quick-ui.sh restart retains its private database, password and independent browser session");
 } finally {
   if (browser !== undefined) await browser.close();

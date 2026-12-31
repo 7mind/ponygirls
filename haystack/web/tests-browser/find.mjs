@@ -22,7 +22,8 @@ import { writePasswordHash } from "./credentials.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
 import { startEmbeddingStub, stubEmbeddingConfig, QUERY_PREFIX, STUB_MODEL } from "./embedding-stub.mjs";
 import { modelsScenarios } from "./models-scenarios.mjs";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { requestValue } from "./wire.mjs";
 import { RetrievalMode, RetrieveRequest, RetrieveResult } from "../../generated/typescript/haystack/api/index.ts";
 
 const PAGE = 20;
@@ -124,14 +125,14 @@ try {
   // Only its description matches: the evidence is that long text, shown as a bounded excerpt.
   await put(lexicalOnly, "notes:long", { title: "Long plain", description: `harbour ${"long evidence ".repeat(40)}` });
 
-  const codec = BaboonCodecContext.Default;
   /** The configured server's own answer (agent token): `pending` of the whole scope. */
   async function pending(project) {
     const response = await fetch(`${configured.base}/api/v1/retrieve`, { method: "POST", signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "application/json", "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify(RetrieveRequest.jsonCodec().encode(codec, new RetrieveRequest("harbour", RetrievalMode.Hybrid, project, true, 0, 1))) });
-    assert.equal(response.status, 200, await response.clone().text());
-    return RetrieveResult.jsonCodec().decode(codec, await response.json()).pending;
+      headers: { Accept: UEBA_MEDIA_TYPE, "Content-Type": UEBA_MEDIA_TYPE, "X-Haystack-Version": "1.0.0", Authorization: `Bearer ${agentToken}` },
+      body: encodeUeba(RetrieveRequest.binCodec(), new RetrieveRequest("harbour", RetrievalMode.Hybrid, project, true, 0, 1)) });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Content-Type"), UEBA_MEDIA_TYPE);
+    return decodeUeba(RetrieveResult.binCodec(), new Uint8Array(await response.arrayBuffer())).pending;
   }
   async function indexed(project) {
     const deadline = Date.now() + INDEXING_DEADLINE_MS;
@@ -206,8 +207,8 @@ try {
       window.analysed = [];
       const send = window.fetch.bind(window);
       window.fetch = (resource, init) => {
-        if (String(resource).endsWith("/api/v1/find")) window.finds.push(JSON.parse(String(init.body)));
-        if (String(resource).endsWith("/api/v1/find-analyze")) window.analysed.push(JSON.parse(String(init.body)).query);
+        if (String(resource).endsWith("/api/v1/find")) window.finds.push(Array.from(init.body));
+        if (String(resource).endsWith("/api/v1/find-analyze")) window.analysed.push(Array.from(init.body));
         return send(resource, init);
       };
     });
@@ -225,7 +226,9 @@ try {
       assert.deepEqual(await page.evaluate(() => window.nativeDialogs), [], "window.alert/confirm/prompt are never called");
       await context.close();
     };
-    return { page, done, finds: () => page.evaluate(() => window.finds), analysed: () => page.evaluate(() => window.analysed) };
+    return { page, done,
+      finds: async () => (await page.evaluate(() => window.finds)).map((bytes) => requestValue("/api/v1/find", Uint8Array.from(bytes))),
+      analysed: async () => (await page.evaluate(() => window.analysed)).map((bytes) => requestValue("/api/v1/find-analyze", Uint8Array.from(bytes)).query) };
   }
   /** The query embeddings the server asked the stub for since `from`. */
   const embedded = (from) => stub.requests.slice(from).flat().filter((text) => text.startsWith(QUERY_PREFIX)).map((text) => text.slice(QUERY_PREFIX.length));
