@@ -14,7 +14,8 @@ import java.time.Instant
 import org.http4s.{Header, Headers, Method, Request, Response, SameSite, Status, Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Secrets, Totp}
-import ponygirls.auth.http4s.AccountPlane
+import ponygirls.auth.http4s.{AccountPlane, AccountWire}
+import ponygirls.wire.Ueba
 import scala.util.Using
 import zio.{Task, ZIO}
 
@@ -54,24 +55,33 @@ private object Fixtures {
     val origin = header("Origin", accounts.origin)
     val host = header("Host", URI.create(accounts.origin).getRawAuthority)
     val sameSite = header("Sec-Fetch-Site", "same-origin")
+    val accept = header("Accept", Ueba.MediaType)
     def request(method: Method, path: String, extra: Header.Raw*): Request[IO] =
       Request[IO](method, Uri.unsafeFromString(path), headers = Headers(host :: extra.toList))
     def browser(session: Session): Request[IO] = request(Method.GET, "/api/v1/browser", origin, session.cookie)
     def bridge(secret: String): Request[IO] = request(Method.GET, "/api/v1/bridge", bearer(secret))
-    def post(path: String, body: Json, extra: Header.Raw*): Request[IO] =
-      request(Method.POST, AccountPlane.AccountRoot + path, (origin +: extra)*).withEntity(body.noSpaces)
-        .putHeaders(header("Content-Type", "application/json"))
+    def post(path: String, body: Json, extra: Header.Raw*): Request[IO] = {
+      val target = AccountPlane.AccountRoot + path
+      request(Method.POST, target, (accept +: origin +: extra)*).withEntity(AccountWire.encodeRequest("POST", target, body))
+        .putHeaders(header("Content-Type", Ueba.MediaType))
+    }
     def get(path: String, extra: Header.Raw*): Request[IO] =
-      request(Method.GET, AccountPlane.AccountRoot + path, (sameSite +: extra)*)
+      request(Method.GET, AccountPlane.AccountRoot + path, (accept +: sameSite +: extra)*)
 
     def reply(request: Request[IO], expected: Status): IO[Response[IO]] = accounts.account(request).flatTap { response => IO {
       assert(response.status == expected, s"${request.method} ${request.uri.path}: ${response.status} instead of $expected")
       assert(response.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value) == List("no-store"))
+      if (!Set(Status.SeeOther, Status.NotAcceptable, Status.UnsupportedMediaType).contains(expected)) {
+        assert(response.headers.headers.filter(_.name == CIString("Content-Type")).map(_.value) == List(Ueba.MediaType))
+      }
     }}
-    def json(request: Request[IO], expected: Status): IO[Json] = reply(request, expected).flatMap(_.as[String]).map(AccountJson.parse)
+    def decoded(request: Request[IO], response: Response[IO]): IO[Json] = response.body.compile.to(Array).flatMap { bytes =>
+      IO.fromEither(AccountWire.decodeResponse(request.method.name, request.uri.path.renderString, response.status.code, bytes))
+    }
+    def json(request: Request[IO], expected: Status): IO[Json] = reply(request, expected).flatMap(decoded(request, _))
     def signedIn(request: Request[IO]): IO[Session] = reply(request, Status.Ok).flatMap { response =>
-      response.as[String].map { raw =>
-        val user = AccountJson.parse(raw).hcursor.downField("user")
+      decoded(request, response).map { body =>
+        val user = body.hcursor.downField("user")
         val owner = user.get[String]("actor").toOption.get
         assert(owner == AccountJson.actor(user.get[String]("id").toOption.get))
         assert(response.cookies.size == 1)
@@ -116,6 +126,23 @@ abstract class AccountsContract extends Spec2[zio.IO] {
     })
 
   "The shared account boundary" should {
+    "refuse a legacy or malformed logout before revoking the browser grant" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        session <- c.login
+        browser <- c.admitted(c.browser(session), Use.Browser)
+        logout = c.post("/logout", empty, session.cookie, session.binding)
+        legacy = logout.withEntity("{}").putHeaders(header("Content-Type", "application/json"))
+        missing <- c.reply(logout.removeHeader(CIString("Accept")), Status.NotAcceptable)
+        wrong <- c.reply(legacy, Status.UnsupportedMediaType)
+        _ <- List(missing, wrong).traverse_(r => r.body.compile.toList.map(bytes => assert(bytes.isEmpty && r.cookies.isEmpty)))
+        _ <- c.json(legacy.putHeaders(header("Content-Type", Ueba.MediaType)), Status.BadRequest)
+        _ <- browser.current.map(value => assert(value))
+        _ <- c.reply(logout, Status.Ok)
+        _ <- browser.current.map(value => assert(!value))
+      } yield ())
+    }
+
     "require the exact authority and same-origin proof without breaking a browser GET" in { (accounts: Accounts) =>
       val c = new Client(accounts)
       val attempts = c.post("/login", credentials)
@@ -260,7 +287,14 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       val c = new Client(accounts)
       fromCats(c.login.flatMap { admin =>
         IndexingAccountEndpoint.values.toList.traverse_ { endpoint =>
-          val req = if (endpoint.method == Method.GET.name) c.get(endpoint.path, admin.cookie) else c.post(endpoint.path, empty, admin.cookie, admin.binding)
+          val req = endpoint match {
+            case IndexingAccountEndpoint.SetChoice =>
+              c.post(endpoint.path, Json.obj("choice" -> Json.fromString("inherit")), admin.cookie, admin.binding)
+            case IndexingAccountEndpoint.SetOverride =>
+              c.post(endpoint.path, Json.obj("userId" -> Json.fromString("target"), "override" -> Json.fromString("disabled"),
+                "currentPassword" -> Json.fromString(Snapshot.DemoPassword)), admin.cookie, admin.binding)
+            case _ => c.get(endpoint.path, admin.cookie)
+          }
           c.reply(req, Status.NotFound).void
         }
       })
@@ -303,11 +337,13 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       fromCats(for {
         back <- visit.returning("ruth")
         elsewhere = Vector("", "/policy", "/admin/sign-in", "/sso/people/start", "/sso/people/callback/again", "/sso/callback")
-        _ <- elsewhere.traverse_(path => c.reply(back.withUri(back.uri.withPath(Uri.Path.unsafeFromString(AccountPlane.AccountRoot + path))), Status.Forbidden))
-        _ <- c.reply(back.withMethod(Method.POST).putHeaders(c.origin), Status.Forbidden)
+        _ <- elsewhere.traverse_(path => c.reply(back.putHeaders(c.accept).withUri(back.uri.withPath(Uri.Path.unsafeFromString(AccountPlane.AccountRoot + path))), Status.Forbidden))
+        _ <- c.reply(back.withMethod(Method.POST).putHeaders(c.origin, c.accept), Status.Forbidden)
         _ <- c.reply(back.putHeaders(header("Host", URI.create(scene.running.accounts.origin).getHost + ":5911")), Status.Forbidden)
         _ <- c.reply(c.get("/policy"), Status.Ok)
-        session <- c.reply(back, Status.SeeOther).map(visit.outcome).flatMap(visit.session)
+        returned <- c.reply(back, Status.SeeOther)
+        _ <- returned.body.compile.toList.map(bytes => assert(bytes.isEmpty))
+        session <- visit.session(visit.outcome(returned))
         _ <- c.admitted(c.browser(session), Use.Browser)
       } yield ())
     }

@@ -1,20 +1,19 @@
 package reins.accounts
 
 import cats.effect.{IO, Resource}
-import io.circe.Json
 import java.nio.file.Path
 import java.sql.Connection
 import java.time.Clock
-import org.http4s.{Header, Method, Request, Response, Status}
+import org.http4s.{Method, Request, Response, Status}
 import org.http4s.dsl.io.{->, /, Root}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage, BearerSecretPasswords,
   CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService, DeclaredInstallation,
   ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher, SharedAccountStorage}
 import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookie, SessionCookies}
-import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
+import ponygirls.auth.http4s.{AccountHttp, AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
 import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
-import ponygirls.runtime.{CheckedIO, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import ponygirls.runtime.{CheckedIO, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing, UebaHttp}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -102,10 +101,6 @@ object Accounts {
   private def values(request: Request[IO], name: String): List[String] =
     request.headers.headers.filter(_.name == CIString(name)).map(_.value)
 
-  private def respond(status: Status, body: Json): Response[IO] =
-    Response[IO](status).withEntity(body.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"),
-      Header.Raw(CIString("Cache-Control"), "no-store"))
-
   private def code(failure: Throwable): String = failure match {
     case AccountFailure(value) => AccountJson.code(value)
     case AccountRefused(AccountRefusal.InvalidTokenScopes | AccountRefusal.ConfiguredTokenImmutable) => "forbidden"
@@ -142,7 +137,7 @@ object Accounts {
       RequestAmbiguity.OneHostAnyCookie, CallerReads.CredentialOnly))
     private val plane = new AccountPlane[Snapshot](service, AccountPlaneSettings(
       current = () => snapshot, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last,
-      respond = respond, failureCode = code, status = status, audit = event => audit(event.kind.text), endSession = _ => IO.unit,
+      respond = UebaHttp.projected, failureCode = code, status = status, audit = event => audit(event.kind.text), endSession = _ => IO.unit,
       clientAddress = request => ClientAddress.resolve(request.remoteAddr.fold("unknown")(_.toString), values(request, "X-Forwarded-For").toVector,
         peer => secure && (peer == "127.0.0.1" || peer == "::1")),
       admitted = _ => (), delivered = (response, _) => response, bodyTimeout = BodyTimeout, retryAfterOn503 = true))
@@ -161,7 +156,9 @@ object Accounts {
     }
 
     override def account(request: Request[IO]): IO[Response[IO]] = {
-      def reject(reason: String): IO[Response[IO]] = IO.pure(respond(status(reason), AccountJson.failure(reason)))
+      def reject(reason: String): IO[Response[IO]] = AccountHttp.serve(request) {
+        IO.pure(UebaHttp.projected(status(reason), AccountJson.failure(reason)))
+      }
       if (!(if (callback(request)) pinnedHost(request) else pinned(request))) reject("forbidden")
       else if (IndexingPaths(request.uri.path.renderString)) reject("not-found")
       // A same-origin GET can omit Origin; the shared plane verifies its Fetch Metadata or demo header proof.
