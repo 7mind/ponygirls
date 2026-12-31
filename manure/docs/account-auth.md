@@ -150,9 +150,10 @@ browser session cookie (an `Authorization` header is `400 invalid`), exist only
 in the management context and never on content hosts or `/view/<id>/` mounts.
 
 Security events are written to standard output after commit, one line each:
-`MANURE_ACCOUNT_EVENT {"event":...,"actor":...,"target":...,"outcome":...,"clientAddress":...,"provider":...}`
+`MANURE_ACCOUNT_EVENT {"event":...,"actor":...,"target":...,"outcome":...,"clientAddress":...,"provider":...,"declared":...}`
 with exactly these optional fields (`provider`, the configured name of an
-identity provider, on the events of provider sign-in alone); never a secret,
+identity provider, on the events of provider sign-in alone; `declared`, the id
+of a declared user, on `account.sso.superseded` alone); never a secret,
 e-mail address, code or request body. `clientAddress` is personal data in logs.
 
 Operations. Back up the key file separately from the database. Database dumps
@@ -296,8 +297,31 @@ An account that a provider sign-in made is an imperative account: its id is a
 username derived from what the provider reported, it counts against
 `signup.max_users`, and its sessions and issued tokens are stored under the same
 digest-mapped owner keys as every other account's. It has no password and no
-second factor of its own. The four `account.sso.*` events are written as the
-other security events are.
+second factor of its own. The `account.sso.*` events are written as the other
+security events are.
+
+An identity under `identities` of a declared user signs in that user and
+nothing else. What it signed in to before it was assigned (an application, an
+account), and an account that no identity signs in to, is ended as the shared
+module's README says ("The accounts that nobody can sign in to"): an
+application is deleted, and so is an unused account of an assigned identity; any
+other is disabled and loses the administrator flag, its sessions and its tokens.
+The sessions and the tokens are ended under the owner keys they are kept under
+and stay ended when the account is enabled again; a content grant that one of
+them made is refused from then on and leaves with the sweep of the grants.
+Manure does this at every start of `serve`, after the declared directory is
+installed and before it listens, and with every users list, sign-in of an
+assigned identity and approval. A start writes one line for each account it
+changed, before `MANURE_READY`:
+`MANURE_ACCOUNT_EVENT {"event":"account.sso.superseded","target":...,"outcome":...,"clientAddress":"installation","provider":...,"declared":...}`
+with the `outcome` `deleted`, `disabled` or `admin-revoked` (a disabled account
+lost the administrator flag), and without `provider` and `declared` for an
+account that no identity signs in to. A deleted account leaves no other record.
+The first start of a build that does this is the repair of a store on which the
+builds before left such accounts. A failure of it fails the start at
+`stage=auth`, as a failure to install the declared directory does: what the
+units of work before the failure changed has its lines, and the next start does
+the rest. With `accounts.enabled` false nothing is ended.
 
 With `accounts.enabled` true and no `sso` block, `GET /admin/sign-in` answers an
 administrator with empty lists; `start` and `callback` are `404`.
