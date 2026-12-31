@@ -432,6 +432,18 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     assertEquals(code(w.run(Method.POST, "/api/account/v1/logout", Some("""{"x":1}"""), (json :+ session(secret) :+ actor("alice"))*)._2), Some("invalid"))
     assertEquals(w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)._1.status, Status.Ok)
   }}
+  test("a percent-encoded route segment names the same sign-in and account codecs as the http4s route") { world() { w =>
+    val login = w.request(Method.POST, LoginPath, Some(RightLogin), json*)
+      .withUri(Uri.unsafeFromString("/api/account/v1/%6Cogin"))
+    val signed = w.plane.routes(login).unsafeRunSync()
+    assertEquals(signed.status, Status.Ok)
+    val secret = cookieOf(signed).getOrElse(fail("expected the new session"))
+    val query = w.request(Method.GET, "/%61pi/account/v1", None, (read :+ session(secret))*)
+    val reply = w.plane.routes(query).unsafeRunSync()
+    assertEquals(reply.status, Status.Ok)
+    val body = AccountFrames.result(query.withUri(Uri.unsafeFromString("/api/account/v1")), reply).unsafeRunSync()
+    assertEquals(body.hcursor.downField("user").get[String]("id").toOption, Some("alice"))
+  }}
   test("an old client cannot sign in or spend a sign-in attempt; the UEBA client still can") { world() { w =>
     val old = Request[IO](Method.POST, Uri.unsafeFromString(LoginPath)).withEntity(RightLogin)
       .putHeaders("Host" -> Host, "Origin" -> Origin, "Content-Type" -> "application/json", "Accept" -> "application/json")

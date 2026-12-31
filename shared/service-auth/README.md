@@ -1338,8 +1338,10 @@ offers to try again.
 The account plane is an intentional addition to each service's domain API.
 Prefix: `/api/account/v1`. Structured calls require `Accept: application/x-baboon-ueba`
 (including GET); POSTs also require a single `Content-Type: application/x-baboon-ueba`
-without parameters. A missing or incompatible Accept or POST media type is refused
-with an empty 406 or 415 respectively. There is no JSON fallback. Each request body,
+without parameters. A missing or incompatible Accept yields an empty 406. A single
+incompatible POST media type yields an empty 415. Missing, malformed or repeated
+Content-Type headers fail the service's normal account body validation; admission
+or authorization can refuse the request first. There is no JSON fallback. Each request body,
 success and account failure is one compact value from
 [`ponygirls.accounts.api`](../account-wire/models/accounts.baboon), selected by method,
 path and, for replies, HTTP status. In the tables below braces denote the local
