@@ -9,9 +9,12 @@ import ponygirls.runtime.CheckedIO
 /** Chronicle's sessions for the shared imperative-account core in one unit ([[AccountUnit]]): Chronicle's part of each
   * call, and the library's own sessions of the unit (`AccountStore.sessions`), to which the call passes on. The
   * projection of the directory holds a row for every imperative account that has been active, and every row of it,
-  * configured, disabled or removed from configuration, is a retained identity that no new account may take. An
-  * account that the core deletes keeps its row too: the core tells it disabled first (`updated`), and no row is
-  * ever deleted, as none is of a declared user that left the configuration.
+  * configured, disabled or removed from configuration, is a retained identity that no new account may take. So the
+  * core finds no account unused that has been active ([[retained]]), whatever it holds and whether or not anybody
+  * signed in to it, and deletes none, at a start or for an administrator: such an account is disabled. Its own row
+  * is what makes a start refuse a later declaration of its id, which would otherwise adopt the row here. An
+  * application has no row here and is deleted. No row of the projection is ever deleted, as none is of a declared
+  * user that left the configuration.
   * `directory` reads the merged directory in the unit; it is read again on every call, because an operation changes
   * it within its unit. With `holdActor` (the indexing dispatcher's units) the actor's session and its user's row are
   * held until the unit ends.
@@ -51,7 +54,8 @@ private final class ChronicleSessions(unit: AccountUnit,holdActor: Boolean,direc
   }
   /** Issued tokens are kept: a disabled owner's tokens are refused by the projection row's gate. */
   def revokeTokens(userId: String): Unit = ()
-  /** The library's answer: a session or a token of the owner in its rows, a token that the gate refuses among them. */
+  /** The library's answer: a session, a token or an indexing preference of the owner in its rows, a token that the
+    * gate refuses among them. */
   override def holds(userId: String): Boolean = library.holds(userId)
   /** Insert only: an existing id or login ends the unit, so nothing is ever adopted. */
   def activated(user: AccountUser): Unit = unit.activated(user.id,required(user.login),required(user.passwordHash))

@@ -240,9 +240,10 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     * accepts a request: the whole reconciliation of the accounts that nobody can sign in to
     * (`ImperativeAccountApi.reconcile`), in units of the imperative core under this process's settings, until one
     * leaves nothing to change. An account whose identity configuration now assigns to a declared user, or that no
-    * identity signs in to, is ended there. An application is deleted. Of an account that was active the sessions go
-    * and the projection row is disabled, so that its tokens are refused; that row stays, also where the account
-    * itself is deleted ([[ChronicleSessions]]). `write` is the writer of the process's account events
+    * identity signs in to, is ended there. An application is deleted. An account that was active is disabled,
+    * whatever it holds and whether or not anybody signed in to it: its sessions go and its projection row is
+    * disabled, so that its tokens are refused. It is not deleted, since Chronicle retains every name that was active
+    * ([[ChronicleSessions]]). `write` is the writer of the process's account events
     * (Http.reconcileAccounts): it is given the events of each unit once that unit has ended, and nothing else records
     * them. A unit or a writer that fails fails the call. While the imperative accounts are off there is nothing to
     * do: they are suspended, and none can act. */
