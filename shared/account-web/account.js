@@ -1956,23 +1956,25 @@ export function installAccountUI(environment) {
           h('td', { 'data-label': USER_COLUMNS.source }, `Invited by ${enrollment.createdBy}`), h('td', { 'data-label': USER_COLUMNS.twoFactor }, '—'), h('td', { class: 'col-optional', 'data-label': USER_COLUMNS.created }, recentDate(enrollment.createdAt)),
           h('td', { class: 'col-actions' }, entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Revoke the invitation for ${enrollment.username}`, onclick: () => confirmRevokeInvite(enrollment) }, 'Revoke link'), false)));
       }
-      const indexingAction = (name, indexing) => ['search', 'Indexing…', () => confirmIndexing(name, indexing), false, false];
+      // A control of a row carries the name of what it does (data-account-action), whether it is a button of the row or an
+      // item of its menu ([action, icon, text, run, danger, disabled]).
+      const indexingAction = (name, indexing) => ['indexing', 'search', 'Indexing…', () => confirmIndexing(name, indexing), false, false];
       function userActions(user, indexing) {
         const name = nameOf(user);
-        if (user.status === 'pending') return entry(h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'aria-label': `Approve ${name}…`, onclick: () => openApplication(user) }, 'Approve…'), false);
+        if (user.status === 'pending') return entry(h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'aria-label': `Approve ${name}…`, 'data-account-action': 'approve', onclick: () => openApplication(user) }, 'Approve…'), false);
         const items = indexing === undefined ? [] : [indexingAction(name, indexing)];
         const onlyIndexing = control => items.length === 0 ? control : h('div', { class: 'row-actions always' }, control, rowMenu(`Actions for ${name}`, items));
         if (user.id === owner) return onlyIndexing(h('span', { class: 'xs muted' }, 'you'));
         if (user.source === 'declarative') return onlyIndexing(h('span', { class: 'xs muted', title: 'Credentials managed in server configuration' }, 'read-only'));
-        if (user.status === 'disabled') return onlyIndexing(entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Enable ${name}`, onclick: () => confirmEnabled(user, true) }, 'Enable'), false));
-        if (user.standing === 'waiting') items.push(['check', 'Approve…', () => openApplication(user), false, false]);
+        if (user.status === 'disabled') return onlyIndexing(entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Enable ${name}`, 'data-account-action': 'enable', onclick: () => confirmEnabled(user, true) }, 'Enable'), false));
+        if (user.standing === 'waiting') items.push(['approve', 'check', 'Approve…', () => openApplication(user), false, false]);
         // An account without credentials of its own has none to reset (the server refuses it).
-        if (profile.manage.reset && user.credentials !== 'none') items.push(['key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
+        if (profile.manage.reset && user.credentials !== 'none') items.push(['reset', 'key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
         // Pending resets can be revoked whenever the account plane is on (AM1), also without invitations.
         const reset = user.pendingEnrollment === 'reset' ? enrollmentFor(user.id, 'reset') : null;
-        if (reset !== null) items.push(['link', 'Revoke reset link…', () => confirmRevokeReset(user, reset), false, false]);
-        items.push(['shield', user.admin ? 'Revoke admin…' : 'Grant admin…', () => confirmAdmin(user), false, false]);
-        items.push(['x-circle', 'Disable account…', () => confirmEnabled(user, false), true, false]);
+        if (reset !== null) items.push(['revoke-reset', 'link', 'Revoke reset link…', () => confirmRevokeReset(user, reset), false, false]);
+        items.push(['admin', 'shield', user.admin ? 'Revoke admin…' : 'Grant admin…', () => confirmAdmin(user), false, false]);
+        items.push(['disable', 'x-circle', 'Disable account…', () => confirmEnabled(user, false), true, false]);
         return rowMenu(`Actions for ${name}`, items);
       }
       // An open menu is a section-owned overlay: leave(), dispose() and a row re-render close it (menus set).
@@ -1982,9 +1984,9 @@ export function installAccountUI(environment) {
         const outside = event => { if (!menu.contains(event.target) && !button.contains(event.target)) close(); };
         const keys = event => { if (event.key === 'Escape') { event.stopPropagation(); close(); button.focus(); } };
         function close() { menu.hidden = true; button.setAttribute('aria-expanded', 'false'); document.removeEventListener('click', outside, true); menu.removeEventListener('keydown', keys); menus.delete(close); window.queueMicrotask(flushRender); }
-        items.forEach(([iconName, text, run, danger, disabled], index) => {
+        items.forEach(([action, iconName, text, run, danger, disabled], index) => {
           if (danger && index > 0) menu.append(h('div', { class: 'menu-sep', role: 'separator' }));
-          menu.append(entry(h('button', { class: danger ? 'menu-item is-danger' : 'menu-item', role: 'menuitem', type: 'button', title: disabled ? 'Confirm the link shown above first' : null, onclick: () => { close(); run(); } }, icon(iconName), text), disabled));
+          menu.append(entry(h('button', { class: danger ? 'menu-item is-danger' : 'menu-item', role: 'menuitem', type: 'button', 'data-account-action': action, title: disabled ? 'Confirm the link shown above first' : null, onclick: () => { close(); run(); } }, icon(iconName), text), disabled));
         });
         button.addEventListener('click', () => {
           if (!menu.hidden) { close(); return; }
