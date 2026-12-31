@@ -405,7 +405,8 @@ add_user() {
 jar="$repository/blabber/server/target/blabber-server.jar"
 # Everything the jar is built from.
 jar_sources=(blabber/server/src/main blabber/migrations blabber/generated/scala shared/service-runtime/src/main shared/lossless-json/src/main
-  shared/baboon-runtime/src/main shared/service-auth/src/main shared/model-http/src/main shared/retrieval-core/src/main
+  shared/baboon-runtime/src/main shared/account-wire/generated/scala shared/models-wire/generated/scala
+  shared/service-auth/src/main shared/model-http/src/main shared/retrieval-core/src/main
   shared/retrieval-postgres/src/main shared/mongodb-runtime/src/main shared/service-auth-mongodb/src/main shared/retrieval-mongodb/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
 jar_is_current() {
   [[ -f "$jar" ]] || return 1

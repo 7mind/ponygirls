@@ -17,16 +17,18 @@
  * A token is used through the HTTP API (`whoami` with the bearer token); after revocation it is refused (401).
  */
 import assert from "node:assert/strict";
+import { decodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { BrowserContext, Locator, Page, WebSocket } from "playwright-core";
-import { PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
-import { BlabberFailure } from "../../contract-suite/src/client.ts";
+import { PLAIN_HTTP_COOKIE, readFailure, VERSION_HEADER } from "../../contract-suite/src/http.ts";
+import { BlabberFailure, PROTOCOL_VERSION } from "../../contract-suite/src/client.ts";
 import { accountMenu, loginCard, redacted, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
 import { within } from "../lib/deadline.ts";
-import { raw, requestId, type Device } from "../lib/http.ts";
+import { raw, requestId, uebaBody, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { Authenticator } from "../lib/totp.ts";
 import type { Scenario, World } from "../lib/world.ts";
@@ -184,11 +186,14 @@ async function run(world: World, journal: Journal): Promise<void> {
   assert.equal(answer.status(), 200, `the password change succeeded (${answer.status()})`);
   const after = await sessionCookie(world, erin.context);
   assert.notEqual(after, before, "the profile holds a new session cookie");
-  const whoami = (cookie: string) => raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host, "X-Blabber-Version": "0.2.0", Cookie: `${PLAIN_HTTP_COOKIE}=${cookie}` }, null);
+  const whoami = (cookie: string) => raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host,
+    Accept: UEBA_MEDIA_TYPE, [VERSION_HEADER]: PROTOCOL_VERSION, Cookie: `${PLAIN_HTTP_COOKIE}=${cookie}` }, null);
   const current = await whoami(after);
   assert.equal(current.status, 200, "the new session answers whoami");
-  const replacement = (JSON.parse(current.body) as { tokenId: string }).tokenId;
-  assert.equal((await whoami(before)).status, 401, "the session before the change is ended");
+  const replacement = decodeUeba(Identity.binCodec(), uebaBody(current)).tokenId;
+  const stale = await whoami(before);
+  assert.equal(stale.status, 401, "the session before the change is ended");
+  assert.equal(readFailure(stale.status, uebaBody(stale)).code, "unauthorized");
   for (const [index, [name, page]] of ([["the tab", erin.page], ["the second tab", second]] as const).entries()) {
     const response = await own[index]!.request.catch((error: unknown) => { throw error instanceof Error && error.name === "TimeoutError" ? new assert.AssertionError({ message: `${name} made no authenticated request after the change within ${SIGNED_IN_BOUND_MS / 1000} s` }) : error; });
     assert.ok(((await response.request().headerValue("cookie")) ?? "").includes(`${PLAIN_HTTP_COOKIE}=${after}`), `${name}'s own request after the change carries the replacement session`);

@@ -8,13 +8,15 @@
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { decodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
+import { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import type { Page, Route } from "playwright-core";
-import { loginCard, redacted, userButton } from "../lib/browser.ts";
+import { loginCard, pageBytes, redacted, userButton } from "../lib/browser.ts";
 import { AccountFailure, requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import type { RpcRecord, RpcSession } from "../lib/pi.ts";
@@ -174,7 +176,7 @@ async function send(page: Page): Promise<{ seq: number; outlook: string }> {
   await redacted(() => textArea(page).press("Enter"), "send the message");
   const response = await answered;
   assert.equal(response.status(), 200, `the page's say was answered with ${response.status()}`);
-  const seq = (await response.json() as { seq: number }).seq;
+  const { seq } = decodeUeba(PostResult.binCodec(), await pageBytes(response));
   const line = timeline(page).locator(`[data-seq="${seq}"]`).getByText(/^Sent as #/);
   await line.waitFor();
   return { seq, outlook: await line.innerText() };
@@ -365,7 +367,7 @@ async function archiveWhileSessionsPoll(world: World, journal: Journal): Promise
   await uncertain.getByRole("button", { name: "Retry" }).click();
   const response = await answered;
   assert.equal(response.status(), 200, `the retry was answered with ${response.status()}`);
-  const replay = await response.json() as { seq: number; replayed: boolean };
+  const replay = decodeUeba(PostResult.binCodec(), await pageBytes(response));
   assert.equal(replay.replayed, true, "the answer is the replay of the stored post");
   assert.equal(String(replay.seq), stored, "with the stored message's number");
   await timeline(tab.page).locator(`[data-seq="${replay.seq}"]`).getByText(/^Sent as #/).waitFor();

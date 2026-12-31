@@ -229,8 +229,8 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   writes every TCP segment into a FIFO in the private `/tmp`; nothing of it is written to disk as captured. The driver
   (`lib/capture.ts`) reassembles each TCP stream in memory and drops, unread, every stream that does not begin with a
   WebSocket upgrade (a `GET` with `Upgrade: websocket`, or a `101` answer): requests, cookies and bodies are never kept.
-  Of the live sockets it keeps the control frames (close codes, ping nonces) and the length of each text frame (the
-  live socket's text frames are hints and the page's own pings and pongs, never a message), in `logs/frames.log`. Each
+  Of the live sockets it keeps the control frames (close codes, ping nonces) and the length of each data frame (the
+  live socket's binary frames are UEBA hints and the page's own pings and pongs, never a message), in `logs/frames.log`. Each
   frame is seen twice: between Chromium and the listener, and between the proxy and the backend (the proxy relays a
   socket's bytes unchanged). A stream whose capture has a gap is dropped from that point (counted, never guessed). Of a
   port the driver watches (the backend's, while the proxy scenario's foreign requests are answered) it keeps each
@@ -336,7 +336,7 @@ Where the block leaves a criterion open, the driver takes the reading closest to
 - **removal-by-administrator** (named only): the operator removes another account's agent session and person behind the
   dialog; both move to the roster's section of those who left on both pages; the session's pull and the person's say are
   `forbidden`; the person still reads history.
-- **server-restart-with-tabs** (named only; the sessions' part is B's): the fixed 503 while down; after the unit's
+- **server-restart-with-tabs** (named only; the sessions' part is B's): the empty proxy 503 with Retry-After while down; after the unit's
   commands start the server again each of two tabs (alice's and bob's profiles) reconnects by itself in its original
   document, signed in, and shows a message posted after. The page's back-off runs on real time (no controlled clock):
   the scenario waits for the reconnection as an event, with a deadline.
@@ -429,7 +429,7 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
   start": the check exits non-zero with `blabber-pilot` in its standard error, `serve` is not run and the holder still
   runs. "Starts once the port is free": after TERM to the holder's id, the same commands run, `serve` reaches its ready
   line and the page answers 200 through the proxy. The proxy is not asked while the port is held: it forwards to
-  whatever holds the port (a first build asked it for the fixed 503, and the request waited for the holder, which
+  whatever holds the port (a first build asked it for the proxy 503, and the request waited for the holder, which
   accepts and never answers, until the driver's 60 s deadline).
 - **search-by-meaning** (the brief's addition; the block's "run only if one is configured" is the next entry). "The
   run's configuration": the module's second rendering of the run, with the scripted endpoint as `retrieval.embedding`,

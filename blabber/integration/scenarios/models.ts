@@ -52,6 +52,7 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { decodeModelsResponse, UEBA_MEDIA_TYPE } from "../../../shared/models-web/models-ueba.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
@@ -59,7 +60,7 @@ import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.
 import type { Locator, Page } from "playwright-core";
 import { CONCEPT, SCRIPTED_MODEL } from "../../contract-suite/src/embedding/scripted.ts";
 import { userButton } from "../lib/browser.ts";
-import { raw, requestId } from "../lib/http.ts";
+import { raw, requestId, uebaBody } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import type { Scenario, World } from "../lib/world.ts";
 
@@ -216,10 +217,10 @@ async function run(world: World, journal: Journal): Promise<void> {
   await operator.person().join(new JoinRequest(barrier, "", undefined), never);
 
   journal.step("the view's resource through the proxy, without a page: nobody, and a bearer token");
-  const host = { Host: new URL(world.origin).host, Accept: "application/json" };
+  const host = { Host: new URL(world.origin).host, Accept: UEBA_MEDIA_TYPE };
   const refusal = async (headers: Record<string, string>): Promise<[number, string]> => {
     const answer = await raw(world.env.ports.listener, "GET", MODELS_API, headers, null);
-    return [answer.status, (JSON.parse(answer.body) as { code: string }).code];
+    return [answer.status, (decodeModelsResponse(MODELS_API, answer.status, uebaBody(answer)) as { code: string }).code];
   };
   const token = await alice.issueToken("models");
   assert.deepEqual([await refusal(host), await refusal({ ...host, Authorization: `Bearer ${token.secret}` })], [[401, "unauthorized"], [403, "forbidden"]],
