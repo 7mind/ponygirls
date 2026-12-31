@@ -10,7 +10,7 @@ import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
-import ponygirls.auth.{AccountEvent,AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
+import ponygirls.auth.{AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
 import ponygirls.auth.boundary.{CallbackQuery,FlowCookie,PresentedCallback}
 import ponygirls.auth.http4s.AccountReplies
 import ponygirls.runtime.CheckedIO
@@ -19,7 +19,7 @@ import ponygirls.runtime.CheckedIO
   * entire file. Security context is resolved before route/body/domain effects.
   */
 final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: ServingModels,access: RequestAccess[CheckedIO],
-  management: ManagementRequests[CheckedIO],accounts: AccountRequests[CheckedIO],contents: ContentRequests[CheckedIO]):
+  management: ManagementRequests[CheckedIO],accounts: AccountRequests[CheckedIO],contents: ContentRequests[CheckedIO],events: AccountEventLog):
   @volatile private var boundPort = config.port
   def setBoundPort(value: Int): Unit = boundPort = value
   /** The files that answers hold open ([[HeldContent]]). An answer whose body nobody began to read keeps its file for
@@ -246,12 +246,10 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         PresentedCallback(CallbackQuery.parse(req.uri.query.renderString),Cookies.credential(cookies,name + FlowCookie.Suffix),
           Cookies.credential(cookies,name),secureCookie(ctx))
       })
-  /** A security event after commit, one JSON line, with the allowlisted fields only. */
-  private def audit(event: AccountEvent): IO[Unit] =
-    IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
-  /** Manure keeps nothing open for a session, so a replaced session ends nothing here. */
+  /** The events of a reply are written after commit, by the service's one writer of them ([[AccountEventLog]]).
+    * Manure keeps nothing open for a session, so a replaced session ends nothing here. */
   private def accountReply(ctx: Context,reply: AccountReply): IO[Response[IO]] =
-    AccountReplies.write(reply,(status,body) => json(body,status.code),audit,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
+    AccountReplies.write(reply,(status,body) => json(body,status.code),events.write,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
   private def signInReply(ctx: Context,result: SignInResult): CheckedIO[Nothing,Response[IO]] =
     val answer = result match
       case SignInResult.Dispatched(reply) => accountReply(ctx,reply)
@@ -280,7 +278,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     header(req,"Sec-Fetch-Site")
     Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")
   } *> accounts.signInReturn(new AccountHead(req,ctx),provider).rethrow.flatMap { answer =>
-    AccountReplies.signInAnswer(answer,respond,audit,setSession(ctx),IO.unit,flowCookie(ctx,None))
+    AccountReplies.signInAnswer(answer,respond,events.write,setSession(ctx),IO.unit,flowCookie(ctx,None))
   }
   private def account(req: Request[IO],ctx: Context): IO[Response[IO]] = signInReturnRoute(req).fold(dispatched(req,ctx))(signInReturn(req,ctx,_))
   private def dispatched(req: Request[IO],ctx: Context): IO[Response[IO]] = IO {
@@ -311,7 +309,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     else Option.when(req.method == Method.POST)(req.uri.path.renderString).collect { case signInStartPath(provider) => provider } match
       // The reply as every dispatched reply is written and, for a start that was accepted, the flow cookie.
       case Some(provider) => accounts.signInStart(r,provider).rethrow.flatMap { started =>
-        AccountReplies.signInStarted(started,respond,audit,setSession(ctx),IO.unit,value => flowCookie(ctx,Some(value)))
+        AccountReplies.signInStarted(started,respond,events.write,setSession(ctx),IO.unit,value => flowCookie(ctx,Some(value)))
       }
       case None => accounts.other(r).rethrow.flatMap(accountReply(ctx,_))
   }

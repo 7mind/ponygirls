@@ -3,7 +3,7 @@ package manure
 import cats.effect.IO
 import cats.syntax.all.*
 import distage.{Id,ModuleDef,TagKK}
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountReply,AccountRequest,AccountSession,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,LoginAttempt,PasswordDerivations,PasswordHasher,SignInApi,SignedIn}
+import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountIssued,AccountReply,AccountRequest,AccountSession,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,LoginAttempt,PasswordDerivations,PasswordHasher,SignInApi,SignedIn}
 import ponygirls.auth.sso.{SignInAnswer,SignInReturn,SignInStart,SignInStarted}
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.StorageFailure
@@ -30,6 +30,7 @@ private[manure] object AccountModule extends ModuleDef:
   // The dispatcher of provider sign-in, over the limits above, the clock above and the registry the graph is given.
   include(ponygirls.auth.AccountModule.signIn[CheckedIO])
   make[SignInApi]
+  make[AccountEventLog]
   make[AccountDispatcher[CheckedIO]].from[SharedAccountDispatcher]
   make[Accounts]
   make[AccountPlane]
@@ -55,6 +56,13 @@ private object AccountIO:
       case refused: AccountFailure => Left(refused)
       case failed: StorageFailure => Left(failed)
     }
+
+/** The service's one writer of account events: a security event once the unit of work it is of has ended, as one
+  * JSON line on the standard output, with the allowlisted fields only. The adapter writes the events of a reply
+  * through it ([[Http]]). */
+private[manure] final class AccountEventLog:
+  def write(event: AccountEvent): IO[Unit] =
+    IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
 
 /** Lift only after the unit has ended. In particular DerivationRequired must escape the callback, roll the unit
   * back and reach PasswordDerivations itself. */
