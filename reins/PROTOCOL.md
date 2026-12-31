@@ -27,7 +27,7 @@ The wire authority is [reins.baboon](models/reins.baboon). The service advertise
 
 Both WebSocket endpoints require the exact `reins.ueba.<version>` subprotocol. Browser clients additionally offer `actor.<actor>` from the account response as their second protocol; the server selects the first only if the second names the actual cookie owner. The actor is a public account binding, not a secret. Revalidate the account before reconnecting. Never put a credential in a URL or subprotocol.
 
-One compact UEBA `ClientFrame` or `ServerFrame` per binary message, at most 1 MiB. No outer type metadata. Text messages, trailing bytes, unknown alternatives, invalid UTF-8 and NUL are rejected. Check the discriminator as well as a reply's correlation id. This replaces the text protocol without fallback; upgrade server, gateway and clients together. The relay has no persisted frames to convert.
+One compact UEBA `ClientFrame` or `ServerFrame` per binary message, at most 1 MiB. No outer type metadata. Text messages, trailing bytes, unknown alternatives and invalid UTF-8 are rejected. The relay also rejects NUL in incoming `ClientFrame` text, including nested fields. Check the discriminator as well as a reply's correlation id. This replaces the text protocol without fallback; upgrade server, gateway and clients together. The relay has no persisted frames to convert.
 
 | Sender | Frame | Meaning |
 | --- | --- | --- |
