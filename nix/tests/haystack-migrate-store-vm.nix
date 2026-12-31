@@ -23,6 +23,13 @@
 # are generated inside the VM and never printed. No host activation, store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
 let
+  client = import ./ueba-vm-client.nix {
+    inherit pkgs;
+    name = "haystack-e2e-client";
+    service = "haystack";
+    account = true;
+    client = ./haystack-migrate-store-vm-client.py;
+  };
   secrets = "/var/lib/haystack-e2e";
   # Where the provider's unit, as the provider's user, creates the key's password.
   created = "/var/lib/haystack-e2e-clickhouse";
@@ -102,7 +109,7 @@ in pkgs.testers.runNixOSTest {
     environment.systemPackages = [ pkgs.curl pkgs.iproute2 ];
     boot.kernelModules = [ "sch_netem" ];
     environment.etc = {
-      "haystack-e2e/client" = { source = pkgs.writeShellScript "haystack-e2e-client" ''exec ${pkgs.python3}/bin/python3 ${./haystack-migrate-store-vm-client.py} "$@"''; mode = "0555"; };
+      "haystack-e2e/client" = { source = "${client}/bin/haystack-e2e-client"; mode = "0555"; };
       "haystack-e2e/snapshot" = { source = pkgs.writeShellScript "haystack-e2e-snapshot" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-snapshot.py} "$@"''; mode = "0555"; };
     };
     # (a) of the procedure starts from this: a deployment on the managed PostgreSQL that names no other store.

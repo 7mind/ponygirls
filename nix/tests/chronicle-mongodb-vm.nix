@@ -42,35 +42,52 @@ let
         admin.admin.command("createUser", user, pwd=read(user), roles=[{"role": r, "db": database} for r in ("readWrite", "dbAdmin")])
   '';
   # The API client of the test: an ingest by the static token, the stored bytes read back through a login, and a replay.
-  client = pkgs.writeText "vm-chronicle-client.py" ''
-    import hashlib, json, os, sys, urllib.request, uuid
-    base, token_file, state, name = sys.argv[1:5]
-    sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
-    def call(path, body=None, headers={}):
-        request = urllib.request.Request(base + path, method="GET" if body is None else "POST", data=None if body is None else json.dumps(body).encode(),
-                                         headers={"Origin": base, "Content-Type": "application/json", **headers})
-        with urllib.request.urlopen(request) as response: return response.read(), response.headers
-    bearer = {"Authorization": "Bearer " + open(token_file).read().strip()}
-    cookie = {"Cookie": call("/api/login", {"login": "alice", "password": "${fakePassword}"})[1]["Set-Cookie"].split(";")[0]}
-    def raw(receipt):
-        manifest = json.loads(call(f"/api/raw/{receipt['sessionId']}/{receipt['revision']}", headers=cookie)[0])
-        return call(f"/api/raw/{receipt['sessionId']}/{receipt['revision']}/{manifest['files'][0]['index']}", headers=cookie)[0].decode()
-    seen = json.load(open(state)) if os.path.exists(state) else {}
-    for old, (body, receipt) in seen.items():
-        assert json.loads(call("/api/ingest", body, bearer)[0]) == receipt, old
-        assert raw(receipt) == body["files"][0]["content"], old
-    content = '{"type":"session","id":"session","version":3}\n{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"vm %s"}]}}\n' % name
-    body = dict(requestId=str(uuid.uuid4()), source=dict(collectorNamespace=str(uuid.uuid4()), discoveryRootId="native", format="Pi", producerSessionId="session", subagentId=None),
-                expectedRevision=0, digest=sha(content), completion="Quiescent", redacted=False,
-                metadata=dict(title=name, project=None, workdir=None, gitRemote=None, gitBranch=None, gitCommit=None, producer="pi", model=None, startedAt=None, endedAt=None, tags=[]),
-                messages=[dict(id="u", parentId=None, role="user", text="vm " + name, timestamp=None, recordIndex=1)],
-                files=[dict(path="session.jsonl", sha256=sha(content), content=content)])
-    receipt = json.loads(call("/api/ingest", body, bearer)[0])
-    assert raw(receipt) == content
-    seen[name] = (body, receipt)
-    json.dump(seen, open(state, "w"))
-    print(f"vm client: {len(seen) - 1} earlier sessions read back, one written")
-  '';
+  client = import ./ueba-vm-client.nix {
+    inherit pkgs;
+    name = "chronicle-vm-client";
+    service = "chronicle";
+    client = pkgs.writeText "vm-chronicle-client.py" ''
+      import hashlib, json, os, sys, uuid
+      from ueba_vm_client import GuestApi
+
+      def run(api, port, token_file, state, name):
+          origin = {"Origin": f"http://127.0.0.1:{port}"}
+          bearer = {**origin, "Authorization": "Bearer " + open(token_file).read().strip()}
+          login = {"login": "alice", "password": "${fakePassword}"}
+          status, _, headers = api.call("/api/login", "LoginResponse", "LoginRequest", login, origin)
+          assert status == 200, status
+          cookie = {**origin, "Cookie": headers["Set-Cookie"].split(";")[0]}
+          def ingest(body):
+              status, receipt, _ = api.call("/api/ingest", "IngestReceipt", "IngestRequest", body, bearer)
+              assert status == 200, status
+              return receipt
+          def raw(receipt):
+              path = f"/api/raw/{receipt['sessionId']}/{receipt['revision']}"
+              status, manifest, _ = api.call(path, "RawManifest", headers=cookie)
+              assert status == 200, status
+              return api.download(f"{path}/{manifest['files'][0]['index']}", cookie).decode()
+          # Local replay state is a projection; both attempts go through the binary contract.
+          seen = json.load(open(state)) if os.path.exists(state) else {}
+          for old, (body, receipt) in seen.items():
+              assert ingest(body) == receipt, old
+              assert raw(receipt) == body["files"][0]["content"], old
+          content = '{"type":"session","id":"session","version":3}\n{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"vm %s"}]}}\n' % name
+          sha = hashlib.sha256(content.encode()).hexdigest()
+          body = dict(requestId=str(uuid.uuid4()), source=dict(collectorNamespace=str(uuid.uuid4()), discoveryRootId="native", format="Pi", producerSessionId="session", subagentId=None),
+                      expectedRevision=0, digest=sha, completion="Quiescent", redacted=False,
+                      metadata=dict(title=name, project=None, workdir=None, gitRemote=None, gitBranch=None, gitCommit=None, producer="pi", model=None, startedAt=None, endedAt=None, tags=[]),
+                      messages=[dict(id="u", parentId=None, role="user", text="vm " + name, timestamp=None, recordIndex=1)],
+                      files=[dict(path="session.jsonl", sha256=sha, content=content)])
+          receipt = ingest(body)
+          assert raw(receipt) == content
+          seen[name] = (body, receipt)
+          json.dump(seen, open(state, "w"))
+          print(f"vm client: {len(seen) - 1} earlier sessions read back, one written")
+
+      with GuestApi("chronicle", int(sys.argv[1])) as api:
+          run(api, *sys.argv[1:])
+    '';
+  };
   endpoints = credentials: {
     annotation = { endpoint = "http://127.0.0.1:1/v1/chat/completions"; model = "annotation-model"; revision = "vm-v1"; credentialFile = "${credentials}/annotation-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; }; };
     embedding = { endpoint = "http://127.0.0.1:1/v1/embeddings"; model = "embedding-model"; revision = "vm-v1"; credentialFile = "${credentials}/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; dimensions = 8; sendDimensions = false; queryPrefix = "query: "; documentPrefix = "document: "; };
@@ -103,7 +120,7 @@ in pkgs.testers.runNixOSTest {
     users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
     users.users.mongodb = { isSystemUser = true; group = "mongodb"; };
     users.groups.mongodb = { };
-    environment.systemPackages = [ python pkgs.curl ];
+    environment.systemPackages = [ python pkgs.curl client ];
     # The secrets, generated once in the guest: root's, mongod's key, and the lingering user's own.
     system.activationScripts.vmSecrets = { deps = [ "users" "groups" ]; text = ''
       gen() { (umask 077; ${pkgs.openssl}/bin/openssl rand -base64 36 > "$1"); }
@@ -176,7 +193,7 @@ in pkgs.testers.runNixOSTest {
   testScript = ''
     USER = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
     def user(command): return host.succeed(USER + command)
-    def client(port, token, state, name): return host.succeed(f"${python}/bin/python3 ${client} http://127.0.0.1:{port} {token} {state} {name}")
+    def client(port, token, state, name): return host.succeed(f"chronicle-vm-client {port} {token} {state} {name}")
     def leaked(name, journal): return host.execute(f"{journal} --no-pager | grep -F -q -f {name}")[0] == 0
     host.start()
     dirhost.start()
@@ -220,14 +237,14 @@ in pkgs.testers.runNixOSTest {
 
     # ---- dirhost: the bytes in a directory ----
     import time
-    def dclient(port, token, state, name): return dirhost.succeed(f"${python}/bin/python3 ${client} http://127.0.0.1:{port} {token} {state} {name}")
+    def dclient(port, token, state, name): return dirhost.succeed(f"chronicle-vm-client {port} {token} {state} {name}")
     def listening(port, journal):
         # Tied to its two conditions: the port accepts a request, or the server told its failure line (which ends the wait at once).
         deadline = time.monotonic() + 1800
         while time.monotonic() < deadline:
             told = dirhost.execute(f"{journal} --no-pager -o cat | grep -a -F 'chronicle failure'")
             if told[0] == 0: raise Exception(f"the server refused its start: {told[1].strip()}")
-            if dirhost.execute(f"curl -s -o /dev/null http://127.0.0.1:{port}/api/versions")[0] == 0: return
+            if dirhost.execute(f"curl -sf -H 'Accept: application/x-baboon-ueba' -o /dev/null http://127.0.0.1:{port}/api/versions")[0] == 0: return
             time.sleep(1)
         raise Exception(f"port {port} did not open")
     def uploads(directory, owner, names):
