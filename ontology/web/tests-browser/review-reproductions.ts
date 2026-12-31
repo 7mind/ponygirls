@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { chromium, type Page, type Route } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { preview } from 'vite';
 import * as C from '../src/contracts.js';
-import type { Codec } from '../src/client.js';
+import { decode, reply, requestBytes } from './wire.js';
 
 const id = (n: number): string => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
 const when = '2026-11-11T00:00:00Z';
-const reply = <T>(route: Route, codec: Codec<T>, value: T, status: number) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(codec.encode(C.BaboonCodecContext.Default, value)) });
 
 class Fixture {
   readonly actor = new C.Actor('original-operator', C.ActorKind.Human);
@@ -29,46 +28,45 @@ class Fixture {
     await page.route('**/api/v1/*', async route => {
       const request = route.request();
       const name = new URL(request.url()).pathname.split('/').at(-1);
-      const body = request.postData();
-      const data: unknown = body === null ? null : JSON.parse(body);
+      const data = requestBytes(request);
       if (name === 'login') {
-        const input = C.LoginRequest.jsonCodec().decode(C.BaboonCodecContext.Default, data);
+        const input = decode(C.LoginRequest, data);
         this.authenticated = true;
         const actor = input.token === 'same-actor' ? this.actor : new C.Actor('different-operator', C.ActorKind.Human);
-        return reply(route, C.LoginResult.jsonCodec(), new C.LoginResult(this.identity(actor), this.versions), 200);
+        return reply(route, C.LoginResult, new C.LoginResult(this.identity(actor), this.versions), 200);
       }
-      if (!this.authenticated) return reply(route, C.Failure.jsonCodec(), new C.Failure('unauthorized', 'Fixture session expired'), 401);
-      if (name === 'limits') return reply(route, C.QueryLimitsResult.jsonCodec(), new C.QueryLimitsResult(100), 200);
-      if (name === 'whoami') return reply(route, C.Identity.jsonCodec(), this.identity(this.actor), 200);
+      if (!this.authenticated) return reply(route, C.Failure, new C.Failure('unauthorized', 'Fixture session expired'), 401);
+      if (name === 'limits') return reply(route, C.QueryLimitsResult, new C.QueryLimitsResult(100), 200);
+      if (name === 'whoami') return reply(route, C.Identity, this.identity(this.actor), 200);
       if (name === 'scopes') {
         if (this.blockScopes) await this.scopeGate;
         if (page.isClosed()) return;
-        return reply(route, C.ScopesResult.jsonCodec(), new C.ScopesResult([new C.ScopeSummary('a', 1n, 0n, 0n, C.CurationState.Idle, undefined, 1n, undefined, undefined)]), 200);
+        return reply(route, C.ScopesResult, new C.ScopesResult([new C.ScopeSummary('a', 1n, 0n, 0n, C.CurationState.Idle, undefined, 1n, undefined, undefined)]), 200);
       }
-      if (name === 'read') return reply(route, C.ReadResult.jsonCodec(), new C.ReadResult('a', 1n, this.records, undefined), 200);
-      if (name === 'status') return reply(route, C.CurationStatus.jsonCodec(), new C.CurationStatus('a', 1n, 0n, 0n, C.CurationState.Idle, undefined, undefined, undefined), 200);
+      if (name === 'read') return reply(route, C.ReadResult, new C.ReadResult('a', 1n, this.records, undefined), 200);
+      if (name === 'status') return reply(route, C.CurationStatus, new C.CurationStatus('a', 1n, 0n, 0n, C.CurationState.Idle, undefined, undefined, undefined), 200);
       if (name === 'present') {
         const payload = new C.PresentationPayload('a', 1n, [new C.Ref(id(1), 1)], this.records, [], new C.PresentationManifest([], []));
         const digest = createHash('sha256').update(JSON.stringify(C.PresentationPayload.jsonCodec().encode(C.BaboonCodecContext.Default, payload))).digest('hex');
-        return reply(route, C.Presentation.jsonCodec(), new C.Presentation(id(3), this.actor, new C.Ref(id(13), 1), payload, digest, when, new C.RequestTrace(id(14), '/api/v1/present', C.RequestTransport.Cookie)), 200);
+        return reply(route, C.Presentation, new C.Presentation(id(3), this.actor, new C.Ref(id(13), 1), payload, digest, when, new C.RequestTrace(id(14), '/api/v1/present', C.RequestTransport.Cookie)), 200);
       }
       if (name === 'judge') {
-        const input = C.JudgmentRequest.jsonCodec().decode(C.BaboonCodecContext.Default, data);
+        const input = decode(C.JudgmentRequest, data);
         this.submissions.push(input);
         if (this.committed !== null) {
           assert.deepEqual(input, this.submissions[0]);
-          return reply(route, C.Judgment.jsonCodec(), this.committed, 200);
+          return reply(route, C.Judgment, this.committed, 200);
         }
         this.committed = new C.Judgment(id(4), input.scope, input.requestId, input.presentationId, input.action, input.rationale, this.actor, when, new C.Ref(id(15), 1), new C.Ref(id(13), 1), new C.Ref(id(16), 1));
         if (this.expireAfterCommit) { this.authenticated = false; return route.abort('failed'); }
-        return reply(route, C.Judgment.jsonCodec(), this.committed, 200);
+        return reply(route, C.Judgment, this.committed, 200);
       }
       if (name === 'logout') {
-        if (this.failLogout) return reply(route, C.Failure.jsonCodec(), new C.Failure('logout-unavailable', 'Fixture logout failure'), 503);
+        if (this.failLogout) return reply(route, C.Failure, new C.Failure('logout-unavailable', 'Fixture logout failure'), 503);
         this.authenticated = false;
-        return reply(route, C.Ack.jsonCodec(), new C.Ack(true), 200);
+        return reply(route, C.Ack, new C.Ack(true), 200);
       }
-      if (name === 'judgments') return reply(route, C.JudgmentsResult.jsonCodec(), new C.JudgmentsResult(this.foreignHistory ? [new C.Judgment(id(5), 'b', id(6), id(7), new C.ReviewAction_Review(C.JudgmentKind.Accept), 'Foreign scope history must not appear here', this.actor, when, new C.Ref(id(17), 1), new C.Ref(id(18), 1), new C.Ref(id(19), 1))] : []), 200);
+      if (name === 'judgments') return reply(route, C.JudgmentsResult, new C.JudgmentsResult(this.foreignHistory ? [new C.Judgment(id(5), 'b', id(6), id(7), new C.ReviewAction_Review(C.JudgmentKind.Accept), 'Foreign scope history must not appear here', this.actor, when, new C.Ref(id(17), 1), new C.Ref(id(18), 1), new C.Ref(id(19), 1))] : []), 200);
       throw new Error(`Unexpected fixture operation: ${name}`);
     });
   }

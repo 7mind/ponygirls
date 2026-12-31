@@ -1,6 +1,6 @@
 package ontology.http
 
-import baboon.runtime.shared.BaboonJsonCodec
+import baboon.runtime.shared.{BaboonBinCodec, BaboonJsonCodec}
 import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
@@ -14,6 +14,8 @@ import ontology.domain.{Fault, Require}
 import org.http4s.*
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
+import ponygirls.runtime.UebaHttp
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 
 private[http] object Transport {
@@ -33,11 +35,13 @@ private[http] object Transport {
     Require(all(request, "X-Ontology-Version") == List(Wire.versions.current), "version-mismatch", "current API version required")
   }
 
-  def bytes(value: Json): Array[Byte] = {
-    val encoded = value.noSpaces.getBytes(StandardCharsets.UTF_8)
+  private def bounded(encoded: Array[Byte]): Array[Byte] = {
     Require(encoded.length <= Wire.MaxBodyBytes, "too-large", "encoded response exceeds limit; no content was truncated")
     encoded
   }
+
+  // JSON is only the MCP representation.
+  def bytes(value: Json): Array[Byte] = bounded(value.noSpaces.getBytes(StandardCharsets.UTF_8))
 
   def secure(response: Response[IO]): Response[IO] = response.putHeaders(
     Header.Raw(CIString("Cache-Control"), "private, no-store"),
@@ -51,8 +55,16 @@ private[http] object Transport {
       Header.Raw(CIString("X-Ontology-Version"), Wire.versions.current))
   )
 
-  def encoded[A](codec: BaboonJsonCodec[A], value: A): Response[IO] =
-    json(Status.Ok, Wire.encode(codec, value))
+  def encoded[A](codec: BaboonBinCodec[A], value: A, status: Status = Status.Ok): Response[IO] =
+    secure(UebaHttp.bytes(status, bounded(Ueba.encode(codec, value))).putHeaders(
+      Header.Raw(CIString("X-Ontology-Version"), Wire.versions.current)))
+
+  def decode[A](bytes: Array[Byte], codec: BaboonBinCodec[A], projection: BaboonJsonCodec[A]): A = {
+    val value = Ueba.decode(codec, bytes).fold(_ => throw Fault("bad-envelope", "invalid typed payload"), identity)
+    // Keep the compiled domain checks (including text admissibility) on a local projection.
+    WireSchemas.validate(projection, Wire.encode(projection, value), rejectNul = true)
+    value
+  }
 
   def unexpected(error: Throwable): Boolean = error match {
     case f: Fault => Set("config", "internal", "unavailable").contains(f.code)
@@ -96,7 +108,7 @@ private[http] object Transport {
 
   def failure(error: Throwable): Response[IO] = {
     val value = publicFailure(error)
-    val response = json(status(value.code), Wire.encode(Failure.codecJson, value))
+    val response = encoded(Failure.codecUeba, value, status(value.code))
     if (response.status == Status.Unauthorized)
       response.putHeaders(Header.Raw(CIString("WWW-Authenticate"), "Bearer realm=\"ontology\""))
     else response
@@ -111,12 +123,16 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
   private def handled(work: => IO[Response[IO]]): IO[Response[IO]] =
     IO.defer(work).handleErrorWith(error => report(error) *> IO(Transport.failure(error)))
 
+  private def rest(request: Request[IO], hasBody: Boolean = false)(work: => IO[Response[IO]]): IO[Response[IO]] = handled {
+    auth.validateTransport(Transport.authority(request), false)
+    if (!UebaHttp.accepts(request)) IO.pure(Transport.secure(UebaHttp.notAcceptable))
+    else if (hasBody && (!UebaHttp.hasBodyType(request) || Transport.all(request, "Content-Encoding").nonEmpty))
+      IO.pure(Transport.secure(UebaHttp.unsupportedMediaType))
+    else work
+  }
+
   private def readBytes(request: Request[IO]): IO[Array[Byte]] = IO {
     Transport.noQuery(request)
-    val contentTypes = Transport.all(request, "Content-Type")
-    val jsonType = "(?i)application/json(?:\\s*;\\s*charset\\s*=\\s*(?:utf-8|\"utf-8\"))?"
-    Require(contentTypes.size == 1 && contentTypes.forall(_.trim.matches(jsonType)), "unsupported-media-type", "JSON content type required")
-    Require(Transport.all(request, "Content-Encoding").isEmpty, "unsupported-media-type", "encoded bodies are not supported")
     val lengths = Transport.all(request, "Content-Length")
     Require(lengths.size <= 1, "bad-envelope", "duplicate content length")
     Require(lengths.isEmpty || Transport.all(request, "Transfer-Encoding").isEmpty, "bad-envelope", "ambiguous body framing")
@@ -131,8 +147,6 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
       Require(bytes.length <= Wire.MaxBodyBytes, "too-large", "body exceeds limit")
       bytes
     }
-
-  private def body(request: Request[IO]): IO[Json] = readBytes(request).map(Wire.parse)
 
   private def admit(request: Request[IO], mutation: Boolean): IO[Authenticated] = IO.blocking {
     Transport.rest(request)
@@ -150,16 +164,16 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
       }
     }
 
-  private def authorizedBody(request: Request[IO], captured: Authenticated, mutation: Boolean): IO[Json] =
-    body(request).flatTap(_ => current(request, captured, mutation, false).void)
+  private def authorizedBody(request: Request[IO], captured: Authenticated, mutation: Boolean): IO[Array[Byte]] =
+    readBytes(request).flatTap(_ => current(request, captured, mutation, false).void)
 
-  private def post[A, B](request: Request[IO], input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], mutation: Boolean, browserReview: Boolean)
-    (use: (ServiceCall, A) => IO[B]): IO[Response[IO]] = handled {
+  private def post[A, B](request: Request[IO], input: BaboonBinCodec[A], projection: BaboonJsonCodec[A], output: BaboonBinCodec[B], mutation: Boolean, browserReview: Boolean)
+    (use: (ServiceCall, A) => IO[B]): IO[Response[IO]] = rest(request, hasBody = true) {
     authorized(request, mutation) { captured =>
       IO {
         if (browserReview) Require(captured.session && captured.principal.actor.kind == ActorKind.Human,
           "forbidden", "browser Human session required")
-      } *> authorizedBody(request, captured, mutation).flatMap(raw => IO(Wire.decode(input, raw))).flatMap { value =>
+      } *> authorizedBody(request, captured, mutation).map(Transport.decode(_, input, projection)).flatMap { value =>
         current(request, captured, mutation, false).flatMap { checked =>
           IO.defer(use(ServiceCall.authenticated(checked, request.uri.path.renderString, newRequestId()), value))
         }
@@ -167,13 +181,13 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
     }
   }
 
-  private def login(request: Request[IO]): IO[Response[IO]] = handled {
+  private def login(request: Request[IO]): IO[Response[IO]] = rest(request, hasBody = true) {
     val headers = Transport.authority(request)
     IO {
       Transport.rest(request)
       auth.validateTransport(headers, true)
       Require(headers.authorization.isEmpty, "ambiguous-credentials", "login does not accept authorization")
-    } *> body(request).flatMap(raw => IO(Wire.decode(LoginRequest.codecJson, raw))).flatMap { input =>
+    } *> readBytes(request).map(Transport.decode(_, LoginRequest.codecUeba, LoginRequest.codecJson)).flatMap { input =>
       IO.blocking {
         auth.validateTransport(headers, true)
         val session = auth.login(input.token, headers)
@@ -181,20 +195,20 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
         val issued = headers.copy(cookies = List(session.cookie.takeWhile(_ != ';')), expectedActor = Nil)
         val captured = auth.authenticate(issued, false, false)
         Require(captured.principal == session.principal, "unauthorized", "login principal changed")
-        val response = Transport.encoded(LoginResult.codecJson, LoginResult(session.principal.identity, Wire.versions))
+        val response = Transport.encoded(LoginResult.codecUeba, LoginResult(session.principal.identity, Wire.versions))
         auth.revalidate(issued, captured, false, false)
         response.putHeaders(Header.Raw(CIString("Set-Cookie"), session.cookie))
       }
     }
   }
 
-  private def logout(request: Request[IO]): IO[Response[IO]] = handled {
+  private def logout(request: Request[IO]): IO[Response[IO]] = rest(request, hasBody = true) {
     admit(request, true).flatMap { captured =>
-      authorizedBody(request, captured, true).flatMap(raw => IO(Wire.decode(Ack.codecJson, raw))).flatMap { input =>
+      authorizedBody(request, captured, true).map(Transport.decode(_, Ack.codecUeba, Ack.codecJson)).flatMap { input =>
         IO.blocking {
           Require(input.ok, "bad-envelope", "logout acknowledgement required")
           val checked = auth.revalidate(Transport.authority(request), captured, true, false)
-          val response = Transport.encoded(Ack.codecJson, Ack(true))
+          val response = Transport.encoded(Ack.codecUeba, Ack(true))
           // Logout intentionally invalidates this session. Construct the response
           // and validate immediately before invalidation, with no intervening await.
           val cookie = auth.logout(checked)
@@ -228,6 +242,10 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
       val accepted = Transport.all(request, "Accept").flatMap(_.split(',').toList)
         .map(_.takeWhile(_ != ';').trim.toLowerCase(java.util.Locale.ROOT)).toSet
       Require(Set("application/json", "text/event-stream").subsetOf(accepted), "not-acceptable", "MCP accept types required")
+      val contentTypes = Transport.all(request, "Content-Type")
+      val jsonType = "(?i)application/json(?:\\s*;\\s*charset\\s*=\\s*(?:utf-8|\"utf-8\"))?"
+      Require(contentTypes.size == 1 && contentTypes.forall(_.trim.matches(jsonType)), "unsupported-media-type", "JSON content type required")
+      Require(Transport.all(request, "Content-Encoding").isEmpty, "unsupported-media-type", "encoded bodies are not supported")
       captured
     }.flatMap { captured =>
       readBytes(request).flatMap { bytes =>
@@ -251,37 +269,36 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
   }
 
   def routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
-    case request @ GET -> Root / "api" / "v1" / "versions" => handled(IO {
+    case request @ GET -> Root / "api" / "v1" / "versions" => rest(request)(IO {
       Transport.noQuery(request)
-      auth.validateTransport(Transport.authority(request), false)
-      Transport.encoded(VersionInfo.codecJson, Wire.versions)
+      Transport.encoded(VersionInfo.codecUeba, Wire.versions)
     })
     case request @ POST -> Root / "api" / "v1" / "login" => login(request)
     case request @ POST -> Root / "api" / "v1" / "logout" => logout(request)
-    case request @ GET -> Root / "api" / "v1" / "whoami" => handled {
-      authorized(request, false)(captured => current(request, captured, false, false).map(a => Transport.encoded(Identity.codecJson, a.principal.identity)))
+    case request @ GET -> Root / "api" / "v1" / "whoami" => rest(request) {
+      authorized(request, false)(captured => current(request, captured, false, false).map(a => Transport.encoded(Identity.codecUeba, a.principal.identity)))
     }
-    case request @ GET -> Root / "api" / "v1" / "limits" => handled {
+    case request @ GET -> Root / "api" / "v1" / "limits" => rest(request) {
       authorized(request, false) { captured =>
-        current(request, captured, false, false).flatMap(a => service.limits(ServiceCall.authenticated(a, "/api/v1/limits", newRequestId()))).map(v => Transport.encoded(QueryLimitsResult.codecJson, v))
+        current(request, captured, false, false).flatMap(a => service.limits(ServiceCall.authenticated(a, "/api/v1/limits", newRequestId()))).map(v => Transport.encoded(QueryLimitsResult.codecUeba, v))
       }
     }
-    case request @ GET -> Root / "api" / "v1" / "scopes" => handled {
+    case request @ GET -> Root / "api" / "v1" / "scopes" => rest(request) {
       authorized(request, false) { captured =>
-        current(request, captured, false, false).flatMap(a => service.scopes(ServiceCall.authenticated(a, "/api/v1/scopes", newRequestId()))).map(v => Transport.encoded(ScopesResult.codecJson, v))
+        current(request, captured, false, false).flatMap(a => service.scopes(ServiceCall.authenticated(a, "/api/v1/scopes", newRequestId()))).map(v => Transport.encoded(ScopesResult.codecUeba, v))
       }
     }
-    case r @ POST -> Root / "api" / "v1" / "find" => post(r, FindRequest.codecJson, FindResult.codecJson, false, false)(service.find)
-    case r @ POST -> Root / "api" / "v1" / "read" => post(r, ReadRequest.codecJson, ReadResult.codecJson, false, false)(service.read)
-    case r @ POST -> Root / "api" / "v1" / "sources" => post(r, SourceRequest.codecJson, SourceResult.codecJson, false, false)(service.sources)
-    case r @ POST -> Root / "api" / "v1" / "status" => post(r, ScopeRequest.codecJson, CurationStatus.codecJson, false, false)(service.status)
-    case r @ POST -> Root / "api" / "v1" / "present" => post(r, PresentRequest.codecJson, Presentation.codecJson, true, true)((call, input) => service.present(ReviewCall.from(call, input.scope), input))
-    case r @ POST -> Root / "api" / "v1" / "judge" => post(r, JudgmentRequest.codecJson, Judgment.codecJson, true, true)((call, input) => service.judge(ReviewCall.from(call, input.scope), input))
-    case r @ POST -> Root / "api" / "v1" / "judgments" => post(r, ScopeRequest.codecJson, JudgmentsResult.codecJson, false, false)(service.judgments)
-    case r @ POST -> Root / "api" / "v1" / "apply" => post(r, ApplyRequest.codecJson, ApplyResult.codecJson, true, false)(service.apply)
-    case r @ POST -> Root / "api" / "v1" / "ingest" => post(r, IngestRequest.codecJson, IngestResult.codecJson, true, false)(service.ingest)
-    case r @ POST -> Root / "api" / "v1" / "capsule" => post(r, CapsuleRequest.codecJson, Capsule.codecJson, true, false)(service.capsule)
-    case r @ POST -> Root / "api" / "v1" / "delivery" => post(r, DeliveryRequest.codecJson, DeliveryReceipt.codecJson, true, false)(service.delivery)
+    case r @ POST -> Root / "api" / "v1" / "find" => post(r, FindRequest.codecUeba, FindRequest.codecJson, FindResult.codecUeba, false, false)(service.find)
+    case r @ POST -> Root / "api" / "v1" / "read" => post(r, ReadRequest.codecUeba, ReadRequest.codecJson, ReadResult.codecUeba, false, false)(service.read)
+    case r @ POST -> Root / "api" / "v1" / "sources" => post(r, SourceRequest.codecUeba, SourceRequest.codecJson, SourceResult.codecUeba, false, false)(service.sources)
+    case r @ POST -> Root / "api" / "v1" / "status" => post(r, ScopeRequest.codecUeba, ScopeRequest.codecJson, CurationStatus.codecUeba, false, false)(service.status)
+    case r @ POST -> Root / "api" / "v1" / "present" => post(r, PresentRequest.codecUeba, PresentRequest.codecJson, Presentation.codecUeba, true, true)((call, input) => service.present(ReviewCall.from(call, input.scope), input))
+    case r @ POST -> Root / "api" / "v1" / "judge" => post(r, JudgmentRequest.codecUeba, JudgmentRequest.codecJson, Judgment.codecUeba, true, true)((call, input) => service.judge(ReviewCall.from(call, input.scope), input))
+    case r @ POST -> Root / "api" / "v1" / "judgments" => post(r, ScopeRequest.codecUeba, ScopeRequest.codecJson, JudgmentsResult.codecUeba, false, false)(service.judgments)
+    case r @ POST -> Root / "api" / "v1" / "apply" => post(r, ApplyRequest.codecUeba, ApplyRequest.codecJson, ApplyResult.codecUeba, true, false)(service.apply)
+    case r @ POST -> Root / "api" / "v1" / "ingest" => post(r, IngestRequest.codecUeba, IngestRequest.codecJson, IngestResult.codecUeba, true, false)(service.ingest)
+    case r @ POST -> Root / "api" / "v1" / "capsule" => post(r, CapsuleRequest.codecUeba, CapsuleRequest.codecJson, Capsule.codecUeba, true, false)(service.capsule)
+    case r @ POST -> Root / "api" / "v1" / "delivery" => post(r, DeliveryRequest.codecUeba, DeliveryRequest.codecJson, DeliveryReceipt.codecUeba, true, false)(service.delivery)
     case request @ POST -> Root / "mcp" => mcpRequest(request)
     case request if reserved(request, "mcp") => mcpHandled(IO {
       Transport.noQuery(request)
@@ -293,9 +310,8 @@ final class HttpApi(auth: Auth, service: OntologyService, mcp: Mcp, webRoot: Opt
         Mcp.error(Json.Null, -32601, "Method not found", None))
       if (exact) response.putHeaders(Header.Raw(CIString("Allow"), "POST")) else response
     })
-    case request if reserved(request, "api") => handled(IO {
+    case request if reserved(request, "api") => rest(request)(IO {
       Transport.rest(request)
-      auth.validateTransport(Transport.authority(request), false)
       Transport.failure(Fault("not-found", "unknown API route"))
     })
     case request if request.method == Method.GET => handled(static(request))

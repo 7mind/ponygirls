@@ -10,7 +10,6 @@ import ontology.api.*
 import ontology.domain.*
 import org.http4s.*
 import org.http4s.ember.client.EmberClientBuilder
-import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 object PackagedBrowserAcceptance extends IOApp {
@@ -40,9 +39,8 @@ object PackagedBrowserAcceptance extends IOApp {
           _ <- ready.timeout(15.seconds)
           command = ApplyRequest(f.scope, UUID.randomUUID(), 0L, List(Operation.Create("claim", TestAuthoring.applicability(TestApplicability.unresolved),
             ContentInput.Statement(originalText, Modality.Assertion), Nil)), None)
-          result <- client.run(PackagedRuntimeAcceptance.request(f, "/api/v1/apply").withMethod(Method.POST)
-            .withEntity(Wire.encode(ApplyRequest.codecJson, command).noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))).use { response =>
-              check(response.status == Status.Ok, "browser seed command rejected") *> response.body.compile.to(Array).map(bytes => Wire.decode(ApplyResult.codecJson, Wire.parse(bytes)))
+          result <- client.run(TestHttp.post(PackagedRuntimeAcceptance.request(f, "/api/v1/apply"), ApplyRequest.codecUeba, command)).use { response =>
+              check(response.status == Status.Ok, "browser seed command rejected") *> TestHttp.decode(response, ApplyResult.codecUeba)
             }
           _ <- until(PackagedRuntimeAcceptance.scopes(client, f))(s => s.items.head.generation == 2L && s.items.head.coveredFrontier == 1L && s.items.head.rdfGeneration.contains(2L)).timeout(15.seconds)
           seed = result.created.head.ref

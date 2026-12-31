@@ -4,10 +4,10 @@ import { isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import * as C from '../src/contracts.js';
-import { WireValidation } from '../src/wire-validation.js';
+import type { Message } from '../src/wire-validation.js';
 import { parseJson } from '../src/json.js';
-import { wirePlan } from '../../generated/typescript/GeneratedWirePlan.js';
-import type { Codec } from '../src/client.js';
+import { UEBA_MEDIA_TYPE } from '../../generated/typescript/BaboonSharedRuntime.js';
+import { decode, readReply, requestBytes, validation } from './wire.js';
 
 const [configPath, report] = process.argv.slice(2);
 assert(process.argv.length === 4 && configPath !== undefined && report !== undefined && isAbsolute(configPath) && isAbsolute(report));
@@ -22,23 +22,26 @@ const scope = config.scope as string;
 const seed = new C.Ref(config.seedId as string, 1);
 const originalText = config.originalText as string;
 const revisedText = config.revisedText as string;
-const validation = new WireValidation(wirePlan);
-function decode<T>(codec: Codec<T>, value: unknown): T { return codec.decode(C.BaboonCodecContext.Default, validation.normalize(codec, value)); }
-function encode<T>(codec: Codec<T>, value: T): unknown { return validation.normalize(codec, codec.encode(C.BaboonCodecContext.Default, value)); }
-async function agentPost<I, O>(operation: string, value: I, input: Codec<I>, output: Codec<O>): Promise<O> {
+async function apiBytes(response: Response): Promise<Uint8Array> {
+  assert.equal(response.headers.get('Content-Type'), UEBA_MEDIA_TYPE);
+  assert.equal(response.headers.get('X-Ontology-Version'), '0.1.0');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert(bytes.byteLength <= 4 * 1024 * 1024);
+  return bytes;
+}
+async function agentPost<I, O>(operation: string, value: I, input: Message<I>, output: Message<O>): Promise<O> {
   const response = await fetch(origin + '/api/v1/' + operation, { method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(15000),
-    headers: { 'Content-Type': 'application/json', 'X-Ontology-Version': '0.1.0', Authorization: 'Bearer ' + config.agentToken, Origin: origin },
-    body: JSON.stringify(encode(input, value)) });
-  const text = await response.text(); assert(Buffer.byteLength(text) <= 4 * 1024 * 1024);
-  const json = parseJson(text);
-  const code = json !== null && typeof json === 'object' && 'code' in json && typeof json.code === 'string' ? json.code : 'unknown';
-  assert.equal(response.status, 200, 'controlled bearer operation failed: ' + code);
-  return decode(output, json);
+    headers: { Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE, 'X-Ontology-Version': '0.1.0', Authorization: 'Bearer ' + config.agentToken, Origin: origin },
+    body: validation.encode(input, value) });
+  const bytes = await apiBytes(response);
+  if (!response.ok) assert.fail('controlled bearer operation failed: ' + decode(C.Failure, bytes).code);
+  assert.equal(response.status, 200);
+  return decode(output, bytes);
 }
 async function converged(generation: bigint, frontier: bigint): Promise<void> {
   const deadline = performance.now() + 15000;
   for (;;) {
-    const status = await agentPost('status', new C.ScopeRequest(scope), C.ScopeRequest.jsonCodec(), C.CurationStatus.jsonCodec());
+    const status = await agentPost('status', new C.ScopeRequest(scope), C.ScopeRequest, C.CurationStatus);
     if (status.generation === generation && status.frontier === frontier && status.coveredFrontier === frontier) return;
     assert(performance.now() < deadline, 'real backend convergence deadline exceeded');
     await new Promise(resolve => setTimeout(resolve, 25));
@@ -68,7 +71,7 @@ try {
   const initialBrowseResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/read');
   await page.getByLabel('Authorized scope').selectOption(scope);
   const initialBrowse = await initialBrowseResponse;
-  await writeFile(join(report, 'initial-browse-result.json'), JSON.stringify({ status: initialBrowse.status(), body: parseJson(await initialBrowse.text()) }, null, 2) + '\n');
+  await writeFile(join(report, 'initial-browse-result.json'), JSON.stringify({ status: initialBrowse.status(), body: validation.project(C.ReadResult, await readReply(initialBrowse, C.ReadResult)) }, null, 2) + '\n');
   assert.equal(initialBrowse.status(), 200, 'browsing must support the configured positive page limit');
   const cookie = (await context.cookies()).find(value => value.name === 'ontology-dev');
   assert(cookie !== undefined && cookie.httpOnly && cookie.sameSite === 'Strict' && cookie.path === '/' && !cookie.secure);
@@ -87,7 +90,7 @@ try {
   const presentedResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/present');
   await page.getByRole('button', { name: 'Prepare exact presentation' }).click();
   const presented = await presentedResponse; assert.equal(presented.status(), 200);
-  const presentation = decode(C.Presentation.jsonCodec(), parseJson(await presented.text()));
+  const presentation = await readReply(presented, C.Presentation);
   assert.equal(presentation.owner.id, 'fixture-human'); assert.equal(presentation.payload.generation, 2n);
   assert.deepEqual(presentation.payload.targets.map(ref => [ref.id, ref.revision]), [[seed.id, 1]]);
   const panel = page.locator('aside.review-panel');
@@ -101,7 +104,7 @@ try {
   await page.screenshot({ path: join(report, 'browser-presentation.png') });
   const changed = await agentPost('apply', new C.ApplyRequest(scope, randomUUID(), 2n, [new C.Operation_Revise('revised', seed,
     new C.ApplicabilityInput_Unresolved('Controlled browser fixture', [], []), new C.ContentInput_Statement(revisedText, C.Modality.Assertion),
-    C.Standing.Active, [new C.Target_Exact(seed)], 'Controlled revision while original review remains open')], undefined), C.ApplyRequest.jsonCodec(), C.ApplyResult.jsonCodec());
+    C.Standing.Active, [new C.Target_Exact(seed)], 'Controlled revision while original review remains open')], undefined), C.ApplyRequest, C.ApplyResult);
   assert.equal(changed.generation, 3n);
   await converged(4n, 2n);
   await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
@@ -114,15 +117,17 @@ try {
   await page.getByText('Inspect an exact ID and revision', { exact: true }).click();
   await page.getByLabel('Reference UUID', { exact: true }).fill(seed.id);
   await page.getByLabel('Revision', { exact: true }).fill('2');
-  const inspectionResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/read' && response.request().postData()?.includes(seed.id) === true);
+  const inspectionResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/read' &&
+    decode(C.ReadRequest, requestBytes(response.request())).targets.some(target => target.id === seed.id));
   await page.getByRole('button', { name: 'Inspect history', exact: true }).click();
   const inspection = await inspectionResponse;
-  const inspectionJson = parseJson(await inspection.text());
+  const inspectionJson = validation.project(C.ReadResult, await readReply(inspection, C.ReadResult));
   await writeFile(join(report, 'inspection-result.json'), JSON.stringify({ status: inspection.status(), body: inspectionJson }, null, 2) + '\n');
   assert.equal(inspection.status(), 200, 'exact historical inspection must be accepted');
   const inspector = page.getByRole('dialog', { name: 'Inspect exact historical reference' });
   await inspector.getByText(originalText, { exact: true }).waitFor();
-  const nextInspection = page.waitForResponse(response => response.url() === origin + '/api/v1/read' && response.request().postData()?.includes(seed.id) === true);
+  const nextInspection = page.waitForResponse(response => response.url() === origin + '/api/v1/read' &&
+    decode(C.ReadRequest, requestBytes(response.request())).targets.some(target => target.id === seed.id));
   await inspector.getByRole('button', { name: 'Next inspection page', exact: true }).click();
   assert.equal((await nextInspection).status(), 200);
   await inspector.getByText(revisedText, { exact: true }).waitFor();
@@ -136,8 +141,8 @@ try {
   const headers = await judged.request().allHeaders();
   assert.equal(headers['x-ontology-actor'], 'fixture-human'); assert.equal(headers['x-ontology-version'], '0.1.0');
   assert.equal(headers.authorization, undefined);
-  const request = decode(C.JudgmentRequest.jsonCodec(), parseJson(judged.request().postData()!));
-  const judgment = decode(C.Judgment.jsonCodec(), parseJson(await judged.text()));
+  const request = decode(C.JudgmentRequest, requestBytes(judged.request()));
+  const judgment = await readReply(judged, C.Judgment);
   assert.equal(judgment.presentationId, presentation.id); assert.equal(judgment.requestId, request.requestId);
   assert.equal(judgment.rationale, rationale); assert.equal(judgment.actor.id, 'fixture-human'); assert.equal(judgment.actor.kind, C.ActorKind.Human);
   assert.equal(judgment.presentationSource.id, presentation.reservedSourceRef.id);
@@ -157,26 +162,26 @@ try {
   const searchResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/find');
   await page.getByRole('button', { name: 'Find definitions', exact: true }).click();
   const search = await searchResponse; assert.equal(search.status(), 200);
-  const searchResult = decode(C.FindResult.jsonCodec(), parseJson(await search.text()));
+  const searchResult = await readReply(search, C.FindResult);
   assert.deepEqual(searchResult.items.map(hit => [hit.ref.id, hit.ref.revision]), [[seed.id, 2]]);
-  assert.equal(JSON.parse(search.request().postData()!).limit, 1);
+  assert.equal(decode(C.FindRequest, requestBytes(search.request())).limit, 1);
   await records.getByText(revisedText, { exact: true }).waitFor();
   const probeCookie = () => fetch(origin + '/api/v1/whoami', { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(15000),
-    headers: { Cookie: cookie.name + '=' + cookie.value, 'X-Ontology-Version': '0.1.0', 'X-Ontology-Actor': 'fixture-human', Origin: origin } });
+    headers: { Accept: UEBA_MEDIA_TYPE, Cookie: cookie.name + '=' + cookie.value, 'X-Ontology-Version': '0.1.0', 'X-Ontology-Actor': 'fixture-human', Origin: origin } });
   const beforeLogout = await probeCookie(); assert.equal(beforeLogout.status, 200);
-  assert.equal(decode(C.Identity.jsonCodec(), parseJson(await beforeLogout.text())).actor.id, 'fixture-human');
+  assert.equal(decode(C.Identity, await apiBytes(beforeLogout)).actor.id, 'fixture-human');
   const logoutResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/logout');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   const logout = await logoutResponse; assert.equal(logout.status(), 200);
-  assert.equal(decode(C.Ack.jsonCodec(), parseJson(await logout.text())).ok, true);
+  assert.equal((await readReply(logout, C.Ack)).ok, true);
   const revoked = await probeCookie(); assert.equal(revoked.status, 401, 'logout must revoke the old server session, not merely clear browser state');
-  await revoked.arrayBuffer();
+  assert.equal(decode(C.Failure, await apiBytes(revoked)).code, 'unauthorized');
   const restoredResponse = page.waitForResponse(response => response.url() === origin + '/api/v1/whoami');
   await page.reload(); assert.equal((await restoredResponse).status(), 401);
   await page.getByRole('heading', { name: 'Connect your identity' }).waitFor();
   assert.deepEqual(pageErrors, []); assert.deepEqual(unexpectedResponses, []); assert.deepEqual([...requestOrigins], [origin]);
-  observations = { presentation: encode(C.Presentation.jsonCodec(), presentation), judgment: encode(C.Judgment.jsonCodec(), judgment),
-    request: encode(C.JudgmentRequest.jsonCodec(), request), chromium: browser.version(), node: process.version,
+  observations = { presentation: validation.project(C.Presentation, presentation), judgment: validation.project(C.Judgment, judgment),
+    request: validation.project(C.JudgmentRequest, request), chromium: browser.version(), node: process.version,
     browsePages, scenarios: ['small-limit-browse-and-search', 'real-cookie-login', 'pinned-review-after-drift', 'exact-history-preserves-draft', 'real-judgment-and-history', 'real-signout'],
     realBackendIntegration: true, humanStudy: false, semanticQuality: false };
   await context.close();

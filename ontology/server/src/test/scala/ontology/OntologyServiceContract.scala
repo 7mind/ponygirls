@@ -3,7 +3,6 @@ package ontology
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import io.circe.Json
-import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.{Base64, UUID}
@@ -42,19 +41,17 @@ abstract class OntologyServiceContract extends CurationRepositorySupport {
   private def command(scope: String, generation: Long): ApplyRequest = ApplyRequest(scope, UUID.randomUUID(), generation, List(
     Operation.Create("claim", TestAuthoring.applicability(TestApplicability.unresolved), ContentInput.Statement("Actual service contribution", Modality.Assertion), Nil)), None)
   private def call(f: Fixture): ServiceCall = ServiceCall.internal(f.principal, "controlled-service", UUID.randomUUID())
-  private def http(path: String, body: Json, bearer: Option[String]): Request[IO] = {
+  private def http(path: String, bearer: Option[String]): Request[IO] = {
     val headers = List(Header.Raw(CIString("Host"), "ontology.example"), Header.Raw(CIString("Origin"), origin),
-      Header.Raw(CIString("X-Ontology-Version"), "0.1.0"), Header.Raw(CIString("Content-Type"), "application/json")) ++ bearer.toList.map(value => Header.Raw(CIString("Authorization"), "Bearer " + value))
-    Request[IO](method = Method.POST, uri = Uri.unsafeFromString(path), headers = Headers(headers))
-      .withBodyStream(fs2.Stream.emits(body.noSpaces.getBytes(UTF_8)).covary[IO])
+      Header.Raw(CIString("X-Ontology-Version"), "0.1.0")) ++ bearer.toList.map(value => Header.Raw(CIString("Authorization"), "Bearer " + value))
+    Request[IO](uri = Uri.unsafeFromString(path), headers = Headers(headers))
   }
-  private def json(response: Response[IO]): IO[Json] = response.body.compile.to(Array).map(Wire.parse)
 
   test("query limit discovery requires Read and creates no graph state") { check { (repo, _, scope) => fixture(repo, scope).use { f => for {
-    result <- f.app(http("/api/v1/limits", Json.Null, Some(workerToken)).withMethod(Method.GET))
+    result <- f.app(TestHttp.accept(http("/api/v1/limits", Some(workerToken))))
     _ = assertEquals(result.status, Status.Ok)
-    value <- json(result)
-    _ = assertEquals(Wire.decode(QueryLimitsResult.codecJson, value), QueryLimitsResult(100))
+    value <- TestHttp.decode(result, QueryLimitsResult.codecUeba)
+    _ = assertEquals(value, QueryLimitsResult(100))
     denied <- f.service.limits(ServiceCall.internal(f.principal.copy(capabilities = Set(Capability.Mutate)), "limits-denied", UUID.randomUUID())).attempt
     _ = fault(denied, "forbidden")
     namespaces <- repo.scopes
@@ -64,14 +61,13 @@ abstract class OntologyServiceContract extends CurationRepositorySupport {
 
   test("actual REST and MCP command paths share primary accounting and exact replay") { check { (repo, _, scope) => fixture(repo, scope).use { f => for {
     r = command(scope, 0L)
-    first <- f.app(http("/api/v1/apply", Wire.encode(ApplyRequest.codecJson, r), Some(workerToken)))
+    first <- f.app(TestHttp.post(http("/api/v1/apply", Some(workerToken)), ApplyRequest.codecUeba, r))
     _ = assertEquals(first.status, Status.Ok)
-    body <- json(first)
-    result = Wire.decode(ApplyResult.codecJson, body)
+    result <- TestHttp.decode(first, ApplyResult.codecUeba)
     rpc = Json.obj("jsonrpc" -> Json.fromString("2.0"), "id" -> Json.fromInt(1), "method" -> Json.fromString("tools/call"),
       "params" -> Json.obj("name" -> Json.fromString("graph_apply"), "arguments" -> Wire.encode(ApplyRequest.codecJson, r)))
-    replay <- f.app(http("/mcp", rpc, Some(workerToken)).putHeaders(Header.Raw(CIString("Accept"), "application/json, text/event-stream")))
-    replayBody <- json(replay)
+    replay <- f.app(TestHttp.mcp(http("/mcp", Some(workerToken)), rpc))
+    replayBody <- replay.body.compile.to(Array).map(Wire.parse)
     repeated = Wire.decode(ApplyResult.codecJson, replayBody.hcursor.downField("result").downField("structuredContent").focus.get)
     _ = assertEquals(repeated, result.copy(replayed = true))
     graph <- repo.read(scope)
@@ -160,25 +156,23 @@ abstract class OntologyServiceContract extends CurationRepositorySupport {
       ContentInput.Question("Which alternative?", List("A", "B"), None, Escalation.Unresolved), Nil)))
     created <- f.service.apply(call(f), input)
     before <- repo.read(scope)
-    login <- f.app(http("/api/v1/login", Wire.encode(LoginRequest.codecJson, LoginRequest(humanToken)), None))
+    login <- f.app(TestHttp.post(http("/api/v1/login", None), LoginRequest.codecUeba, LoginRequest(humanToken)))
     _ = assertEquals(login.status, Status.Ok)
     cookie = login.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
     presentRequest = PresentRequest(scope, created.created.map(_.ref), before.generation)
-    bearer <- f.app(http("/api/v1/present", Wire.encode(PresentRequest.codecJson, presentRequest), Some(humanToken)))
+    bearer <- f.app(TestHttp.post(http("/api/v1/present", Some(humanToken)), PresentRequest.codecUeba, presentRequest))
     _ = assertEquals(bearer.status, Status.Forbidden)
-    presentationResponse <- f.app(http("/api/v1/present", Wire.encode(PresentRequest.codecJson, presentRequest), None)
+    presentationResponse <- f.app(TestHttp.post(http("/api/v1/present", None), PresentRequest.codecUeba, presentRequest)
       .putHeaders(Header.Raw(CIString("Cookie"), cookie), Header.Raw(CIString("X-Ontology-Actor"), human.id)))
     _ = assertEquals(presentationResponse.status, Status.Ok)
-    presentationBody <- json(presentationResponse)
-    presentation = Wire.decode(Presentation.codecJson, presentationBody)
+    presentation <- TestHttp.decode(presentationResponse, Presentation.codecUeba)
     prepared <- repo.read(scope)
     _ = assertEquals(prepared, before)
     judgmentRequest = JudgmentRequest(scope, UUID.randomUUID(), presentation.id, ReviewAction.Review(JudgmentKind.Accept), "Controlled account action")
-    judgmentResponse <- f.app(http("/api/v1/judge", Wire.encode(JudgmentRequest.codecJson, judgmentRequest), None)
+    judgmentResponse <- f.app(TestHttp.post(http("/api/v1/judge", None), JudgmentRequest.codecUeba, judgmentRequest)
       .putHeaders(Header.Raw(CIString("Cookie"), cookie), Header.Raw(CIString("X-Ontology-Actor"), human.id)))
     _ = assertEquals(judgmentResponse.status, Status.Ok)
-    judgmentBody <- json(judgmentResponse)
-    judgment = Wire.decode(Judgment.codecJson, judgmentBody)
+    judgment <- TestHttp.decode(judgmentResponse, Judgment.codecUeba)
     stored <- f.service.judgments(call(f), ScopeRequest(scope))
     _ = assertEquals(stored.items, List(judgment))
     graph <- repo.read(scope)
@@ -190,15 +184,13 @@ abstract class OntologyServiceContract extends CurationRepositorySupport {
 
   test("actual capsule and delivery routes preserve a graph-free G0 ledger") { check { (repo, _, scope) => fixture(repo, scope).use { f => for {
     input = CapsuleRequest(scope, UUID.randomUUID(), "work", None, 0L, None)
-    response <- f.app(http("/api/v1/capsule", Wire.encode(CapsuleRequest.codecJson, input), Some(workerToken)))
+    response <- f.app(TestHttp.post(http("/api/v1/capsule", Some(workerToken)), CapsuleRequest.codecUeba, input))
     _ = assertEquals(response.status, Status.Ok)
-    body <- json(response)
-    capsule = Wire.decode(Capsule.codecJson, body)
+    capsule <- TestHttp.decode(response, Capsule.codecUeba)
     report = DeliveryRequest(scope, UUID.randomUUID(), capsule.id, capsule.payloadDigest, "work", None, DeliveryBoundary.ClientContext, None, None)
-    delivered <- f.app(http("/api/v1/delivery", Wire.encode(DeliveryRequest.codecJson, report), Some(workerToken)))
+    delivered <- f.app(TestHttp.post(http("/api/v1/delivery", Some(workerToken)), DeliveryRequest.codecUeba, report))
     _ = assertEquals(delivered.status, Status.Ok)
-    deliveryBody <- json(delivered)
-    receipt = Wire.decode(DeliveryReceipt.codecJson, deliveryBody)
+    receipt <- TestHttp.decode(delivered, DeliveryReceipt.codecUeba)
     _ = assertEquals(receipt.owner, worker)
     _ = assertEquals(receipt.cutComparison, DeliveryCutComparison.SameGraphAndCoverage)
     graph <- repo.read(scope)
