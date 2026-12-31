@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire, management } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -21,20 +22,19 @@ const check = async (name, run) => {
     const urls = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("request", (request) => urls.push(request.url()));
+    await installWire(page);
     await page.addInitScript(() => {
       const original = window.fetch.bind(window);
       window.__ux = { listInFlight: 0, listPeak: 0, readCommands: [], holdSearch: false, releaseSearch: null, failList: false, holdList: false, holdListReset: false, releaseListReset: null, holdCapabilities: false, releaseCapabilities: null, holdRotate: false, failLogout: false, failSession: location.hash === "#/ux-session-fail", releaseList: null, releaseRotate: null };
-      window.fetch = (url, options) => {
+      window.fetch = async (url, options) => {
         const state = window.__ux;
-        const value = String(url);
-        let envelope;try { envelope=JSON.parse(options?.body || "null"); } catch (_) { envelope=null; }
-        const command=new URL(value,location.href).pathname==="/api/current" ? envelope?.command : null;
+        const { command, unavailable } = await window.__manureCurrent(url, options);
         if (state.failSession && command?.Whoami) return Promise.reject(new Error("test-offline"));
         if (state.failLogout && command?.Logout) return Promise.reject(new Error("test-offline"));
         if (command?.ListArtifacts) state.readCommands.push({ mode: "catalogue", query: command.ListArtifacts.query.query });
         if (command?.Search) state.readCommands.push({ mode: command.Search.query.mode, query: command.Search.query.query });
         const listPage=command?.ListArtifacts?.query.cursor != null;
-        if (listPage && state.failList) { state.failList=false; return Promise.resolve(new Response(JSON.stringify({requestId:envelope.requestId,result:{Error:{failure:{code:"Unavailable",message:"controlled fixture",retryAfterSeconds:1}}}}),{status:503,headers:{"Content-Type":"application/json"}})); }
+        if (listPage && state.failList) { state.failList=false; return unavailable(); }
         if (command?.ListArtifacts || command?.Search) {
           state.listInFlight++;
           state.listPeak=Math.max(state.listPeak,state.listInFlight);
@@ -271,7 +271,7 @@ await check("expired artifacts remain deletable from the catalogue", async (page
   await page.getByRole("menuitem", { name: "Delete…" }).click();
   await page.getByRole("dialog", { name: "Delete artifact?" }).getByRole("button", { name: "Delete artifact" }).click();
   await count(page, 0);
-  assert.equal((await page.request.post(input.base+"/api/current",{data:{requestId:crypto.randomUUID(),apiVersion:"1.0.0",command:{GetArtifact:{artifactId:input.expiredId}}}})).status(),404);
+  assert.equal((await management(page, input.base, { GetArtifact: { artifactId: input.expiredId } })).status,404);
 });
 
 await check("Back from details after a cancelled append keeps the rows and loads on", async (page) => {

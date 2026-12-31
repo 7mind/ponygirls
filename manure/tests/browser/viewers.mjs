@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { management as postCurrent } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -231,12 +231,9 @@ const markdownRendered = async (page) => {
   assert.equal(await page.locator('main *').evaluateAll((nodes) => nodes.some((node) => [...node.attributes].some((attribute) => /^on/i.test(attribute.name)))), false);
 };
 const management = async (page, command) => {
-  const response = await page.request.post(input.base + "/api/current", {
-    headers: { Authorization: "Bearer " + input.token, Origin: input.base },
-    data: { requestId: randomUUID(), apiVersion: "1.0.0", command },
-  });
-  assert.equal(response.status(), 200);
-  return response.json();
+  const { status, body } = await postCurrent(page, input.base, command, { Authorization: "Bearer " + input.token });
+  assert.equal(status, 200);
+  return body;
 };
 
 await check("markdown renders headings, GFM and both fenced diagrams without executing uploaded content", async (page) => {

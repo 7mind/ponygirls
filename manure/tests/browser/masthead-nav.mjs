@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { posted } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -302,7 +303,7 @@ if (PATH_MODE) {
 
 // The chip of unknown isolation is not the chip of path-mode hosting: whatever the hosting, it and the pill keep their labels.
 await check(`at ${PHONE.width} px the chip of unknown isolation, after a failed read of the capabilities, shows its label, and the connection pill its own`, PHONE, async (page) => {
-  await page.route("**/api/current", (route) => Object.hasOwn(route.request().postDataJSON().command, "GetCapabilities") ? route.abort() : route.continue());
+  await page.route("**/api/current", (route) => Object.hasOwn(posted(route.request()).command, "GetCapabilities") ? route.abort() : route.continue());
   await signIn(page, LAST);
   await frames(page);
   const end = await page.evaluate(mastheadEnd);
