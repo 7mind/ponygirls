@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { CONNECTION } from "../../web/dashboard/common.js";
+import { ServerEnvelope } from "../../web/dashboard/current/manure/api/index.js";
+import { decode, posted, unavailable, UEBA_MEDIA_TYPE } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -20,7 +22,7 @@ const WIDE = { width: 1440, height: 900 }, NARROW = { width: 390, height: 844 };
 const pill = (page, name) => page.getByRole("button", { name: "Connection: " + name, exact: true });
 const refresh = (page) => page.getByRole("button", { name: "Refresh", exact: true });
 const announcements = (page) => page.evaluate(() => window.__announced);
-const commandOf = (body) => { try { return Object.keys(JSON.parse(body).command)[0]; } catch (_) { return null; } };
+const commandOf = request => Object.keys(posted(request)?.command ?? {})[0] ?? null;
 
 async function submitLogin(page) {
   await page.locator("[data-account-login] input[name=login]").fill(input.login);
@@ -45,7 +47,7 @@ async function freeze(page) {
 // everything the page sent so far: once it is logged, earlier requests are in the log too.
 const flush = (page) => Promise.all([page.waitForRequest((request) => new URL(request.url()).pathname === SENTINEL_PATH),
   page.evaluate((target) => new Promise((resolve) => { const image = new Image(); image.onload = image.onerror = resolve; image.src = target + "?" + Math.random(); }), SENTINEL_PATH)]);
-const isHeartbeat = (request) => request.method() === "POST" && commandOf(request.postData()) === HEARTBEAT_COMMAND;
+const isHeartbeat = (request) => request.method() === "POST" && commandOf(request) === HEARTBEAT_COMMAND;
 // Resolves with the next heartbeat the page sends; start it before the action that causes it.
 const nextHeartbeat = (page) => page.waitForRequest(isHeartbeat);
 const heartbeats = (log, from) => log.slice(from).filter((entry) => entry.command === HEARTBEAT_COMMAND);
@@ -59,7 +61,7 @@ const check = async (name, run, viewport = WIDE) => {
     page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
     page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
     page.on("request", (request) => {
-      const entry = { path: new URL(request.url()).pathname, method: request.method(), command: request.method() === "POST" ? commandOf(request.postData()) : null };
+      const entry = { path: new URL(request.url()).pathname, method: request.method(), command: commandOf(request) };
       log.push(entry);
       if (entry.command === HEARTBEAT_COMMAND) headers.push(request.allHeaders().then((all) => ({ ...entry, cookie: all.cookie })));
     });
@@ -95,7 +97,8 @@ await check("the pill is Live once the server has answered, also on the sign-in 
   const [answer] = await Promise.all([page.waitForResponse((response) => isHeartbeat(response.request())), details.getByRole("button", { name: "Check now", exact: true }).click()]);
   assert.equal(heartbeats(log, before).length, 1, "Check now sends one heartbeat");
   assert.equal(answer.status(), 200);
-  assert.equal(typeof (await answer.json()).result.Version.versions.current, "string", "the server answers a heartbeat with its version");
+  assert.equal(answer.headers()["content-type"], UEBA_MEDIA_TYPE);
+  assert.equal(typeof decode(ServerEnvelope, await answer.body()).result.Version.versions.current, "string", "the server answers a heartbeat with its version");
   await page.keyboard.press("Escape");
   await details.waitFor({ state: "hidden" });
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Connection: Live", "Escape returns focus to the pill");
@@ -107,7 +110,7 @@ await check("a failing request turns the pill Offline at once, also one that fai
     const original = window.fetch.bind(window);
     window.__bodyFault = false;
     window.fetch = (url, options) => original(url, options).then((response) => !window.__bodyFault || !String(url).endsWith("/api/current") ? response
-      : new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"requestId":')); controller.error(new TypeError("network error")); } }),
+      : new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array([0])); controller.error(new TypeError("network error")); } }),
         { status: 200, headers: response.headers }));
   });
   await page.goto(input.base + "/", { waitUntil: "domcontentloaded" });
@@ -120,16 +123,15 @@ await check("a failing request turns the pill Offline at once, also one that fai
       .observe(document.querySelector("#connection-announcement"), { childList: true, characterData: true, subtree: true });
   });
   const failWith = (respond) => page.route("**/api/current", respond);
-  const echo = (route) => JSON.parse(route.request().postData()).requestId;
   // The application answered 503 in its own envelope: the server is reachable.
-  await failWith((route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ requestId: echo(route), result: { Error: { failure: { code: "Unavailable", message: "controlled", retryAfterSeconds: 1 } } } }) }));
+  await failWith((route) => route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: unavailable(posted(route.request()).requestId) }));
   await refresh(page).click();
   await page.getByText("The request failed (unavailable)").waitFor();
   assert.equal(await pill(page, "Live").count(), 1, "an application error is an answer");
   await page.unroute("**/api/current");
   // A gateway's error page is not, whatever its body: JSON included, the envelope-shaped answer of another request too.
   const gateways = [[503, "application/json", () => '{"error":"upstream unavailable"}'], [504, "application/json", () => '{"message":"gateway timeout"}'],
-    [503, "application/json", () => JSON.stringify({ requestId: "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d", result: { Error: { failure: { code: "Unavailable", message: "x", retryAfterSeconds: 1 } } } })],
+    [503, UEBA_MEDIA_TYPE, () => unavailable("9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d")],
     [502, "text/html", () => "<h1>Bad Gateway</h1>"]];
   for (const [status, contentType, body] of gateways) {
     await failWith((route) => route.fulfill({ status, contentType, body: body() }));

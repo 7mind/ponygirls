@@ -141,7 +141,7 @@ def issue_account_tokens(fix, person: Person, names: list[str], revoke: list[str
         result = fix.http.request("POST", fix.api_base + "/api/account/v1/tokens", body={"name": name, "scopes": ["api"] if "api" in scopes else scopes[:1]},
                                   headers={**origin, "X-Account-Actor": actor})
         if result.status != 200:
-            raise RuntimeError(f"token mint failed: HTTP {result.status} {result.body[:200]!r}")
+            raise RuntimeError(f"token mint failed: HTTP {result.status}")
         issued[name] = result.json()["token"]["id"]
     for name in revoke:
         result = fix.http.request("POST", fix.api_base + f"/api/account/v1/tokens/{urllib.parse.quote(issued[name])}/revoke", body={},

@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { installWire } from './wire.mjs';
 let raw='';for await(const chunk of process.stdin) raw+=chunk;
 const input=JSON.parse(raw);
 const require=createRequire(path.join(input.core,'package.json'));
@@ -12,12 +13,12 @@ const context=await browser.newContext();
 const page=await context.newPage();
 const failures=[];page.on('pageerror',error=>failures.push(error.message));
 const requests=[];
+await installWire(page);
 await page.addInitScript(() => {
   const original=window.fetch.bind(window);
   window.__retrieval={commands:[],hold:false,release:null};
-  window.fetch=(url,options)=>{
-    let envelope=null;try{envelope=JSON.parse(options?.body||'null');}catch(_error){}
-    const command=envelope?.command;
+  window.fetch=async (url,options)=>{
+    const {command}=await window.__manureCurrent(url,options);
     if(command?.Search)window.__retrieval.commands.push(command.Search.query);
     if(command?.ListArtifacts)window.__retrieval.commands.push({mode:'Catalogue'});
     const result=original(url,options);

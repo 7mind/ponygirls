@@ -169,7 +169,7 @@ def upload(fix, token: str, *, name: str, kind: str, visibility: str, files: dic
                                     cp.Visibility(visibility.capitalize()), expires_in_s, entries, list(tags), hostname, project_path)
     res = http.current(fix.api_base, command, headers=auth)
     if res.status != 200:
-        raise RuntimeError(f"init {name!r} failed: HTTP {res.status} {res.body[:200]!r}")
+        raise RuntimeError(f"init {name!r} failed: HTTP {res.status}")
     init = res.json()
     artifact_id, chunk_bytes = init["artifact_id"], init["chunk_bytes"]
     if not finish:
@@ -185,10 +185,10 @@ def upload(fix, token: str, *, name: str, kind: str, visibility: str, files: dic
                                content_type="application/octet-stream",
                                headers={**auth, "X-Chunk-Sha256": hashlib.sha256(chunk).hexdigest()})
             if put.status != 200:
-                raise RuntimeError(f"chunk {name!r}:{path} failed: HTTP {put.status} {put.body[:200]!r}")
+                raise RuntimeError(f"chunk {name!r}:{path} failed: HTTP {put.status}")
     pub = http.current(fix.api_base, cp.Command_FinishUpload(artifact_id), headers=auth)
     if pub.status != 200:
-        raise RuntimeError(f"finish {name!r} failed: HTTP {pub.status} {pub.body[:200]!r}")
+        raise RuntimeError(f"finish {name!r} failed: HTTP {pub.status}")
     return init
 
 
