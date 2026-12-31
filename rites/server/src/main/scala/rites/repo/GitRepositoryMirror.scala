@@ -162,15 +162,15 @@ final class GitRepositoryMirror private[repo] (mirrorRoot: Path, temporaryRoot: 
       result <- GitCommit.build(git, dir, base, changes, meta)
     } yield {
       admit(dir, result)
-      new BuiltCommit(result, base)
+      new BuiltCommit(repository, result, base)
     }
   }
 
   def push(remote: Remote, commit: BuiltCommit, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = in(remote.repository) { dir =>
     val target = ref(branch.branch)
     for {
+      _ <- commit.checkRepository(remote.repository)
       _ <- known(dir, commit.id)
-      _ <- known(dir, commit.parent)
       // A thin pack may try to delta a modified file against the absent parent blob.
       out <- git.contact(remote, Push, dir, List("push", "--no-thin", "--porcelain", s"--force-with-lease=$target:${commit.parent.value}", "--",
         remote.url, s"${commit.id.value}:$target"))

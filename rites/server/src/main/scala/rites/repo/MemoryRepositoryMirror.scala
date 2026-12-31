@@ -119,13 +119,13 @@ final class MemoryRepositoryMirror extends RepositoryMirror[CheckedIO] {
       val snapshot = Snapshot(Some(base), tree)
       val id = idOf(snapshot, meta)
       available.update((repository, id), snapshot)
-      new BuiltCommit(id, base)
+      new BuiltCommit(repository, id, base)
     }
   }
   def push(remote: Remote, commit: BuiltCommit, branch: ProposalBranch): CheckedIO[MirrorFailure, Pushed] = IO {
     for {
+      _ <- commit.checkRepository(remote.repository)
       snapshot <- lookup(remote.repository, commit.id)
-      _ <- lookup(remote.repository, commit.parent)
     } yield at(remote.url) { origin =>
       if (!origin.branches.get(branch.branch).contains(commit.parent)) Pushed.Stale
       else {
