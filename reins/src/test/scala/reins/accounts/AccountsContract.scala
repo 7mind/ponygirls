@@ -20,7 +20,7 @@ import zio.{Task, ZIO}
 
 private object Fixtures {
   val demo = AccountsConfig("http://127.0.0.1:8123", Vector.empty,
-    DynamicAccounts(true, "", Signup(true, true, 11), Enrollment(true, 400), "Contract", Vector("excluded")), "", "", "")
+    DynamicAccounts(true, "", Signup(true, true, 20), Enrollment(true, 400), "Contract", Vector("excluded")), "", "", "")
 
   def fromCats[A](body: IO[A]): Task[A] = ZIO.async { done =>
     body.unsafeRunAsync(result => done(ZIO.fromEither(result)))
@@ -86,6 +86,12 @@ private object Fixtures {
     def login: IO[Session] = signedIn(post("/login", credentials))
     /** The id of the account that the session is of. */
     def id(session: Session): IO[String] = json(get("", session.cookie), Status.Ok).map(_.hcursor.downField("user").get[String]("id").toOption.get)
+    /** The users list as `admin` is shown it: of each account, by its id, the status, the declared user that superseded
+      * it, and whether its deletion is offered. */
+    def listed(admin: Session): IO[Map[String, (Option[String], Option[String], Option[Boolean])]] =
+      json(get("/admin/users", admin.cookie), Status.Ok).map(_.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user =>
+        user.get[String]("id").toOption.get -> (user.get[String]("status").toOption, user.downField("superseded").get[String]("by").toOption,
+          user.get[Boolean]("deletable").toOption)).toMap)
     def issued(session: Session): IO[(String, String)] = json(post("/tokens", issue, session.cookie, session.binding), Status.Ok).map { body =>
       body.hcursor.downField("token").get[String]("id").toOption.get -> body.hcursor.get[String]("secret").toOption.get
     }
@@ -321,23 +327,6 @@ abstract class AccountsContract extends Spec2[zio.IO] {
         _ <- c.admitted(c.browser(session), Use.Browser)
       } yield ())
     }
-
-    "write an administrator's deletion of an account that nobody signed in to with the account and the administrator" in { (scene: SignIn.Scene) =>
-      val c = new Client(scene.running.accounts)
-      val applicant = "glen"
-      fromCats(for {
-        applied <- new SignIn.Visit(c).arrive(applicant)
-        _ <- IO(assert(applied.word == "pending"))
-        admin <- c.login
-        actor <- c.id(admin)
-        _ <- c.reply(c.post(s"/admin/users/$applicant/approve", empty, admin.cookie, admin.binding), Status.Ok)
-        _ <- c.reply(c.post(s"/admin/users/$applicant/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
-        _ <- c.reply(c.post(s"/admin/users/$applicant/delete", empty, admin.cookie, admin.binding), Status.Ok)
-        written <- scene.running.events
-        _ <- IO(assert(written.flatMap(fields).map(_.removed("clientAddress")) == Vector(Map("event" -> AccountEventKind.Deleted.text, "actor" -> actor,
-          "target" -> applicant))))
-      } yield ())
-    }
   }
 
   "A start on the rows that an earlier one left" should {
@@ -368,22 +357,20 @@ abstract class AccountsContract extends Spec2[zio.IO] {
             _ <- c.denied(c.bridge(token), Use.Bridge, Status.Unauthorized)
             _ <- c.reply(c.get("", session.cookie), Status.Unauthorized)
             written <- service.events
-            _ <- IO(assert(written.size == 3 && written.flatMap(fields).toSet == Set(ended(applicant, "deleted"), ended(approved, "deleted"),
+            _ <- IO(assert(written.size == 3 && written.flatMap(fields).toSet == Set(ended(applicant, "deleted"), ended(approved, "disabled"),
               ended(used, "disabled")), s"written at the start: $written"))
             admin <- c.login
-            listed <- c.json(c.get("/admin/users", admin.cookie), Status.Ok)
-            users = listed.hcursor.downField("users").values.toVector.flatten.map(user => user.hcursor.get[String]("id").toOption.get -> user.hcursor).toMap
-            _ <- IO {
-              assert(!users.contains(applicant) && !users.contains(approved))
-              assert(users(used).get[String]("status").contains("disabled") && users(used).downField("superseded").get[String]("by").contains(ground.admin))
-            }
+            users <- c.listed(admin)
+            _ <- IO(assert(!users.contains(applicant) && Vector(approved, used).map(users.get) == Vector.fill(2)(Some((Some("disabled"),
+              Some(ground.admin), Some(false)))), s"listed after the start: $users"))
           } yield ()
         }
       } yield ())
     }
 
-    "disable and never delete an account that somebody signed in to, although it holds nothing, and give its id to no other account" in { (ground: SignIn.Ground) =>
+    "disable and never delete an account that holds nothing, whether somebody signed in to it or not, and give its id to no other account" in { (ground: SignIn.Ground) =>
       val (person, another) = ("saul", "saul-again")
+      val (approved, anotherApproved) = ("gary", "gary-again")
       fromCats(for {
         first <- ground.started().use { service =>
           val c = new Client(service.accounts)
@@ -393,25 +380,61 @@ abstract class AccountsContract extends Spec2[zio.IO] {
             id <- c.id(session)
             owner <- c.admitted(c.browser(session), Use.Browser).map(_.actor)
             _ <- c.reply(c.post("/logout", empty, session.cookie, session.binding), Status.Ok)
+            waiting <- visit.arrive(approved)
+            _ <- IO(assert(waiting.word == "pending"))
+            admin <- c.login
+            _ <- c.reply(c.post(s"/admin/users/$approved/approve", empty, admin.cookie, admin.binding), Status.Ok)
           } yield id -> owner
         }
         (id, owner) = first
-        _ <- ground.started(person).use { service =>
+        _ <- ground.started(person, approved).use { service =>
           val c = new Client(service.accounts)
           val visit = new SignIn.Visit(c)
           for {
             written <- service.events
-            _ <- IO(assert(written.flatMap(fields).map(line => line.get("target") -> line.get("outcome")) == Vector(Some(id) -> Some("disabled"))))
+            _ <- IO(assert(written.size == 2 && written.flatMap(fields).map(line => line.get("target") -> line.get("outcome")).toSet ==
+              Set(id, approved).map(account => Option(account) -> Option("disabled")), s"written at the start: $written"))
             admin <- c.login
-            listed <- c.json(c.get("/admin/users", admin.cookie), Status.Ok)
-            kept = listed.hcursor.downField("users").values.toVector.flatten.map(_.hcursor).filter(_.get[String]("id").contains(id))
-            _ <- IO(assert(kept.map(user => (user.get[String]("status").toOption, user.downField("superseded").get[String]("by").toOption,
-              user.get[Boolean]("deletable").toOption)) == Vector((Some("disabled"), Some(ground.admin), Some(false)))))
-            _ <- c.reply(c.post(s"/admin/users/$id/delete", empty, admin.cookie, admin.binding), Status.Forbidden)
+            users <- c.listed(admin)
+            _ <- IO(assert(Vector(id, approved).map(users.get) == Vector.fill(2)(Some((Some("disabled"), Some(ground.admin), Some(false)))),
+              s"listed after the start: $users"))
+            before <- service.events
+            _ <- Vector(id, approved).traverse_(account => c.reply(c.post(s"/admin/users/$account/delete", empty, admin.cookie, admin.binding), Status.Forbidden))
+            refused <- service.events
+            _ <- IO(assert(refused == before, s"written at a refused deletion: ${refused.drop(before.size)}"))
             next <- visit.arrive(another).flatMap(visit.session)
             nextId <- c.id(next)
             nextOwner <- c.admitted(c.browser(next), Use.Browser).map(_.actor)
-            _ <- IO(assert(nextId != id && nextOwner != owner, s"the next account: $nextId, after $id"))
+            nextApproved <- visit.arrive(anotherApproved).flatMap(visit.session).flatMap(c.id)
+            _ <- IO(assert(nextId != id && nextOwner != owner && nextApproved != approved, s"the next accounts: $nextId after $id, $nextApproved after $approved"))
+          } yield ()
+        }
+      } yield ())
+    }
+
+    "refuse an administrator's deletion of an account that was disabled before it, although nobody signed in to it, and write nothing" in { (ground: SignIn.Ground) =>
+      val applicant = "glen"
+      fromCats(for {
+        _ <- ground.started().use { service =>
+          val c = new Client(service.accounts)
+          for {
+            applied <- new SignIn.Visit(c).arrive(applicant)
+            _ <- IO(assert(applied.word == "pending"))
+            admin <- c.login
+            _ <- c.reply(c.post(s"/admin/users/$applicant/approve", empty, admin.cookie, admin.binding), Status.Ok)
+            _ <- c.reply(c.post(s"/admin/users/$applicant/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
+          } yield ()
+        }
+        _ <- ground.started().use { service =>
+          val c = new Client(service.accounts)
+          for {
+            admin <- c.login
+            users <- c.listed(admin)
+            _ <- IO(assert(users.get(applicant).contains((Some("disabled"), None, Some(false))), s"listed after the start: $users"))
+            before <- service.events
+            _ <- c.reply(c.post(s"/admin/users/$applicant/delete", empty, admin.cookie, admin.binding), Status.Forbidden)
+            refused <- service.events
+            _ <- IO(assert(refused == before, s"written at a refused deletion: ${refused.drop(before.size)}"))
           } yield ()
         }
       } yield ())

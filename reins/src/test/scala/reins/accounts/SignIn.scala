@@ -22,14 +22,15 @@ private object SignIn {
     s"""{ id = $id, scope = "people.example.org", subject = "subject-of-$id", login = $login, asserted { team = [$team] } }"""
   private def person(id: String, team: String): String = person(id, team, id)
   /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. Of the people that one case
-    * alone signs in, `seth` and `saul` are admitted, as is `saul-again`, another person who reports the login `saul`;
-    * `gwen`, `greg`, `gina` and `glen` are for review. */
+    * alone signs in, `seth` and `saul` are admitted, as are `saul-again` and `gary-again`, other persons who report
+    * the logins `saul` and `gary`; `gwen`, `greg`, `gina`, `glen` and `gary` are for review. */
   val Block: String = s"""
     otherwise = deny
     providers = [{ name = people, kind = dummy, enabled = true, label = "People", settings { people = [
       ${person("stan", "staff")}, ${person("gail", "guests")}, ${person("ruth", "staff")}, ${person("dana", "nobody")},
       ${person("seth", "staff")}, ${person("saul", "staff")}, ${person("saul-again", "staff", "saul")},
-      ${person("gwen", "guests")}, ${person("greg", "guests")}, ${person("gina", "guests")}, ${person("glen", "guests")} ] } }]
+      ${person("gwen", "guests")}, ${person("greg", "guests")}, ${person("gina", "guests")}, ${person("glen", "guests")},
+      ${person("gary", "guests")}, ${person("gary-again", "staff", "gary")} ] } }]
     rules = [
       { name = staff, provider = people, asserted { team = staff }, outcome = admit }
       { name = guests, provider = people, asserted { team = [guests] }, outcome = review }
