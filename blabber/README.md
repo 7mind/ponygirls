@@ -2005,7 +2005,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   it, read in the account unit that asks),
   with `BearerSecretPasswords.Refused`, the installation `DeclaredIds.installation(storage.declared)` (the rule
   `DeclaredIds.check` in the storage's installing unit), the indexing key
-  `IndexingService.Blabber` and `AccountLifecycle.Observed`. The shared tables are created by their own initialisers in
+  `IndexingService.Blabber`, `AccountLifecycle.Observed` and, as the sink of the account events that no reply carries,
+  the writer of the plane's security events ("One account for a person whose identity configuration assigns" below).
+  The shared tables are created by their own initialisers in
   `migrate`, after Blabber's ledger, by the database's role without superuser rights.
 - **Callers** of every route under `/api/v1/` through `ServiceCallers` with `RequestAmbiguity.OneHostAnyCookie` and
   `CallerReads.WithAdministrator` (the port `http.Callers`; `auth.AccountCallers`). Per route (`http.Admission`):
@@ -2125,6 +2127,31 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   every request that needs a credential is `unavailable` (503) until the file is repaired (`health` and `versions`
   reach no account and answer as always); the log has one line when the outcome changes. Every
   caller is judged against the published configuration.
+- **One account for a person whose identity configuration assigns** (the shared module's README, "The accounts that
+  nobody can sign in to", has the rules). An identity under `identities` of a declared user signs in that user and
+  nothing else. What it signed in to before, an application or an account, and an account without credentials of its
+  own that no identity reaches, are ended by the installation of a configuration with imperative accounts on, in
+  units of work after the installing one: at a start before the listener is bound, and before a reload is published
+  when its `accounts.enabled` or the identities it assigns are not those last reconciled. An application is deleted,
+  and so is an account of an assigned identity that holds nothing; any other is disabled, loses the administrator
+  role, its sessions and its tokens, and stays as a disabled row under its name. Whether an account that was signed
+  in to holds nothing is also asked of the storage's retained names (`BlabberStorage.accounts`): one that a room, a
+  participant, a message or a recipient names is never deleted. The live sockets of an account so ended close with
+  4401 ("What the hub is told").
+
+  Each such account is one line of the log, written as every security event of the plane is and by the same writer
+  (`AccountPlanes.audit`, which the service cannot be built without): a JSON object with `event`
+  (`account.sso.superseded`), `target`, `outcome` (`deleted`, `disabled` or `admin-revoked`), `clientAddress`
+  (`installation`) and, for an account that an assigned identity signed in to, `provider` and `declared`, the id of
+  the declared user. `serve` writes it to standard output after `blabber: `, as every line of the accounts:
+
+  ```
+  blabber: {"event":"account.sso.superseded","target":"alice-2","outcome":"disabled","clientAddress":"installation","provider":"corp","declared":"alice"}
+  ```
+
+  From the installation of such a reload until its publication a request of the imperative paths, and a provider
+  sign-in, is `unavailable`. The users list, the sign-in of an assigned identity and an approval end such an account
+  too; the line then has the client's address.
 - **A declared id names one principal** (design 4.3): installing a configuration is refused, with a named error and
   nothing written, when it declares an id that `declared_ids` records as removed, or an id new to the table that owns
   chat data, unless `auth.reinstatedIds` lists it (logged when it takes effect). An id that leaves the configuration is
@@ -2135,7 +2162,8 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
 - **What the hub is told** (`AccountLifecycle.Observed`, after the commit, by credential and account id): a session a
   sign-out deleted or a sign-in, sign-up, redemption or recovery replaced, and a revoked issued token
   (`credentialEnded`): `LiveHub.endSession` closes that session's sockets with 4401; an account whose rights changed
-  (sessions or tokens revoked in bulk, disabled, enabled, activated, its password or role changed, its declared entry,
+  (sessions or tokens revoked in bulk, disabled, enabled, activated, ended by an installation as an account that
+  nobody can sign in to, its password or role changed, its declared entry,
   administrator flag or configured tokens changed or removed by a reload, the master switch) (`accountChanged`):
   `LiveHub.accountChanged` makes its sockets check their standing now, so a disabled account's close with 4401 and a
   demoted administrator's send `rooms` and no hint of a room it no longer reads. A configured token holds no socket (the
@@ -2400,7 +2428,10 @@ no message at the wake or the deadline), callers that stood at the route's last 
 transaction, which writes nothing (an issued token revoked, a session signed out, a configured token removed and an
 administrator demoted right before that transaction starts, a barrier of the store),
 live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
-account, a demotion and a promotion, reloads that remove a user and that fail, and the account plane.
+account, a demotion and a promotion, reloads that remove a user and that fail, the account plane, and the accounts
+that an installation ends once configuration assigns their provider identity to a declared user (a start on a storage
+that holds an application, an approved account nobody signed in to and an account in use, with the lines of its log;
+a reload, which has ended the account before it publishes; the account's live sockets).
 `PostgresAccountRacesSuite` the caller's standing in the transaction that uses it (an administrator demoted or signed
 out while its archive waits for the room's lock, held by another transaction; during search's embedding wait and
 between the query vector and the page's transaction), behind barriers of the store and the scripted endpoint;
