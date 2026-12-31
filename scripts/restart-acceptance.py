@@ -6,6 +6,7 @@ starts is stopped by PID on exit and the root is removed."""
 import ast, base64, contextlib, datetime, hashlib, http.client, http.server, json, os, pwd, random, re, secrets, select, shutil, signal, socket, subprocess, sys
 import io, tempfile, threading, time, traceback, uuid
 from pathlib import Path
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 REPO = Path(__file__).resolve().parents[1]
 SERVICES = ('chronicle', 'haystack', 'manure')
@@ -151,6 +152,7 @@ HAYSTACK_DOCUMENT = json.dumps(dict(title='restart probe', description='syntheti
                                     **{'human-attention': 'cleared'}, links=[], tags=[]))
 NIL = str(uuid.UUID(int=0))
 UPLOAD_LIMITS = {'maxPartBytes', 'maxLargePartBytes', 'maxRecordBytes', 'maxRawBytes', 'maxMessages'}
+PROBE_REPLY_BYTES = 1024 * 1024  # Small synthetic items, receipts and status/list pages, never file contents.
 
 
 def note(message):
@@ -686,24 +688,37 @@ class Trio(dict):
 
 # ---------------------------------------------------------------- clients
 
+def ueba_body(response):
+    """Even a 503 must be a service answer, not a proxy or a legacy client/server exchange."""
+    if response.getheader('Content-Type', '').strip().lower() != MEDIA_TYPE:
+        return None
+    body = response.read(PROBE_REPLY_BYTES + 1)
+    return None if len(body) > PROBE_REPLY_BYTES or response.length else body
+
+
 def call(port, method, path, body=None, headers=(), timeout=30):
-    """(status or exception class name, body bytes, seconds) of one request on a new connection."""
-    started = now()
+    """(status or exception class name, body bytes or None, headers) on a new connection. Only MCP speaks JSON."""
+    mcp = path == '/mcp'
+    fields = {'Connection': 'close', 'Accept': 'application/json, text/event-stream' if mcp else MEDIA_TYPE, **dict(headers)}
+    if body is not None:
+        fields['Content-Type'] = 'application/json' if mcp else MEDIA_TYPE
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
-        payload = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
-        connection.request(method, path, body=payload, headers={'Connection': 'close', **({'Content-Type': 'application/json'} if payload else {}), **dict(headers)})
-        response = connection.getresponse()
-        return response.status, response.read(), now() - started
+        connection.request(method, path, body=body, headers=fields)
+        with connection.getresponse() as response:
+            return response.status, response.read() if mcp else ueba_body(response), response.getheaders()
     except (OSError, http.client.HTTPException) as error:
-        return type(error).__name__, b'', now() - started
+        return type(error).__name__, None, []
     finally:
         connection.close()
 
 
-def decoded(body):
+def decoded(body, decoder, *args):
+    """A refused payload is a malformed answer; losing the codec process is a harness failure."""
+    if body is None:
+        return None
     try:
-        return json.loads(body)
+        return decoder(*args, body)
     except (ValueError, TypeError):
         return None
 
@@ -747,47 +762,59 @@ def uuid7():
 
 
 class WebSocket:
-    """A minimal WebSocket client: masked text frames out; text, close and ping frames in. A refused upgrade keeps its
-    status and body."""
-    def __init__(self, port, path, headers, timeout):
+    """Masked UEBA messages out, binary messages (possibly fragmented) and control frames in. A refused upgrade
+    keeps its status and structured body."""
+    def __init__(self, wire, port, path, headers, timeout):
+        self.wire = wire
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+        self.response = http.client.HTTPResponse(self.socket)
         key = base64.b64encode(os.urandom(16)).decode()
         extra = ''.join(f'{name}: {value}\r\n' for name, value in headers)
-        self.socket.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
-                             f'Sec-WebSocket-Version: 13\r\n{extra}\r\n').encode())
-        head = b''
-        while b'\r\n\r\n' not in head:
-            chunk = self.socket.recv(1)
-            if not chunk:
-                raise ConnectionError('closed during the handshake')
-            head += chunk
-        self.status, self.body = int(head.split(b' ', 2)[1]), b''
-        if self.status != 101:
-            length = re.search(rb'(?im)^content-length:\s*(\d+)\s*$', head)
-            self.body = self.exact(int(length[1])) if length else b''
+        try:
+            self.socket.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
+                                 f'Sec-WebSocket-Version: 13\r\nAccept: {MEDIA_TYPE}\r\n{extra}\r\n').encode())
+            self.response.begin()
+            self.status = self.response.status
+            self.body = None if self.status == 101 else ueba_body(self.response)
+        except BaseException:
+            self.close()
+            raise
 
     def exact(self, n):
-        data = bytearray()
-        while len(data) < n:
-            chunk = self.socket.recv(n - len(data))
-            if not chunk:
-                raise ConnectionError('closed')
-            data += chunk
-        return bytes(data)
+        # Stay on the same reader: parsing the upgrade may already have buffered part of the first frame.
+        data = self.response.fp.read(n)
+        if len(data) != n:
+            raise ConnectionError('closed')
+        return data
 
     def frame(self, opcode, payload):
         mask, length = os.urandom(4), len(payload)
+        if length > 65535:
+            raise ValueError('oversized probe frame')
         header = bytes([0x80 | opcode]) + (bytes([0x80 | length]) if length < 126 else bytes([0x80 | 126]) + length.to_bytes(2, 'big'))
         self.socket.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
     def receive(self):
-        """('message', value) or ('close', code)."""
-        message = bytearray()
+        """('message', value), ('malformed', None) or ('close', code)."""
+        message, continuation = bytearray(), False
         while True:
             first, second = self.exact(2)
-            length = second & 0x7f
-            length = int.from_bytes(self.exact(2 if length == 126 else 8), 'big') if length >= 126 else length
-            payload, opcode = self.exact(length), first & 0x0f
+            opcode, length = first & 0x0f, second & 0x7f
+            if first & 0x70 or second & 0x80:
+                return 'malformed', None
+            if opcode == 1:
+                self.frame(8, (1003).to_bytes(2, 'big'))
+                return 'malformed', None
+            if opcode in (8, 9, 10):
+                if not first & 0x80 or length > 125:
+                    return 'malformed', None
+            elif opcode != (0 if continuation else 2):
+                return 'malformed', None
+            else:
+                length = int.from_bytes(self.exact(2 if length == 126 else 8), 'big') if length >= 126 else length
+                if length > PROBE_REPLY_BYTES - len(message):
+                    return 'malformed', None
+            payload = self.exact(length)
             if opcode == 8:
                 return 'close', int.from_bytes(payload[:2], 'big') if len(payload) >= 2 else None
             if opcode == 9:
@@ -797,13 +824,21 @@ class WebSocket:
                 continue
             message += payload
             if first & 0x80:
-                return 'message', json.loads(message)
+                return 'message', decoded(bytes(message), self.wire.decode, 'chronicle', 'ServerEnvelope')
+            continuation = True
+
+    def send(self, request, operation):
+        envelope = dict(requestId=request, operation=operation)
+        if 'Hello' in operation:
+            self.frame(2, self.wire.encode('chronicle', 'ArchiveHelpOffer', dict(envelope, wantArchiveReader=False)))
+        else:
+            self.frame(2, self.wire.encode('chronicle', 'ClientEnvelope', envelope))
 
     def call(self, operation):
         """('result', the result of this request's envelope), ('close', code) or ('malformed', None) for a message that is
         not an envelope with a result object; server Pings are answered."""
         request = str(uuid.uuid4())
-        self.frame(1, json.dumps(dict(requestId=request, operation=operation)).encode())
+        self.send(request, operation)
         while True:
             kind, value = self.receive()
             if kind == 'close':
@@ -811,11 +846,12 @@ class WebSocket:
             if not (isinstance(value, dict) and isinstance(value.get('result'), dict)):
                 return 'malformed', None
             if 'Ping' in value['result']:
-                self.frame(1, json.dumps(dict(requestId=value['requestId'], operation={'Pong': value['result']['Ping']})).encode())
+                self.send(value['requestId'], {'Pong': value['result']['Ping']})
             elif value['requestId'] == request:
                 return 'result', value['result']
 
     def close(self):
+        self.response.close()
         self.socket.close()
 
 
@@ -828,8 +864,13 @@ class Clients:
     the service's port is checked to be held by the process this run started."""
     def __init__(self, run, trio):
         self.run, self.trio = run, trio
+        if run.wire is None:
+            run.wire = UebaFixture()
+        self.wire = run.wire
+        # Case 6: only the Haystack worker uses the bridge; its request is constant across both 1,000-request runs.
+        self.item_request = self.wire.encode('haystack', 'GetRequest', dict(key=HAYSTACK_KEY, revision=None))
         status, body, _ = call(self.port('chronicle'), 'GET', '/api/versions')
-        versions = decoded(body)
+        versions = self.reply('chronicle', 'VersionInfo', status, body)
         assert status == 200 and isinstance(versions, dict) and isinstance(versions.get('supported'), list), f'chronicle /api/versions: {status}'
         self.versions = versions['supported']
         self.origin = f'http://127.0.0.1:{trio["chronicle"].port}'
@@ -843,12 +884,15 @@ class Clients:
         owned_listener(service.port, service.pid)
         return service.port
 
+    def reply(self, service, success, status, body):
+        return decoded(body, self.wire.decode, service, success if status == 200 else 'Failure')
+
     def chronicle_rest(self, timeout=30):
         port = self.port('chronicle')
         started = now()
         status, body, _ = call(port, 'GET', '/api/ingest/uploads', headers={'Authorization': f'Bearer {self.run.chronicle_ingest}'}, timeout=timeout)
-        value = decoded(body)
-        # Baboon encodes i64 as a decimal string, i32 as a number.
+        value = self.reply('chronicle', 'UploadLimits', status, body)
+        # Baboon's local projection encodes i64 as a decimal string, i32 as a number.
         if status == 200 and isinstance(value, dict) and set(value) == UPLOAD_LIMITS and all(re.fullmatch(r'\d+', str(value[k])) for k in UPLOAD_LIMITS):
             return 'ok', status, now() - started
         return refused_outcome(status, failure_code(value)), status, now() - started
@@ -856,10 +900,9 @@ class Clients:
     def chronicle_mcp(self, timeout=30):
         rid, port = random.randrange(1, 2 ** 31), self.port('chronicle')
         started = now()
-        status, body, _ = call(port, 'POST', '/mcp', dict(jsonrpc='2.0', id=rid, method='tools/call',
-                                                                               params=dict(name='ingest_status', arguments=dict(offset=0, limit=5))),
-                                     headers={'Authorization': f'Bearer {self.run.chronicle_read}', 'Accept': 'application/json, text/event-stream'}, timeout=timeout)
-        value = decoded(body)
+        request = dict(jsonrpc='2.0', id=rid, method='tools/call', params=dict(name='ingest_status', arguments=dict(offset=0, limit=5)))
+        status, body, _ = call(port, 'POST', '/mcp', json.dumps(request).encode(), headers={'Authorization': f'Bearer {self.run.chronicle_read}'}, timeout=timeout)
+        value = decoded(body, json.loads)
         if status != 200:
             return refused_outcome(status, failure_code(value)), status, now() - started
         if not (isinstance(value, dict) and value.get('jsonrpc') == '2.0' and value.get('id') == rid and isinstance(value.get('result'), dict)):
@@ -870,7 +913,7 @@ class Clients:
         if not (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict) and blocks[0].get('type') == 'text'
                 and isinstance(blocks[0].get('text'), str)):
             return 'other:200:malformed-tool-result', status, now() - started
-        content = decoded(blocks[0]['text'])
+        content = decoded(blocks[0]['text'], json.loads)
         if result.get('isError') is not True and status_result(content):
             return 'ok', status, now() - started
         if result.get('isError') is True and failure_code(content) == 'unavailable':
@@ -879,16 +922,11 @@ class Clients:
 
     def chronicle_cookie(self):
         if self.cookie is None:
-            connection = http.client.HTTPConnection('127.0.0.1', self.port('chronicle'), timeout=30)
-            try:
-                connection.request('POST', '/api/login', body=json.dumps(dict(login='alice', password=self.run.chronicle_password)).encode(),
-                                   headers={'Content-Type': 'application/json', 'Origin': self.origin})
-                response = connection.getresponse()
-                response.read()
-                assert response.status == 200, f'chronicle login: {response.status}'
-                self.cookie = next(value.split(';')[0] for name, value in response.getheaders() if name.lower() == 'set-cookie' and value.startswith('chronicle_session='))
-            finally:
-                connection.close()
+            request = self.wire.encode('chronicle', 'LoginRequest', dict(login='alice', password=self.run.chronicle_password))
+            status, body, headers = call(self.port('chronicle'), 'POST', '/api/login', request, headers={'Origin': self.origin})
+            login = self.reply('chronicle', 'LoginResponse', status, body)
+            assert status == 200 and isinstance(login, dict), f'chronicle login: {status}'
+            self.cookie = next(value.split(';')[0] for name, value in headers if name.lower() == 'set-cookie' and value.startswith('chronicle_session='))
         return self.cookie
 
     def chronicle_ws(self, timeout=30):
@@ -898,12 +936,12 @@ class Clients:
         cookie, port = self.chronicle_cookie(), self.port('chronicle')
         started = now()
         try:
-            ws = WebSocket(port, '/api/ws', [('Origin', self.origin), ('Cookie', cookie)], timeout)
-        except OSError as error:
+            ws = WebSocket(self.wire, port, '/api/ws', [('Origin', self.origin), ('Cookie', cookie)], timeout)
+        except (OSError, http.client.HTTPException) as error:
             return f'other:{type(error).__name__}', None, now() - started
         try:
             if ws.status != 101:
-                code = failure_code(decoded(ws.body))
+                code = failure_code(decoded(ws.body, self.wire.decode, 'chronicle', 'Failure'))
                 return ('unavailable:http-503' if ws.status == 503 and code == 'unavailable' else f'other:http-{ws.status}:{code}'), ws.status, now() - started
             kind, value = ws.call({'Hello': {'versions': self.versions}})
             if kind == 'result' and isinstance(value.get('Hello'), dict):
@@ -928,40 +966,45 @@ class Clients:
     def haystack_item(self, timeout=30):
         port = self.port('haystack')
         started = now()
-        status, body, _ = call(port, 'POST', '/api/v1/get', dict(key=HAYSTACK_KEY, revision=None), headers=self.haystack_headers(), timeout=timeout)
-        value = decoded(body)
+        status, body, _ = call(port, 'POST', '/api/v1/get', self.item_request, headers=self.haystack_headers(), timeout=timeout)
+        value = self.reply('haystack', 'Item', status, body)
         if status == 200 and isinstance(value, dict) and value.get('key') == HAYSTACK_KEY and isinstance(value.get('revision'), int) and value['revision'] >= 1:
             return 'ok', status, now() - started
         return refused_outcome(status, failure_code(value)), status, now() - started
 
     def ensure_item(self):
-        status, _, _ = call(self.port('haystack'), 'POST', '/api/v1/get', dict(key=HAYSTACK_KEY, revision=None), headers=self.haystack_headers())
+        status, body, _ = call(self.port('haystack'), 'POST', '/api/v1/get', self.item_request, headers=self.haystack_headers())
+        item = self.reply('haystack', 'Item', status, body)
         if status == 404:
-            status, body, _ = call(self.port('haystack'), 'POST', '/api/v1/put', dict(key=HAYSTACK_KEY, document=dict(json=HAYSTACK_DOCUMENT), expectedRevision=0,
-                                                                                    requestId=uuid7()), headers=self.haystack_headers())
-            assert status == 200, f'haystack put: {status} {body[:300]!r}'
+            assert failure_code(item) == 'not-found', f'haystack get: {status} {failure_code(item)}'
+            request = self.wire.encode('haystack', 'PutRequest', dict(key=HAYSTACK_KEY, document=dict(json=HAYSTACK_DOCUMENT), expectedRevision=0, requestId=uuid7()))
+            status, body, _ = call(self.port('haystack'), 'POST', '/api/v1/put', request, headers=self.haystack_headers())
+            result = self.reply('haystack', 'PutResult', status, body)
+            assert status == 200 and dig(result, 'key') == HAYSTACK_KEY, f'haystack put: {status} {str(result)[:300]}'
         else:
-            assert self.haystack_item()[0] == 'ok', f'haystack get: {status}'
+            assert status == 200 and dig(item, 'key') == HAYSTACK_KEY and self.haystack_item()[0] == 'ok', f'haystack get: {status}'
 
     def manure_list(self, timeout=30):
         p, rid = self.protocol, uuid.uuid4()
-        body = p.dumps(p.ClientEnvelope(rid, p.API_VERSION, p.Command_ListArtifacts(p.CatalogueQuery('', False, None, None, p.CatalogueSort.CreatedAt,
-                                                                                                      p.SortDirection.Desc, 10, None, [], None, None))))
+        query = p.CatalogueQuery('', False, None, None, p.CatalogueSort.CreatedAt, p.SortDirection.Desc, 10, None, [], None, None)
+        body = p.encode_ueba(p.ClientEnvelope(rid, p.API_VERSION, p.Command_ListArtifacts(query)))
         port = self.port('manure')
         started = now()
         status, answer, _ = call(port, 'POST', '/api/current', body, headers={'Authorization': f'Bearer {self.run.manure_token}'}, timeout=timeout)
-        value = decoded(answer)
-        envelope = value if isinstance(value, dict) and isinstance(value.get('result'), dict) else None
-        if status == 200 and envelope is not None and envelope.get('requestId') == str(rid) and isinstance(envelope['result'].get('Catalogue'), dict):
+        envelope = decoded(answer, p.decode_ueba, p.ServerEnvelope)
+        if status == 200 and envelope is not None and envelope.requestId == rid and isinstance(envelope.result, p.Result_Catalogue):
             return 'ok', status, now() - started
         # A failure before the envelope is read (authentication, admission) carries the nil request id.
-        code = dig(envelope, 'result', 'Error', 'failure', 'code') if envelope is not None and envelope.get('requestId') in (str(rid), NIL) else None
+        code = None
+        if envelope is not None and str(envelope.requestId) in (str(rid), NIL) and isinstance(envelope.result, p.Result_Error):
+            code = envelope.result.failure.code.value
         return refused_outcome(status, code, 'Unavailable'), status, now() - started
 
     def ingest(self, payload):
         """The receipt of an ingest whose requestId matches, else None."""
-        status, body, _ = call(self.port('chronicle'), 'POST', '/api/ingest', payload, headers={'Authorization': f'Bearer {self.run.chronicle_ingest}'})
-        receipt = decoded(body)
+        request = self.wire.encode('chronicle', 'IngestRequest', payload)
+        status, body, _ = call(self.port('chronicle'), 'POST', '/api/ingest', request, headers={'Authorization': f'Bearer {self.run.chronicle_ingest}'})
+        receipt = self.reply('chronicle', 'IngestReceipt', status, body)
         if (status == 200 and isinstance(receipt, dict) and receipt.get('requestId') == payload['requestId']
                 and all(re.fullmatch(UUID_TEXT, str(receipt.get(key))) for key in ('sessionId', 'jobId'))):
             return receipt
@@ -1064,7 +1107,7 @@ class Run:
             (self.root.path / 'tmp').mkdir(mode=0o700)
             self.service_env = dict(PATH=os.environ['PATH'], HOME=str(self.home), TMPDIR=str(self.root.path / 'tmp'), LANG='C.UTF-8')
             self.cluster = Cluster(self.root, out)
-            self.processes, self.stub = [], None
+            self.processes, self.stub, self.wire = [], None, None
             self.manure_data = self.root.path / 'manure-data'
         except BaseException:
             self.root.remove()
@@ -1170,6 +1213,8 @@ class Run:
         steps = [(f'{getattr(p, "name", "process")} {p.pid}', p.stop) for p in reversed(self.processes)]
         if self.stub is not None:
             steps.append((f'stub {self.stub.pid}', lambda: stop_group(self.stub, KILL_WAIT_S)))
+        if self.wire is not None:
+            steps.append(('Baboon fixture', self.wire.close))
         for label, step in steps:
             try:
                 step()
@@ -2309,8 +2354,8 @@ DECODE_S = 5.0  # self-check: the fake clock's advance per decoded body
 UNAVAILABLE_BLOCK = dict(type='text', text=json.dumps(dict(code='unavailable', message='self-check')))  # self-check: a valid tool-error block
 
 
-def answering(reply):
-    """A loopback HTTP server of the self-check: every request gets reply(path, request JSON) = (status, JSON value)."""
+def answering(wire, reply):
+    """A loopback HTTP server of the self-check: typed UEBA failures and MCP JSON. Raw bytes model malformed replies."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.answer()
@@ -2320,10 +2365,27 @@ def answering(reply):
 
         def answer(self):
             length = int(self.headers.get('Content-Length') or 0)
-            status, value = reply(self.path, json.loads(self.rfile.read(length)) if length else None)
-            body = json.dumps(value).encode()
+            if self.path == '/mcp':
+                status, value = reply(self.path, json.loads(self.rfile.read(length)))
+                content_type, body = 'application/json', json.dumps(value).encode()
+            else:
+                accepts = self.headers.get_all('Accept') == [MEDIA_TYPE]
+                if not accepts or self.headers.get_all('Content-Type', []) != ([MEDIA_TYPE] if self.command == 'POST' else []):
+                    self.send_response(415 if accepts else 406)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                service, request, response = {
+                    '/api/ingest/uploads': ('chronicle', None, 'Failure'),
+                    '/api/v1/get': ('haystack', 'GetRequest', 'Failure'),
+                    '/api/current': ('manure', 'ClientEnvelope', 'ServerEnvelope'),
+                }[self.path]
+                status, value = reply(self.path, wire.decode(service, request, self.rfile.read(length)) if request else None)
+                content_type = MEDIA_TYPE
+                body = value if isinstance(value, bytes) else wire.encode(service, response, value)
             self.send_response(status)
-            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2335,8 +2397,8 @@ def answering(reply):
     return server
 
 
-def ws_answering(message):
-    """A loopback socket of the self-check that completes one WebSocket upgrade, reads the first frame and answers `message`."""
+def ws_answering(payload):
+    """A loopback socket of the self-check that upgrades, reads the first frame and answers with a short binary message."""
     listener = socket.create_server(('127.0.0.1', 0))
 
     def serve():
@@ -2347,14 +2409,13 @@ def ws_answering(message):
                 head += connection.recv(1)
             connection.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
             connection.recv(4096)
-            payload = json.dumps(message).encode()
-            connection.sendall(bytes([0x81, len(payload)]) + payload)
+            connection.sendall(bytes([0x82, len(payload)]) + payload)
             connection.recv(4096)
     threading.Thread(target=serve, daemon=True).start()
     return listener
 
 
-def enforcement_checks(m):
+def enforcement_checks(m, wire):
     """r7's enforcement of the judged rules, exercised without services through module `m`'s own code: [(label, held,
     detail)]. Case 4: elapsed time through the decoded outcome, compared unrounded; malformed replies are `other`
     outcomes. Case 6: samples carry their timing, coverage gaps are found. The calibration: only the registered file. Rev 5
@@ -2373,22 +2434,25 @@ def enforcement_checks(m):
     def clients(port):
         stub = object.__new__(m.Clients)
         stub.run = type('StubRun', (), dict(chronicle_ingest='self-check', chronicle_read='self-check', haystack_token='self-check', manure_token='self-check'))()
-        stub.port, stub.protocol = (lambda name: port), m.manure_protocol()
+        stub.port, stub.protocol, stub.wire = (lambda name: port), m.manure_protocol(), wire
+        stub.item_request = wire.encode('haystack', 'GetRequest', dict(key=HAYSTACK_KEY, revision=None))
         stub.cookie, stub.origin, stub.versions = 'chronicle_session=self-check', f'http://127.0.0.1:{port}', ['1']
         return stub
 
     def unavailable(path, request):
         if path == '/api/current':
-            return 503, dict(requestId=m.NIL, result=dict(Error=dict(failure=dict(code='Unavailable', message='self-check'))))
+            return 503, dict(requestId=m.NIL, result=dict(Error=dict(failure=dict(code='Unavailable', message='self-check', retryAfterSeconds=None))))
+        if path == '/api/v1/get':
+            return 503, dict(code='unavailable', message='self-check', spans=[], currentRevision=None)
         return 503, dict(code='unavailable', message='self-check')
 
-    server = answering(unavailable)
+    server = answering(wire, unavailable)
     real_now, real_decoded = m.now, m.decoded
     clock = [1000.0]
 
-    def slow_decoded(body):
+    def slow_decoded(body, decoder, *args):
         clock[0] += DECODE_S
-        return real_decoded(body)
+        return real_decoded(body, decoder, *args)
     m.now, m.decoded = (lambda: clock[0]), slow_decoded
     try:
         stub = clients(server.server_address[1])
@@ -2409,24 +2473,26 @@ def enforcement_checks(m):
                   lambda request: (200, dict(jsonrpc='2.0', id=request['id'], result=dict(content=[None, UNAVAILABLE_BLOCK], isError=True)))),
                  ('chronicle_mcp', 'MCP tool error whose content is a non-text block plus one valid unavailable text block',
                   lambda request: (200, dict(jsonrpc='2.0', id=request['id'], result=dict(content=[dict(type='image'), UNAVAILABLE_BLOCK], isError=True)))),
-                 ('manure_list', 'Manure 503 envelope with "Error": null', lambda request: (503, dict(requestId=m.NIL, result=dict(Error=None))))]
+                 ('manure_list', 'Manure 503 envelope with an incomplete Error',
+                  lambda request: (503, wire.encode('manure', 'ServerEnvelope', unavailable('/api/current', request)[1])[:-1]))]
     for kind, label, answer in malformed:
-        server = answering(lambda path, request, answer=answer: answer(request))
+        server = answering(wire, lambda path, request, answer=answer: answer(request))
         try:
             scenario(f'case 4 malformed reply: {label} is an `other` outcome, not a crash',
                      lambda kind=kind: (lambda answer: (answer[0].startswith('other'), answer[:2]))(getattr(clients(server.server_address[1]), kind)(timeout=5)))
         finally:
             server.shutdown()
             server.server_close()
-    server = answering(lambda path, request: (200, dict(jsonrpc='2.0', id=request['id'], result=dict(content=[UNAVAILABLE_BLOCK], isError=True))))
+    server = answering(wire, lambda path, request: (200, dict(jsonrpc='2.0', id=request['id'], result=dict(content=[UNAVAILABLE_BLOCK], isError=True))))
     try:
         scenario('case 4 reply: an MCP tool error of exactly one valid unavailable text block is `unavailable:tool-error`',
                  lambda: (lambda answer: (answer[0] == 'unavailable:tool-error', answer[:2]))(clients(server.server_address[1]).chronicle_mcp(timeout=5)))
     finally:
         server.shutdown()
         server.server_close()
-    for label, message in (('a null message', None), ('an envelope whose result is null', dict(requestId='x', result=None))):
-        listener = ws_answering(message)
+    envelope = wire.encode('chronicle', 'ServerEnvelope', dict(requestId=m.NIL, result=dict(Error=dict(failure=unavailable('/api/ws', None)[1]))))
+    for label, payload in (('an empty binary message', b''), ('an envelope with an incomplete result', envelope[:-1])):
+        listener = ws_answering(payload)
         try:
             scenario(f'case 4 malformed reply: WS {label} is an `other` outcome, not a crash',
                      lambda: (lambda answer: (answer[0].startswith('other'), answer[:2]))(clients(listener.getsockname()[1]).chronicle_ws(timeout=5)))
@@ -2615,7 +2681,7 @@ def enforcement_checks(m):
                 return judged
             code, printed, errors, report = main_with(['POOL', '1', '2b'], {}, {'1': case('1'), '2b': case('2b')}, Run=EndingRun)
             lines = printed.splitlines()
-            last = decoded(lines[-1])  # the final line: after the cleanup's
+            last = decoded(lines[-1], json.loads)  # the final line: after the cleanup's
             error = dig(last, 'harnessError')  # an error text that is not this self-check's: its class only
             return dict(exit=code, ended=dig(last, 'ended'), harnessError=error if error is None or 'self-check' in error else error.split(':')[0],
                         judgedBefore=dig(last, 'judgedBefore'), verdicts=dig(last, 'verdicts'), traceback='Traceback' in errors,
@@ -3017,10 +3083,11 @@ def self_check():
         print(f'{"ok" if held else "not ok"} - set table: {label}', flush=True)
         if not held:
             failures.append(f'set table: {label}')
-    for label, held, detail in enforcement_checks(sys.modules[__name__]):
-        print(f'{"ok" if held else "not ok"} - {label}: {detail}', flush=True)
-        if not held:
-            failures.append(label)
+    with contextlib.closing(UebaFixture()) as wire:
+        for label, held, detail in enforcement_checks(sys.modules[__name__], wire):
+            print(f'{"ok" if held else "not ok"} - {label}: {detail}', flush=True)
+            if not held:
+                failures.append(label)
     for line in SAMPLE_LINES:
         text, parsed = parse(line)
         if len(parsed) != 1:
