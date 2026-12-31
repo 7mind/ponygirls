@@ -1,7 +1,10 @@
 """Behavioral-Active / Blackbox-Group, specified sole-current codec boundary."""
+import base64
 from dataclasses import replace
 import json
 from pathlib import Path
+import struct
+import subprocess
 import unittest
 from uuid import UUID
 
@@ -30,6 +33,55 @@ class CurrentProtocolTests(unittest.TestCase):
                     self.assertEqual(p.encode(p.decode(t,vector)),vector)
                     count += 1
         self.assertGreaterEqual(count,70)
+
+    def test_compact_ueba_interoperates_with_generated_typescript_in_both_directions(self):
+        vectors = []
+        for name, t in [('commands', p.ClientEnvelope), ('results', p.ServerEnvelope),
+                        ('content', p.ContentEnvelope), ('chunks', p.ChunkReceipt)]:
+            vectors.extend(p.decode(t, value) for value in json.loads((FIXTURES / (name + '.json')).read_text()))
+        # Multi-byte length prefixes (byte counts, not scalar counts), BOM, signed extrema.
+        vectors += [p.ChunkReceipt('\ufeff' + '𐐀' * n, -(2**63), -(2**31), 2**63 - 1) for n in (31, 32, 4096)]
+        encoded = [[type(v).__name__, p.encode(v), base64.b64encode(p.encode_ueba(v)).decode('ascii')] for v in vectors]
+        peer = subprocess.run(['node', str(Path(__file__).with_name('ueba-interop.mjs'))],
+                              input=json.dumps(encoded), text=True, stdout=subprocess.PIPE, check=True, timeout=30)
+        for value, reply in zip(vectors, json.loads(peer.stdout), strict=True):
+            with self.subTest(root=type(value).__name__):
+                wire = base64.b64decode(reply, validate=True)
+                self.assertEqual(p.encode_ueba(value), wire)
+                self.assertEqual(p.decode_ueba(type(value), wire), value)
+
+    def test_ueba_rejects_malformed_frames_and_noncanonical_primitive_encodings(self):
+        who = p.ClientEnvelope(RID, p.API_VERSION, p.Command_Whoami())
+        frame = p.encode_ueba(who)
+        for raw in [frame[:i] for i in range(len(frame))] + [
+                p.dumps(who), frame + b'\x00', b'\x01' + frame[1:], frame[:-2] + b'\xff\x00', frame[:-1] + b'\x02']:
+            with self.subTest(raw=raw), self.assertRaises(p.ProtocolError):
+                p.decode_ueba(p.ClientEnvelope, raw)
+        # A ChunkReceipt begins with the compact header and the path, followed by fixed-size numbers.
+        suffix = p.encode_ueba(p.ChunkReceipt('', 0, 1, 1))[2:]
+        for path in (b'\x01\xff', b'\x80\x00', b'\x80\x80\x80\x80\x10', b'\xff\xff\xff\xff\x07'):
+            with self.subTest(path=path), self.assertRaises(p.ProtocolError):
+                p.decode_ueba(p.ChunkReceipt, b'\x00' + path + suffix)
+        for count in (-1, 2**31-1):
+            with self.assertRaises(p.ProtocolError):
+                p.decode_ueba(p.VersionInfo, b'\x00\x00' + struct.pack('<i', count))
+        for raw in [b'\x00\xff\x00\x00', b'\x00\x00\x00\x02' + bytes(4)]:
+            with self.assertRaises(p.ProtocolError):
+                p.decode_ueba(p.Failure, raw)
+        with self.assertRaises(p.ProtocolError):
+            p.decode_ueba(p.ArtifactValues, b'\x00\x00\x02' + bytes(13))
+        for score in [float('nan'), float('inf'), -float('inf')]:
+            with self.assertRaises(p.ProtocolError):
+                p.decode_ueba(p.SearchEvidence, bytes(4) + struct.pack('<d', score))
+            with self.assertRaises(p.ProtocolError):
+                p.encode_ueba(p.SearchEvidence(p.EvidenceField.Name, None, '', score))
+
+    def test_ueba_rejects_wrong_command_types_integer_bounds_and_surrogates(self):
+        for command in [p.ContentCommand_Logout(), p.Command_Login('\ud800'), p.Command_SetEditable('a'*32, 1),
+                        p.Command_ListEdits('a'*32, True, 1), p.Command_ListEdits('a'*32, 2**63, 1),
+                        p.Command_ListEdits('a'*32, None, -(2**31)-1), p.Command_ListEdits('a'*32, None, False)]:
+            with self.subTest(command=command), self.assertRaises(p.ProtocolError):
+                p.encode_ueba(p.ClientEnvelope(RID, p.API_VERSION, command))
 
     def test_every_command_result_content_branch_and_error_code_has_vector(self):
         for name,group,field in [('commands',p.Command,'command'),('results',p.Result,'result'),
@@ -72,9 +124,10 @@ class CurrentProtocolTests(unittest.TestCase):
 
     def test_response_correlation_and_result_type_are_enforced(self):
         valid=p.ServerEnvelope(RID,p.Result_Ok())
-        self.assertIsInstance(p.response(p.dumps(valid),RID,p.Result_Ok),p.Result_Ok)
+        self.assertIsInstance(p.response(p.encode_ueba(valid),RID,p.Result_Ok),p.Result_Ok)
+        with self.assertRaises(p.ProtocolError): p.response(p.dumps(valid),RID,p.Result_Ok)
         for value in [replace(valid,requestId=UUID(int=0)),replace(valid,result=p.Result_Version(p.VersionInfo('1.0.0',['1.0.0'])))]:
-            with self.assertRaises(p.ProtocolError): p.response(p.dumps(value),RID,p.Result_Ok)
+            with self.assertRaises(p.ProtocolError): p.response(p.encode_ueba(value),RID,p.Result_Ok)
 
     def test_tri_state_expiry_and_directory_adts_are_distinct(self):
         for expiry,key in [(p.ExpiryChange_Keep(),'Keep'),(p.ExpiryChange_Clear(),'Clear'),(p.ExpiryChange_Set(60),'Set')]:

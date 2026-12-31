@@ -1,6 +1,6 @@
 """Token-free external/public content-host fetch + credential isolation (F10b).
 
-Flow: unlock POST (JSON) with Origin -> grant cookie (exact-host jar) ->
+Flow: unlock POST (UEBA) with Origin -> grant cookie (exact-host jar) ->
 ContentCommand.GetManifest -> ranged GET /__manure/files/.../content ->
 verify, empty dirs, temp/atomic, no bearer to content hosts.
 """
@@ -52,31 +52,30 @@ class ContentDummy:
             assert parsed.hostname == CONTENT_HOST
             payload = {"password":body.password}
             if payload.get("password") != PASSWORD:
-                return (401, {"Content-Type": "application/json"},
+                return (401, {},
                         _jb({"error": {"code": "password-invalid", "message": "bad"}}))
             self.unlocked = True
-            return (200, {"Content-Type": "application/json",
-                          "Set-Cookie": "mgrant-dev=GRANT123; Path=/; HttpOnly"},
+            return (200, {"Set-Cookie": "mgrant-dev=GRANT123; Path=/; HttpOnly"},
                     _jb({"ok": True}))
         if method == "GetManifest":
             if self.require_password and not self.unlocked:
                 # check cookie
                 if hdrl.get("cookie", "") != "mgrant-dev=GRANT123":
-                    return (401, {"Content-Type": "application/json"},
+                    return (401, {},
                             _jb({"error": {"code": "grant-required", "message": "need"}}))
             manifest = [{"path": p, "kind": "file", "size": len(b), "sha256": hashlib.sha256(b).hexdigest()}
                         for p, b in sorted(self.files.items())]
             manifest.append({"path": "emptydir", "kind": "dir"})
-            return (200, {"Content-Type": "application/json"},
+            return (200, {},
                     _jb({"artifact_id": ART_ID, "state": "ready", "files": manifest}))
         if method == "GET" and path.startswith("/__manure/files/") and path.endswith("/content"):
             if self.require_password and hdrl.get("cookie", "") != "mgrant-dev=GRANT123":
-                return (401, {"Content-Type": "application/json"},
+                return (401, {},
                         _jb({"error": {"code": "grant-required", "message": "need"}}))
             enc = path[len("/__manure/files/"):-len("/content")]
             fpath = urllib.parse.unquote(enc)
             if fpath not in self.files:
-                return (404, {"Content-Type": "application/json"},
+                return (404, {},
                         _jb({"error": {"code": "not-found", "message": "x"}}))
             data = self.files[fpath]
             rng = hdrl.get("range")
@@ -88,7 +87,7 @@ class ContentDummy:
                               "Content-Range": f"bytes {s}-{len(data)-1}/{len(data)}"},
                         part)
             return (200, {"Content-Type": "application/octet-stream"}, data)
-        return (404, {"Content-Type": "application/json"}, _jb({"error": {"code": "not-found", "message": "x"}}))
+        return (404, {}, _jb({"error": {"code": "not-found", "message": "x"}}))
 
 
 @current_fixture

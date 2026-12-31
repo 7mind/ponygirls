@@ -70,7 +70,7 @@ class DummyTransport:
             if key2 in self.routes:
                 key = key2
             else:
-                return (404, {"Content-Type": "application/json"}, {"error":{"code":"not-found","message":"no route"}})
+                return (404, {}, {"error":{"code":"not-found","message":"no route"}})
         status, hdrs, resp_body = self.routes[key]
         return (status, dict(hdrs), resp_body)
 
@@ -146,7 +146,7 @@ class TestLoopbackHttps(unittest.TestCase):
 
     def test_https_non_loopback_allowed(self):
         (ManureClient, *_r) = _import_client()
-        routes = {('Whoami', ''): (200, {"Content-Type": "application/json"},
+        routes = {('Whoami', ''): (200, {},
                   _json_body({"user_id": "u", "type": "agent", "token_id": "t"}))}
         tr = DummyTransport(routes)
         c = ManureClient("https://artifacts.7mind.io", token=VALID_TOKEN, transport=tr)
@@ -156,7 +156,7 @@ class TestLoopbackHttps(unittest.TestCase):
 
     def test_http_loopback_allowed(self):
         (ManureClient, *_r) = _import_client()
-        routes = {('Whoami', ''): (200, {"Content-Type": "application/json"},
+        routes = {('Whoami', ''): (200, {},
                   _json_body({"user_id": "u", "type": "agent", "token_id": "t"}))}
         for base in ("http://127.0.0.1:47329", "http://localhost:9", "http://foo.localhost:9"):
             tr = DummyTransport(routes)
@@ -185,7 +185,7 @@ class TestCredentialIsolation(unittest.TestCase):
         # stub transport to capture content request via fetch path: use direct _request
         # content manifest GET (public, anon) must not include Authorization
         tr2_routes = {
-            ("GET", "/credential-probe"): (200, {"Content-Type": "application/json"},
+            ("GET", "/credential-probe"): (200, {},
                 _json_body({"artifact_id": ART_ID, "state": "ready", "files": []})),
         }
         tr2 = DummyTransport(tr2_routes)
@@ -325,20 +325,20 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
             fname = "hello.txt"
             # server state: init -> status(empty) -> chunk PUT -> publish -> files -> content
             routes = {
-                ('InitUpload', ''): (200, {"Content-Type": "application/json"},
+                ('InitUpload', ''): (200, {},
                     _json_body({"artifact_id": ART_ID, "chunk_bytes": 262144, "content_url": f"http://{ART_ID}.artifacts.localhost:8000"})),
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                                 "files": [{"path": fname, "size": len(content), "received_bytes": 0, "received_ranges": []}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "name": "hello", "kind": "file", "visibility": "internal",
                                 "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                                 "expires_at": None, "total_bytes": len(content), "file_count": 1,
                                 "content_url": f"http://{ART_ID}.artifacts.localhost:8000"})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready",
                                 "files": [{"path": fname, "kind": "file", "size": len(content), "sha256": sha}]})),
-                ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+                ('FinishUpload', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready", "content_url": f"http://{ART_ID}.artifacts.localhost:8000"})),
             }
 
@@ -353,7 +353,7 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
                         # verify chunk sha header present
                         hdrl = {k.lower(): v for k, v in headers.items()}
                         self.requests[-1]["chunk_sha"] = hdrl.get("x-chunk-sha256")
-                        return (200, {"Content-Type": "application/json"},
+                        return (200, {},
                                 _json_body({"path": fname, "offset": off, "length": len(body), "received_bytes": off + len(body)}))
                     if method == "GET" and parsed.path == f"/api/current/artifacts/{ART_ID}/files/{fname}/content":
                         # support Range
@@ -425,21 +425,21 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
             data = b"A" * 600000
             Path(src).write_bytes(data)
             routes = {
-                ('InitUpload', ''): (200, {"Content-Type": "application/json"},
+                ('InitUpload', ''): (200, {},
                     _json_body({"artifact_id": ART_ID, "chunk_bytes": 262144, "content_url": "http://x"})),
                 # status shows first chunk already received
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                                 "files": [{"path": "big.bin", "size": 600000, "received_bytes": 262144, "received_ranges": [[0, 262144]]}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "name": "b", "kind": "file", "visibility": "internal",
                                 "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                                 "expires_at": None, "total_bytes": 600000, "file_count": 1, "content_url": "http://x"})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "uploading",
                                 "files": [{"path": "big.bin", "kind": "file", "size": 600000,
                                            "sha256": hashlib.sha256(b"A" * 600000).hexdigest()}]})),
-                ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+                ('FinishUpload', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"})),
             }
 
@@ -449,7 +449,7 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
                     parsed = urllib.parse.urlparse(url)
                     if method == "PUT":
                         offset=int(urllib.parse.parse_qs(parsed.query)["offset"][0])
-                        return (200, {"Content-Type": "application/json"},
+                        return (200, {},
                                 _json_body({"path": "big.bin", "offset": offset, "length": len(body), "received_bytes": offset+len(body)}))
                     return super().request(method, url, headers, body)
 
@@ -485,7 +485,7 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
             content = b"good bytes"
             bad_sha = "0" * 64
             routes = {
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready",
                                 "files": [{"path": "f.bin", "kind": "file", "size": len(content), "sha256": bad_sha}]})),
             }
@@ -511,7 +511,7 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
             content = b"abc"
             sha = hashlib.sha256(content).hexdigest()
             routes = {
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready",
                                 "files": [{"path": "f.bin", "kind": "file", "size": 3, "sha256": sha}]})),
             }
@@ -536,7 +536,7 @@ class TestUploadFetchRoundTripDummy(unittest.TestCase):
         (ManureClient, *_r) = _import_client()
         with tempfile.TemporaryDirectory() as td:
             routes = {
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json_body({"artifact_id": ART_ID, "state": "ready",
                                 "files": [{"path": "../evil", "kind": "file", "size": 3, "sha256": "a" * 64}]})),
             }
@@ -555,14 +555,14 @@ class LoopbackFixtureHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send_json(self, code, obj, extra=None):
-        if isinstance(obj,cp.ServerEnvelope):body=cp.dumps(obj)
+    def _send_ueba(self, code, obj, extra=None):
+        if isinstance(obj,cp.ServerEnvelope):body=cp.encode_ueba(obj)
         else:
             error=obj["error"]
             code_name="".join(v.capitalize() for v in error["code"].split("-"))
-            body=cp.dumps(cp.ServerEnvelope(UUID(int=0),cp.Result_Error(cp.Failure(cp.ErrorCode(code_name),"fixture error",None))))
+            body=cp.encode_ueba(cp.ServerEnvelope(UUID(int=0),cp.Result_Error(cp.Failure(cp.ErrorCode(code_name),"fixture error",None))))
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", cp.UEBA_MEDIA_TYPE)
         self.send_header("Content-Length", str(len(body)))
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -571,18 +571,19 @@ class LoopbackFixtureHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         assert self.path=="/api/current"
-        request=cp.decode(cp.ClientEnvelope,cp.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        assert self.headers.get("Accept") == self.headers.get("Content-Type") == cp.UEBA_MEDIA_TYPE
+        request=cp.decode_ueba(cp.ClientEnvelope,self.rfile.read(int(self.headers["Content-Length"])))
         auth=self.headers.get("Authorization","")
         LoopbackFixtureHandler.log.append(("POST",self.path,auth))
         if auth!=f"Bearer {VALID_TOKEN}":
-            return self._send_json(401,cp.ServerEnvelope(request.requestId,cp.Result_Error(cp.Failure(cp.ErrorCode.Unauthorized,"unauthorized",None))))
+            return self._send_ueba(401,cp.ServerEnvelope(request.requestId,cp.Result_Error(cp.Failure(cp.ErrorCode.Unauthorized,"unauthorized",None))))
         if isinstance(request.command,cp.Command_Whoami):
             result=cp.Result_Identity(cp.Principal("u1","t1",cp.PrincipalType.Agent))
         elif isinstance(request.command,cp.Command_GetManifest):
             data=b"fixture-bytes"
             result=cp.Result_ArtifactManifest(cp.Manifest(ART_ID,cp.ArtifactState.Ready,[cp.ManifestEntry_File("f.txt",len(data),hashlib.sha256(data).hexdigest())]))
         else:raise AssertionError("unexpected current fixture command")
-        return self._send_json(200,cp.ServerEnvelope(request.requestId,result))
+        return self._send_ueba(200,cp.ServerEnvelope(request.requestId,result))
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -590,7 +591,7 @@ class LoopbackFixtureHandler(http.server.BaseHTTPRequestHandler):
         LoopbackFixtureHandler.log.append(("GET", self.path, auth))
         if parsed.path == f"/api/current/artifacts/{ART_ID}/files/f.txt/content":
             if auth != f"Bearer {VALID_TOKEN}":
-                return self._send_json(401, {"error": {"code": "unauthorized", "message": "bad"}})
+                return self._send_ueba(401, {"error": {"code": "unauthorized", "message": "bad"}})
             data = b"fixture-bytes"
             rng = self.headers.get("Range")
             if rng:
@@ -609,17 +610,18 @@ class LoopbackFixtureHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
-        return self._send_json(404, {"error": {"code": "not-found", "message": "x"}})
+        return self._send_ueba(404, {"error": {"code": "not-found", "message": "x"}})
 
 
 class TestLoopbackFixture(unittest.TestCase):
     def test_maximum_metadata_pages_survive_actual_http_transport(self):
         from manure.client import ManureClient
         from manure.metadata import validate_metadata
-        page_rows = 200
         retired_response_limit = 8 * 1024 * 1024 + 1024
         response_limit = 32 * 1024 * 1024
-        for character in ('\x01', '🦄'):
+        # A full 200-row page no longer expands control/astral characters into JSON escapes.
+        # Also exercise a larger configured page above the old cap for each scalar shape.
+        for character, page_rows in (('\x01', 200), ('🦄', 200), ('\x01', 1000), ('🦄', 300)):
             tags = [character * 127 + chr(0x10000 + index) for index in range(32)]
             hostname = character * 253
             project_path = character * 4096
@@ -633,9 +635,12 @@ class TestLoopbackFixture(unittest.TestCase):
                 'a' * 64, 'generation', 'manure-metadata-paths-v2', None, None, [], 1.0)
                 for artifact in artifacts], page_rows, cp.SearchCountScope.ExactMatches, None, None, 0))
             for result in (catalogue, search):
-                with self.subTest(character=ord(character), result=type(result).__name__):
-                    wire = cp.dumps(cp.ServerEnvelope(UUID(int=0), result))
-                    self.assertGreater(len(wire), retired_response_limit)
+                with self.subTest(character=ord(character), rows=page_rows, result=type(result).__name__):
+                    wire = cp.encode_ueba(cp.ServerEnvelope(UUID(int=0), result))
+                    if page_rows == 200:
+                        self.assertLessEqual(len(wire), retired_response_limit)
+                    else:
+                        self.assertGreater(len(wire), retired_response_limit)
                     self.assertLessEqual(len(wire), response_limit)
                     # Prove the large peer response is valid before exercising transport.
                     self.assertEqual(cp.response(wire, UUID(int=0), type(result)), result)
@@ -644,11 +649,11 @@ class TestLoopbackFixture(unittest.TestCase):
                         def do_POST(peer):
                             self.assertEqual(peer.path, '/api/current')
                             self.assertEqual(peer.headers.get('Authorization'), f'Bearer {VALID_TOKEN}')
-                            request = cp.decode(cp.ClientEnvelope, cp.loads(peer.rfile.read(int(peer.headers['Content-Length']))))
+                            request = cp.decode_ueba(cp.ClientEnvelope, peer.rfile.read(int(peer.headers['Content-Length'])))
                             self.assertIsInstance(request.command, cp.Command_ListArtifacts if isinstance(result, cp.Result_Catalogue) else cp.Command_Search)
                             self.assertEqual(request.command.query.limit, page_rows)
                             try:
-                                peer._send_json(200, cp.ServerEnvelope(request.requestId, result))
+                                peer._send_ueba(200, cp.ServerEnvelope(request.requestId, result))
                             except (BrokenPipeError, ConnectionResetError):
                                 pass
                     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), PageHandler)
@@ -666,6 +671,27 @@ class TestLoopbackFixture(unittest.TestCase):
                     finally:
                         server.shutdown(); server.server_close(); thread.join(timeout=5)
                         self.assertFalse(thread.is_alive())
+
+    def test_conflicting_content_types_are_not_a_service_reply(self):
+        from manure.client import ManureClient, ManureError
+
+        class Conflict(LoopbackFixtureHandler):
+            def do_POST(peer):
+                request = cp.decode_ueba(cp.ClientEnvelope, peer.rfile.read(int(peer.headers['Content-Length'])))
+                identity = cp.Result_Identity(cp.Principal('u', 't', cp.PrincipalType.Human))
+                peer._send_ueba(200, cp.ServerEnvelope(request.requestId, identity), {'Content-Type': 'application/json'})
+
+        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Conflict) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = ManureClient(f'http://127.0.0.1:{server.server_port}', token=VALID_TOKEN)
+                with self.assertRaises(ManureError) as error:
+                    client.whoami()
+                self.assertEqual(error.exception.code, 'bad-envelope')
+            finally:
+                server.shutdown(); thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
 
     def test_oversized_http_responses_still_fail_with_and_without_content_length(self):
         from manure.client import ManureClient, ManureError

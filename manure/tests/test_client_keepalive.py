@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import browser_fixtures
+from current_fixture import ueba_reply
 from keepalive_peer import DEADLINE_SECONDS, Hangup, Partial, Peer, Reply, Request, Silence, interrupt, serve
 from manure import cli
 from manure import current_protocol as cp
@@ -297,19 +298,19 @@ def unlock_at(origin: str):
         if method != "POST":
             return None
         if urlsplit(url).path == "/api/current":
-            envelope = cp.decode(cp.ClientEnvelope, cp.loads(body))
+            envelope = cp.decode_ueba(cp.ClientEnvelope, body)
             if not isinstance(envelope.command, cp.Command_Version):
                 return None
-            return 200, {}, cp.dumps(cp.ServerEnvelope(envelope.requestId, cp.Result_Version(cp.VersionInfo(cp.API_VERSION, [cp.API_VERSION]))))
+            return ueba_reply(200, cp.ServerEnvelope(envelope.requestId, cp.Result_Version(cp.VersionInfo(cp.API_VERSION, [cp.API_VERSION]))))
         if not urlsplit(url).path.endswith("/__manure/current"):
             return None
-        envelope = cp.decode(cp.ContentEnvelope, cp.loads(body))
+        envelope = cp.decode_ueba(cp.ContentEnvelope, body)
         if not isinstance(envelope.command, cp.ContentCommand_Unlock):
             return None
         assert envelope.command.password == PASSWORD and headers["Origin"] == origin
         assert not any(name.lower() in ("authorization", "cookie") for name in headers)
-        return (200, {"Set-Cookie": "mgrant-dev=grant-cookie; Path=/; HttpOnly; SameSite=Lax"},
-                cp.dumps(cp.ServerEnvelope(envelope.requestId, cp.Result_Ok())))
+        return ueba_reply(200, cp.ServerEnvelope(envelope.requestId, cp.Result_Ok()),
+                          {"Set-Cookie": "mgrant-dev=grant-cookie; Path=/; HttpOnly; SameSite=Lax"})
     return override
 
 
@@ -410,13 +411,13 @@ class OperationTests(unittest.TestCase):
 def management_command(request: Request) -> cp.Command | None:
     if request.method != "POST" or request.target != "/api/current":
         return None
-    return cp.decode(cp.ClientEnvelope, cp.loads(request.body)).command
+    return cp.decode_ueba(cp.ClientEnvelope, request.body).command
 
 
 def content_command(request: Request) -> cp.ContentCommand | None:
     if request.method != "POST" or not request.target.endswith("/__manure/current"):
         return None
-    return cp.decode(cp.ContentEnvelope, cp.loads(request.body)).command
+    return cp.decode_ueba(cp.ContentEnvelope, request.body).command
 
 
 def carries(kind: type):
@@ -735,9 +736,9 @@ class CliTests(unittest.TestCase):
     def test_resumed_upload(self):
         files = {"a.txt": b"first", "b.txt": b"second", "c.txt": b"third"}
         service = CurrentTransport("http://unused.invalid")
-        refused = cp.dumps(cp.ServerEnvelope(UUID(int=0), cp.Result_Error(cp.Failure(cp.ErrorCode.Unavailable, "fixture", None))))
+        refused = cp.encode_ueba(cp.ServerEnvelope(UUID(int=0), cp.Result_Error(cp.Failure(cp.ErrorCode.Unavailable, "fixture", None))))
         respond = interrupt(serve(service), lambda request: request.method == "PUT" and "b.txt" in request.target,
-                            Reply(503, {}, refused))
+                            Reply(503, {"Content-Type": cp.UEBA_MEDIA_TYPE}, refused))
         with tempfile.TemporaryDirectory() as tmp, Peer(respond) as peer:
             source = source_tree(Path(tmp) / "site", files)
             code, _, err = run_cli(["upload", str(source), "--access", "internal"], peer, Path(tmp) / "cache")
