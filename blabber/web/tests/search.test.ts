@@ -13,6 +13,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
 import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { SearchCapabilities } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
@@ -537,27 +538,27 @@ test("an answer that is not one of its request is an invalid-response: another m
     await world.join(alice, "checked-answer");
     await world.say(alice, "checked-answer", "answer words");
     const inner = browserFetch(alice.cookie, world.bridge.origin);
-    let rewrite: (body: { mode: string; hits: Array<{ message: { actor: string; to: string[] } }> }) => void = () => undefined;
+    let rewrite: (body: SearchResult) => SearchResult = (body) => body;
     const api = new Api(async (input, init) => {
       const response = await inner(input, init);
       if (new URL(String(input)).pathname !== SEARCH || response.status !== 200) return response;
-      const body = await response.json() as Parameters<typeof rewrite>[0];
-      rewrite(body);
+      const result = decodeUeba(SearchResult.binCodec(), new Uint8Array(await response.arrayBuffer()));
       const headers = new Headers(response.headers);
       headers.delete("content-length");
-      return new Response(JSON.stringify(body), { status: 200, headers });
+      return new Response(encodeUeba(SearchResult.binCodec(), rewrite(result)), { status: 200, headers });
     }, world.bridge.origin);
     const opened = await open(world, alice, api);
     for (const [what, change] of [
-      ["another mode", (body: Parameters<typeof rewrite>[0]) => { body.mode = "Hybrid"; }],
-      ["a direct message between other accounts", (body: Parameters<typeof rewrite>[0]) => { body.hits[0]!.message.actor = "carol"; body.hits[0]!.message.to = ["bob/human"]; }],
+      ["another mode", (body: SearchResult) => body.with({ mode: SearchMode.Hybrid })],
+      ["a direct message between other accounts", (body: SearchResult) => body.with({ hits: body.hits.map((hit) =>
+        hit.with({ message: hit.message.with({ actor: "carol", to: ["bob/human"] }) })) })],
     ] as const) {
       rewrite = change;
       opened.workspace.submitSearch("answer");
       const page = await settled(opened, what);
       same([page.status, page.result, page.error?.network], ["failed", null, false], `${what}: an answer with an error, nothing of it shown`);
     }
-    rewrite = () => undefined;
+    rewrite = (body) => body;
     opened.workspace.submitSearch("answer");
     same((await settled(opened, "unchanged")).status, "done", "the unchanged answer is shown");
     opened.workspace.dispose();

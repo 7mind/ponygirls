@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { failure, UEBA_MEDIA_TYPE } from "./wire.ts";
 import { openWorld, type World } from "./harness.ts";
 import { roster, same, scene, shows, text, until } from "./scenes.ts";
 
@@ -89,8 +90,8 @@ test("7g: the roster could not be read: the list read before stays, with its tim
     await row(page, "alice/human").waitFor();
     let failing = true;
     // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
-    await page.route("**/api/v1/roster", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json",
-      body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) }) : route.continue());
+    await page.route("**/api/v1/roster", (route) => failing ? route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE,
+      body: failure("unavailable", "service unavailable") }) : route.continue());
     await world.advance(20_000);
     const alert = roster(page).getByRole("alert");
     await alert.waitFor();
