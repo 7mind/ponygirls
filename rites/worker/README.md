@@ -23,9 +23,17 @@ Every tool the model can call is brokered:
   no unbrokered host tool is reachable.
 - Each call spawns a fresh `bwrap` tool-runner
   (`worker/tool-runner.ts`) that executes the original built-in
-  implementation against `/workspace`. Tool-runner packets carry only the
-  tool name and validated parameters — never host SDK context, model
-  runtime, credentials or configuration.
+  implementation against `/workspace`. The broker and runner exchange one
+  `rites.tools.ToolRequest` (8 MiB cap) and one `rites.tools.ToolResult`
+  (16 MiB cap), using the length-prefixed compact UEBA framing below. The
+  request variant must match the tool name in argv. No host SDK context,
+  model runtime, credentials or configuration cross this boundary.
+- `models/tools.baboon` and `worker/tool-wire.ts` map the seven SDK argument
+  types and their final results. The pinned tools return text, followed by an
+  image for successful image reads. Typed fields preserve tool errors, details
+  (including truncation and edit patches), structured read and shell outputs,
+  and optional SDK usage and termination hints. A malformed reply is an
+  infrastructure failure, not a result to pass to the model.
 - Brokered tools are `sequential`, preserving the SDK's edit/write
   serialization across the per-call processes. A tool result is returned only
   after the tool-runner's namespace tree is reaped; per-tool PID-1 teardown
@@ -57,8 +65,9 @@ four-byte unsigned **big-endian** payload length, then that many compact
 Baboon UEBA bytes, then EOF. The 1 MiB cap includes the prefix. There is no
 newline terminator; JSON, truncation, extra bytes and multiple frames are
 invalid. The supervisor arms its child-drain deadline at the declared frame
-end without waiting for EOF. This protocol does not apply to the Pi SDK's
-local tool calls or operator-supplied JSON model configuration.
+end without waiting for EOF. The separate tool pipe caps also include the
+prefix. Only the local SDK objects, not the broker/runner wire, use the SDK
+representation. Operator-supplied JSON model configuration is unchanged.
 
 Result selection (a bound frame is necessary, never sufficient): deadline
 expiry before full tree reaping => `Cancelled/"deadline"` (overrides a

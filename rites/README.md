@@ -128,7 +128,13 @@ nix build .#checks.x86_64-linux.backend-source .#onDemand.backend-coassembly
 The browser API is the single current `0.2.0` schema; the internal lockstep worker
 protocol is `0.1.0`. Baboon produces Scala and TypeScript from `models/`. Deploy
 the web assets, coordinator and worker together; there is no JSON fallback or
-stored-data migration. Every `/api/` call, including `GET /api/version`, requires
+stored-data migration. On upgrade, purge **all** Rites static assets from browser
+and proxy caches, including `/web/app.js`, `/generated/typescript/BaboonSharedRuntime.js`
+and every transitive module import. Their URLs are reused with a one-hour cache
+lifetime. Reload all existing tabs after clearing the caches; refreshing the HTML
+alone can leave a mixture of incompatible client modules.
+
+Every `/api/` call, including `GET /api/version`, requires
 `Accept: application/x-baboon-ueba`. A structured request also requires that exact
 `Content-Type` without parameters. Logout has neither body nor `Content-Type`.
 Requests with incompatible negotiation are rejected before effects (empty 406 or
@@ -137,8 +143,9 @@ values selected by route and status, without a length prefix or type envelope.
 
 The [worker protocol](worker/README.md) additionally frames each value with a
 byte length. Its boundaries enforce byte bounds, full consumption, run identity,
-versions and consistent terminal outcomes. Config files, Pi SDK calls and
-third-party APIs keep their own formats.
+versions and consistent terminal outcomes. The broker and sandboxed runner
+also exchange typed UEBA tool requests and results. Local Pi SDK objects,
+configuration files and third-party APIs keep their own formats.
 
 A `Completed` frame alone is insufficient: the coordinator also checks run
 identity, process exit and bounded output/deadlines. Completion does not establish
