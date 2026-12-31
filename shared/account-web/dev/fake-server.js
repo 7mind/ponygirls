@@ -1,5 +1,7 @@
 // Fake account HTTP v1 for the harness: answers the injected `fetch` of account.js from an in-memory
 // fixture. Development and test scaffolding only; never served by a dashboard.
+import { UEBA_MEDIA_TYPE, decodeAccountRequest, encodeAccountResponse } from '../account-ueba.js';
+
 const API = '/api/account/v1';
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -122,7 +124,8 @@ export function withProviderSignIn(f) {
 // R53 of the design: a path of the page's own origin.
 const validReturnPath = path => typeof path === 'string' && [...path].length <= RETURN_PATH_MAX && path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path);
 
-const json = (status, body, headers) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
+// Local account projections; handle() writes the same typed bytes as the service.
+const json = (status, body, headers) => ({ status, body, headers });
 const failure = (status, code, headers) => json(status, { error: { code, message: 'sanitized' } }, headers);
 const ok = () => json(200, { ok: true }, {});
 const rateLimited = () => failure(429, 'rate-limited', { 'Retry-After': String(RATE_LIMIT_SECONDS) });
@@ -153,6 +156,13 @@ export function createFakeAccountServer(fixture, onCall) {
   const validChoice = choice => ['inherit', 'enabled', 'disabled'].includes(choice);
 
   function handle(call) {
+    const result = dispatch(call);
+    if (result instanceof Promise) return result; // the deliberately unanswered loading scenario
+    const { status, body, headers } = result;
+    return new Response(encodeAccountResponse(call.method, API + call.path, status, body),
+      { status, headers: { 'Content-Type': UEBA_MEDIA_TYPE, 'Cache-Control': 'no-store', ...headers } });
+  }
+  function dispatch(call) {
     const { method, path, body } = call;
     if (path === '/login' && method === 'POST') {
       if (state.login === 'locked') return body.login === FAKE_LOCKED_LOGIN && body.password === FAKE_PASSWORD && body.totp === FAKE_LOCKED_CODE ? json(200, { user: state.user }, {}) : failure(401, 'unauthorized', {});
@@ -287,7 +297,10 @@ export function createFakeAccountServer(fixture, onCall) {
   async function fetch(resource, options) {
     const url = new URL(String(resource), 'http://harness');
     if (!url.pathname.startsWith(API)) throw new Error(`The account harness only answers ${API}: ${url.pathname}`);
-    const call = { method: options.method, path: url.pathname.slice(API.length), body: options.body === undefined ? null : JSON.parse(options.body), actor: options.headers['X-Account-Actor'] ?? null, scopes: options.headers['X-Account-Scopes'] ?? null };
+    if (options.headers.Accept !== UEBA_MEDIA_TYPE) return new Response(null, { status: 406 });
+    if (options.method === 'POST' && options.headers['Content-Type'] !== UEBA_MEDIA_TYPE) return new Response(null, { status: 415 });
+    const body = options.body === undefined ? null : decodeAccountRequest(options.method, url.pathname, options.body);
+    const call = { method: options.method, path: url.pathname.slice(API.length), body, actor: options.headers['X-Account-Actor'] ?? null, scopes: options.headers['X-Account-Scopes'] ?? null };
     calls.push(call); onCall(call);
     if (state.hold !== null && `${call.method} ${call.path}` === state.hold) {
       const early = state.snapshot ? Promise.resolve().then(() => handle(call)) : null;
