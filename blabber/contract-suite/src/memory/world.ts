@@ -152,7 +152,7 @@ async function bridgeSocket(bridge: HttpBridge, service: MemoryBlabber, credenti
     return traffic !== undefined && traffic.sent === raw.received && traffic.received === raw.sent && (!ending || raw.gone) && service.live.idle();
   };
   const answer = await requestLive(bridge.origin, "GET", LIVE_PATH, [["Origin", bridge.origin], ...upgradeHeaders(websocketKey()), ...credentials], quiet);
-  if (answer.kind === "refused") throw new Error(`the bridge refused a browser's live socket: ${answer.status} ${answer.body}`);
+  if (answer.kind === "refused") throw new Error(`the bridge refused a browser's live socket: ${answer.status}`);
   return answer.socket.connection;
 }
 

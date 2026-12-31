@@ -16,14 +16,15 @@
 import assert from "node:assert/strict";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
-import type { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { encodeUeba, UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
 import { FAILURE_CODE, FAILURE_STATUS, type FailureCode, PROTOCOL_VERSION } from "../client.ts";
 import { VERSION_HEADER } from "../http.ts";
-import { LIVE_CLOSE, LIVE_KIND, LIVE_PATH, type LiveClient, type LiveEvent, pingText } from "../live.ts";
+import { LIVE_CLOSE, LIVE_KIND, LIVE_PATH, type LiveClient, type LiveEvent, pingBytes } from "../live.ts";
 import { type LiveAnswer, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
 import {
   agent, assertTimestamp, clockOf, type ContractBrowser, type ContractWorld, find, forwards, join, MS_PER_DAY, never, newest, type Person, type PersonAccount, post,
@@ -119,29 +120,42 @@ function assertRefused(answer: LiveAnswer, code: FailureCode, what: string): voi
   if (answer.kind === "switched") answer.socket.connection.abort();
   assert.equal(answer.kind, "refused", `${what}: not switched`);
   if (answer.kind !== "refused") return;
-  assert.equal(answer.status, FAILURE_STATUS[code], `${what}: ${answer.body}`);
-  assert.deepEqual([answer.failure?.code, answer.failure?.reason], [code, undefined], `${what}: ${answer.body}`);
-  assert.match(answer.body, /"reason":null/, `${what}: a refusal of the live route has no reason`);
+  assert.equal(answer.status, FAILURE_STATUS[code], what);
+  assert.deepEqual([answer.failure?.code, answer.failure?.reason], [code, undefined], `${what}: a complete Failure with no reason`);
+  assert.equal(answer.cacheControl, "no-store", what);
 }
 
 async function switched(answer: LiveAnswer, what: string): Promise<LiveClient> {
-  if (answer.kind === "refused") return assert.fail(`${what}: refused with ${answer.status} ${answer.body}`);
+  if (answer.kind === "refused") return assert.fail(`${what}: refused with ${answer.status}`);
   return answer.socket.connection;
 }
 
-/** Invalid pings (each closes with 1007): not JSON, not a ping, a member missing, extra or twice, a member of a wrong value. */
-function invalidPings(): string[] {
-  const valid = pingText("n", 1, undefined);
+/** A well-formed old ping must fail as text (1003) and never be sniffed inside a binary message (1007). */
+const LEGACY_PING = '{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":null,"head":null}';
+
+/** Invalid binary pings: each closes with 1007, before a presence report or a pong. */
+function invalidPings(): Array<[string, Uint8Array]> {
+  const ping = new LiveFrame(LIVE_KIND.ping, "n", 1, undefined, undefined, undefined);
+  const frame = (value: LiveFrame) => encodeUeba(LiveFrame.binCodec(), value);
+  const valid = frame(ping);
+  const nonfinite = (value: number) => {
+    const bytes = Buffer.from(valid);
+    // The eight bytes of clientTs immediately precede the three absent fields.
+    bytes.writeDoubleLE(value, bytes.length - 3 - 8);
+    return bytes;
+  };
+  const badNonce = Buffer.from(valid);
+  badNonce[badNonce.indexOf("n", badNonce.indexOf("ping") + 4)] = 0xff;
   return [
-    "{", "[]", "{\"kind\":\"ping\",\"nonce\":\"n\",\"clientTs\":1}", valid.replace("\"ping\"", "\"pong\""), pingText("", 1, undefined),
-    pingText("n".repeat(65), 1, undefined), valid.replace("\"clientTs\":1", "\"clientTs\":null"), pingText("n", 1, "Not A Room"),
-    valid.replace("\"serverTs\":null", "\"serverTs\":1"), valid.replace("\"head\":null", "\"head\":1"), valid.replace("}", ",\"extra\":1}"),
-    valid.replace("\"clientTs\":1", "\"clientTs\":1e400"), valid.replace("\"head\":null", "\"head\":null,\"head\":null"),
-    // A member twice whose earlier value is not a scalar, which a parse that collapses duplicates would not see.
-    valid.replace("\"head\":null", "\"head\":[1,2],\"head\":null"), valid.replace("\"head\":null", "\"head\":{\"a\":1},\"head\":null"),
-    valid.replace("\"room\":null", "\"room\":[\"x\",\"y\"],\"room\":null"), valid.replace("\"kind\":\"ping\"", "\"kind\":\"ping\",\"kind\":\"ping\""),
-    // Text after the object, a cut-off object, an unterminated string, a control character in the nonce.
-    `${valid}x`, valid.slice(0, -1), "{\"kind\":\"ping", pingText("a\u0001b", 1, undefined),
+    ["empty", Buffer.alloc(0)], ["legacy bytes", Buffer.from(LEGACY_PING)], ["noncompact", Buffer.from([1, ...valid.slice(1)])],
+    ["pong", frame(ping.with({ kind: LIVE_KIND.pong }))], ["absent nonce", frame(ping.with({ nonce: undefined }))],
+    ["empty nonce", pingBytes("", 1, undefined)], ["long nonce", pingBytes("n".repeat(65), 1, undefined)],
+    ["absent timestamp", frame(ping.with({ clientTs: undefined }))], ["bad room", pingBytes("n", 1, "Not A Room")],
+    ["server timestamp", frame(ping.with({ serverTs: 1 }))], ["head", frame(ping.with({ head: 1 }))],
+    ["infinity", nonfinite(Infinity)], ["NaN", nonfinite(NaN)], ["control in nonce", pingBytes("a\u0001b", 1, undefined)],
+    ["invalid UTF-8", badNonce], ["unknown optional tag", Buffer.from([...valid.slice(0, -1), 2])],
+    ["extra absent field", Buffer.from([...valid, 0])], ["two frames in one", Buffer.concat([valid, valid])],
+    ["truncated frame", valid.slice(0, -1)], ["truncated string", valid.slice(0, 3)],
   ];
 }
 
@@ -168,7 +182,7 @@ export function liveCases(scenario: Scenario): void {
 
   scenario("live: the route is GET only; POST /api/v1/live is not-found", ["live", "wire"], async (world) => {
     const wire = wireOf(world);
-    const answer = await requestLive(wire.origin, "POST", LIVE_PATH, [["Authorization", `Bearer ${wire.token("first")}`]], null);
+    const answer = await requestLive(wire.origin, "POST", LIVE_PATH, [["Accept", UEBA_MEDIA_TYPE], ["Authorization", `Bearer ${wire.token("first")}`]], null);
     assertRefused(answer, FAILURE_CODE.notFound, "POST");
   });
 
@@ -340,17 +354,17 @@ export function liveCases(scenario: Scenario): void {
     await closesWith(socket, LIVE_CLOSE.peerClosed);
   });
 
-  scenario("live: anything but a valid ping closes the socket: 1003 a frame that is not text, 1009 a fragment or a lone continuation, 1007 an invalid ping", ["live", "browsers"], async (world) => {
+  scenario("live: anything but a valid ping closes the socket: 1003 text, 1009 a fragment or a lone continuation, 1007 an invalid ping", ["live", "browsers"], async (world) => {
     const { browser } = await browserOf(world, "first");
     const closing = async (send: (socket: LiveClient) => void, code: number, what: string): Promise<void> => {
       const socket = await browser.live();
       send(socket);
       await closesWith(socket, code).catch((error: unknown) => assert.fail(`${what}: ${String(error)}`));
     };
-    await closing((socket) => socket.sendBinary(), LIVE_CLOSE.unsupported, "a binary frame");
-    await closing((socket) => socket.sendText("{", false), LIVE_CLOSE.fragmented, "a fragment");
+    await closing((socket) => socket.sendText(LEGACY_PING), LIVE_CLOSE.unsupported, "a legacy text frame");
+    await closing((socket) => socket.sendBinary(pingBytes("n", 1, undefined), false), LIVE_CLOSE.fragmented, "a fragment");
     await closing((socket) => socket.sendContinuation(), LIVE_CLOSE.fragmented, "a continuation");
-    for (const text of invalidPings()) await closing((socket) => socket.sendText(text, true), LIVE_CLOSE.invalid, text);
+    for (const [label, bytes] of invalidPings()) await closing((socket) => socket.sendBinary(bytes, true), LIVE_CLOSE.invalid, label);
   });
 
   scenario("live: the end of a session closes its sockets with 4401 at once: another sign-in in the browser", ["live", "browsers"], async (world) => {
@@ -534,7 +548,7 @@ export function liveCases(scenario: Scenario): void {
     assert.equal((await presenceIn(first.person, room, first.person.handle)).presence, Presence.Away, "the last report ended");
   });
 
-  scenario("live: the end of a socket ends its report, however it ends: the client's close, an invalid frame, a fragment, a frame that is not text, the end of the session",
+  scenario("live: the end of a socket ends its report, however it ends: the client's close, an invalid frame, a fragment, a text frame, the end of the session",
     ["live", "browsers", "settles"], async (world, room) => {
       const viewer = await browserOf(world, "first");
       await join(viewer.person, room, "reading");
@@ -549,9 +563,9 @@ export function liveCases(scenario: Scenario): void {
         assert.equal((await presenceIn(viewer.person, room, viewer.person.handle)).presence, Presence.Away, `${what}: the report ended`);
       };
       await ending("the client's close", async (socket) => socket.close(), LIVE_CLOSE.peerClosed);
-      await ending("an invalid ping", async (socket) => socket.sendText("{", true), LIVE_CLOSE.invalid);
-      await ending("a fragment", async (socket) => socket.sendText("{", false), LIVE_CLOSE.fragmented);
-      await ending("a binary frame", async (socket) => socket.sendBinary(), LIVE_CLOSE.unsupported);
+      await ending("an invalid ping", async (socket) => socket.sendBinary(Buffer.from([0]), true), LIVE_CLOSE.invalid);
+      await ending("a fragment", async (socket) => socket.sendBinary(Buffer.from([0]), false), LIVE_CLOSE.fragmented);
+      await ending("a legacy text frame", async (socket) => socket.sendText(LEGACY_PING), LIVE_CLOSE.unsupported);
       await ending("the end of the session", async (_socket, browser) => { await browser.signIn("second"); }, LIVE_CLOSE.signedOut);
     });
 

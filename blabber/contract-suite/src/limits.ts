@@ -29,7 +29,7 @@ export interface LiveLimits {
   /** Sockets open at once for one account, and of them for one browser session; one more is closed with 1013. */
   socketsPerAccount: number;
   socketsPerSession: number;
-  /** The largest text frame the server reads from a browser. */
+  /** The largest binary frame the server reads from a browser. */
   frameBytes: number;
   /** Per socket, the control frames (pongs, the heartbeat's pings) rendered and not yet written, and their payload bytes;
    * one more closes the socket with 1013. */

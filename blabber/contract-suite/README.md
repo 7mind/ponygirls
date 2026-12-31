@@ -11,13 +11,16 @@ comments and `blabber/README.md` now state. The contract is frozen since set 4.
   failure codes and their statuses; `TokenSearchClient`, search with a bearer token (owner decision Q208); the failure reasons (`FAILURE_REASON`, ruling R27), which a `BlabberFailure`
   carries as `reason` (`null` when the refusal has none).
 - `src/operations.ts`: every route with its method, path and the codecs of its request and result.
-- `src/http.ts`: the HTTP clients, through the generated codecs of `@ponygirls/blabber-api`.
+- `src/http.ts`: the HTTP clients, through the generated compact UEBA codecs of `@ponygirls/blabber-api`.
+  Every structured request declares `Accept: application/x-baboon-ueba` and a request DTO uses the same Content-Type.
+  Each result or Failure is exactly one bounded value. A non-UEBA proxy response is not a service refusal.
 - `src/limits.ts`: the configured limits a service declares (the live socket's heartbeat and socket limits among them), and
   the production values.
 - `src/live.ts`: the live socket as a client sees it: the close codes (R30), the kinds of frames, a ping's encoding, the
   strict reading of a server's frame, and `LiveClient`, the client end of a socket that the cases drive.
 - `src/websocket.ts`: enough of RFC 6455 for it: the frame codec and a raw client over TCP that sends exactly what a case
-  asks for (a fragment, a binary frame, an unanswered heartbeat), which a browser's WebSocket cannot.
+  asks for (a fragment, a legacy text frame, an unanswered heartbeat), which a browser's WebSocket cannot. The upgrade
+  needs no custom Accept header. Each data message is one binary `LiveFrame`.
 - `src/embedding/`: the scripted vectors (`scripted.ts`: a constant dimension and one per concept, whose two words
   share no word for a lexical search) and the scripted embedding endpoint of the real-server world (`endpoint.ts`), which
   the in-memory service's search by meaning computes with the same function. They establish the contract's behaviour,
@@ -49,7 +52,7 @@ are registered only for a profile that has it; they are not skipped, they do not
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
 | `browsers` (`world.browser()`, `wire.session`) | The world can sign people in: browser sessions of a person and of an administrator | Every case that uses a browser session: people, the room list of a person, archive, an administrator's reads and removals, search admission, and the wire cases of a browser session |
-| `liveSocket` (`ContractBrowser.live`) | The service has the live socket | `suite/live.ts`. With `rawHttp`: the route before a socket exists (a bearer token `forbidden`, the version first, `POST` `not-found`, another origin, none or two `forbidden`), and with `browsers` the rest of it (4401 without a valid credential, `invalid` for no upgrade or a bad handshake, R33; a session needs no actor header; the `Authorization` header decides the credential, its scheme in any case). With `browsers`: the pong; the shape of a room hint (the room and a head, nothing of the message) and reading forward after any hint converges, also after a burst; `rooms` when the list changes and when the account changes (`ContractBrowser.changeAccount`); hints after leaving, removal and archive (R32); a reconnect catches up over `history` and `rooms`; the close codes with their causes (1000, 1003, 1007 including a member given twice, 1009, 4401 by a sign-in that replaces the session or a disabled account, 1013 beyond the socket limits); the end of the transport without a close frame; a person's presence by its sockets' reports (R31). A room member who is no party of a direct message (any world) learns only that its sequence passed, and with a socket only a hint of the room |
+| `liveSocket` (`ContractBrowser.live`) | The service has the live socket | `suite/live.ts`. With `rawHttp`: the route before a socket exists (a bearer token `forbidden`, the version first, `POST` `not-found`, another origin, none or two `forbidden`), and with `browsers` the rest of it (4401 without a valid credential, `invalid` for no upgrade or a bad handshake, R33; a session needs no actor header; the `Authorization` header decides the credential, its scheme in any case). With `browsers`: the pong; the shape of a room hint (the room and a head, nothing of the message) and reading forward after any hint converges, also after a burst; `rooms` when the list changes and when the account changes (`ContractBrowser.changeAccount`); hints after leaving, removal and archive (R32); a reconnect catches up over `history` and `rooms`; the close codes with their causes (1000, 1003 for text, 1007 including a duplicate value or missing field tag, 1009, 4401 by a sign-in that replaces the session or a disabled account, 1013 beyond the socket limits); the end of the transport without a close frame; a person's presence by its sockets' reports (R31). A room member who is no party of a direct message (any world) learns only that its sequence passed, and with a socket only a hint of the room |
 
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
@@ -85,7 +88,7 @@ Not run against the real server, and why:
 
 Refusals (ruling R27): `refusedWith(code, work)` requires the code and no reason; `refusedBecause(code, reason, work)`
 the code and that reason. Every refusal the suite provokes uses one of the two, so a reason where the contract lists
-none fails a case as much as a missing one; the wire cases require `"reason": null` in the body of a refusal without
+none fails a case as much as a missing one; the wire cases require the `reason` tag encoding absence in a refusal without
 one. The activities of ruling R24 and the outlook rule of R25 (its precedence, the restored and the spent budget, the
 hold, the unreported activity, a replay) are `suite/outlooks.ts`; the precedence of `NotAccepting` and `Away` needs
 `controlsTime`, the cases with a person `browsers`.
@@ -156,7 +159,8 @@ the run recorded (the server's command, the PostgreSQL it launched) outlives it:
 process id and start time, and nothing else is signalled. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
 with the extension's HTTP client and a profile of its own, without the live socket.
 
-The session clients (`SessionClient`) predate search and have no search route: a world's token searches through
+The real-server leg signs in with the shared `shared/account-web/account-ueba.js` module. The session clients
+(`SessionClient`) predate search and have no search route: a world's token searches through
 `httpTokenSearchClient` and the world's raw HTTP access, so a world needs no member of its own for it. Search cases find by a word of their own, so they hold on a server reused
 between runs; those that search every room of an account assume it is a member of at most 512 rooms (the case of the
 limit uses `service`, which no other case searches without a room). The in-memory service's Lexical search matches
@@ -196,9 +200,7 @@ ending (noticed at the next frame or heartbeat), a hint pending while retention 
 silent; the server and the in-memory service end the connection without a close frame), and a report never withdrawn
 because the server ended; semantic quality and the server's exact ranking (the scripted vectors pin what is counted, returned and paged, and
 that the nearest message scores highest), the indexing preference, and an administrator's search with `othersDirect`
-(Q206); a request body with a duplicate member name, which is `invalid`
-(ruling R23): the bridge decodes bodies with `JSON.parse`, which keeps the last of two equal names, so it does not
-model the refusal; what a client cannot observe at all: whether an attach or join without a topic wakes a waiting
+(Q206); what a client cannot observe at all: whether an attach or join without a topic wakes a waiting
 pull, whether a read mark is announced, the moderation log.
 
 ## For the dashboard

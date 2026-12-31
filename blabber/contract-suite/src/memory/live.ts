@@ -20,10 +20,10 @@
  * writer would; they are coalesced while held.
  */
 import { randomBytes } from "node:crypto";
-import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { decodeUeba, encodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { LIVE_CLOSE, LIVE_KIND, LiveConnection, type LiveWire, type ServerCloseCode } from "../live.ts";
 import type { LiveLimits } from "../limits.ts";
-import { CODEC_CONTEXT } from "../operations.ts";
 import type { Scheduler } from "./clock.ts";
 
 /** The browser session a socket was opened with. */
@@ -49,7 +49,7 @@ export interface LiveState {
 
 /** What the hub writes to a socket's client. */
 export interface LivePeer {
-  text(text: string): void;
+  binary(bytes: Uint8Array): void;
   ping(payload: Buffer): void;
   /** A close frame: the socket's last. */
   close(code: ServerCloseCode): void;
@@ -59,11 +59,11 @@ export interface LivePeer {
 
 /** What a socket's transport reports from its client. */
 export interface LiveEndpoint {
-  /** A text frame; `final` false: a fragment. */
-  text(text: string, final: boolean): void;
+  /** A binary frame; `final` false: a fragment. */
+  binary(bytes: Uint8Array, final: boolean): void;
   /** A frame whose declared length exceeds `frameBytes`, before its payload is read. */
   oversized(): void;
-  binary(): void;
+  unsupported(): void;
   continuation(): void;
   pong(payload: Buffer): void;
   close(): void;
@@ -76,9 +76,8 @@ const MAX_NONCE_CHARS = 64;
 const HEARTBEAT_NONCE_BYTES = 8;
 const ROOM_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const CONTROL = /\p{Cc}/u;
-const PING_MEMBERS = ["clientTs", "head", "kind", "nonce", "room", "serverTs"];
 
-type Control = { kind: "text"; text: string } | { kind: "ping"; payload: Buffer };
+type Control = { kind: "binary"; payload: Uint8Array } | { kind: "ping"; payload: Buffer };
 
 interface Socket {
   caller: LiveCaller | null;
@@ -106,100 +105,23 @@ interface Ping {
   room: string | undefined;
 }
 
-/** A JSON scalar of a flat object: a string, a number, null, true or false. */
-type Scalar = string | number | boolean | null;
-const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/;
-const LITERALS: ReadonlyArray<[string, Scalar]> = [["null", null], ["true", true], ["false", false]];
-
-/**
- * The members of a JSON object whose values are scalars, in order and with repetitions; null for anything else (an
- * array or object as a value, a syntax error, text after the object). It reads each member before anything is collapsed,
- * is bounded by the text, and never throws.
- */
-export function flatMembers(text: string): Array<[string, Scalar]> | null {
-  let at = 0;
-  const blank = (): void => { while (at < text.length && /[ \t\n\r]/.test(text[at]!)) at += 1; };
-  const string = (): string | null => {
-    if (text[at] !== "\"") return null;
-    const start = at;
-    at += 1;
-    while (at < text.length && text[at] !== "\"") at += text[at] === "\\" ? 2 : 1;
-    if (at >= text.length) return null;
-    at += 1;
-    try {
-      return JSON.parse(text.slice(start, at)) as string;
-    } catch {
-      return null;
-    }
-  };
-  const scalar = (): { value: Scalar } | null => {
-    if (text[at] === "\"") {
-      const value = string();
-      return value === null ? null : { value };
-    }
-    const number = NUMBER.exec(text.slice(at));
-    if (number !== null) {
-      at += number[0].length;
-      return { value: Number(number[0]) };
-    }
-    for (const [word, value] of LITERALS) {
-      if (text.startsWith(word, at)) {
-        at += word.length;
-        return { value };
-      }
-    }
+/** Exactly one valid ping, as the server judges it. Anything else is null (closed with 1007). */
+export function parsePing(bytes: Uint8Array): Ping | null {
+  let frame: LiveFrame;
+  try {
+    frame = decodeUeba(LiveFrame.binCodec(), bytes);
+  } catch {
     return null;
-  };
-  const members: Array<[string, Scalar]> = [];
-  blank();
-  if (text[at] !== "{") return null;
-  at += 1;
-  blank();
-  if (text[at] === "}") at += 1;
-  else {
-    for (;;) {
-      blank();
-      const name = string();
-      if (name === null) return null;
-      blank();
-      if (text[at] !== ":") return null;
-      at += 1;
-      blank();
-      const value = scalar();
-      if (value === null) return null;
-      members.push([name, value.value]);
-      blank();
-      if (text[at] === ",") { at += 1; continue; }
-      if (text[at] === "}") { at += 1; break; }
-      return null;
-    }
   }
-  blank();
-  return at === text.length ? members : null;
+  const { kind, nonce, clientTs, serverTs, room, head } = frame;
+  if (kind !== LIVE_KIND.ping || nonce === undefined || nonce === "" || [...nonce].length > MAX_NONCE_CHARS || CONTROL.test(nonce)) return null;
+  if (clientTs === undefined || !Number.isFinite(clientTs) || serverTs !== undefined || head !== undefined) return null;
+  if (room !== undefined && !ROOM_ID.test(room)) return null;
+  return { nonce, clientTs, room };
 }
 
-/**
- * A ping, judged as the server judges it: exactly the six members of `LiveFrame`, each once, every value a scalar;
- * `kind` "ping"; `nonce` 1 to 64 characters without control characters; `clientTs` a number finite as a 64-bit float;
- * `serverTs` and `head` null; `room` null or a room id. Anything else is null (closed with 1007).
- */
-export function parsePing(text: string): Ping | null {
-  const members = flatMembers(text);
-  if (members === null) return null;
-  if (JSON.stringify(members.map(([name]) => name).sort()) !== JSON.stringify(PING_MEMBERS)) return null;
-  const value = new Map(members);
-  const kind = value.get("kind");
-  const nonce = value.get("nonce");
-  const clientTs = value.get("clientTs");
-  const room = value.get("room");
-  if (kind !== LIVE_KIND.ping || typeof nonce !== "string" || nonce === "" || [...nonce].length > MAX_NONCE_CHARS || CONTROL.test(nonce)) return null;
-  if (typeof clientTs !== "number" || !Number.isFinite(clientTs) || value.get("serverTs") !== null || value.get("head") !== null) return null;
-  if (room !== null && (typeof room !== "string" || !ROOM_ID.test(room))) return null;
-  return { nonce, clientTs, room: room === null ? undefined : room };
-}
-
-function frameText(frame: LiveFrame): string {
-  return JSON.stringify(LiveFrame_JsonCodec.instance.encode(CODEC_CONTEXT, frame));
+function frameBytes(frame: LiveFrame): Uint8Array {
+  return encodeUeba(LiveFrame.binCodec(), frame);
 }
 
 function sameSet(a: Set<string>, b: Set<string>): boolean {
@@ -246,16 +168,16 @@ export class MemoryLive {
       }
     }
     return {
-      text: (text, final) => this.receive(socket, () => {
+      binary: (bytes, final) => this.receive(socket, () => {
+        if (bytes.byteLength > this.limits.frameBytes) return this.drop(socket);
         if (!final) return this.shut(socket, LIVE_CLOSE.fragmented);
-        if (Buffer.byteLength(text, "utf8") > this.limits.frameBytes) return this.drop(socket);
-        const ping = parsePing(text);
+        const ping = parsePing(bytes);
         if (ping === null) return this.shut(socket, LIVE_CLOSE.invalid);
         this.report(socket, ping.room);
-        this.enqueue(socket, { kind: "text", text: frameText(new LiveFrame(LIVE_KIND.pong, ping.nonce, ping.clientTs, this.scheduler.now(), undefined, undefined)) });
+        this.enqueue(socket, { kind: "binary", payload: frameBytes(new LiveFrame(LIVE_KIND.pong, ping.nonce, ping.clientTs, this.scheduler.now(), undefined, undefined)) });
       }),
       oversized: () => { if (!socket.closed) this.drop(socket); },
-      binary: () => this.receive(socket, () => this.shut(socket, LIVE_CLOSE.unsupported)),
+      unsupported: () => this.receive(socket, () => this.shut(socket, LIVE_CLOSE.unsupported)),
       continuation: () => this.receive(socket, () => this.shut(socket, LIVE_CLOSE.fragmented)),
       pong: (payload) => this.receive(socket, () => { if (socket.awaiting !== null && socket.awaiting.equals(payload)) socket.awaiting = null; }),
       close: () => this.receive(socket, () => this.shut(socket, LIVE_CLOSE.peerClosed)),
@@ -358,7 +280,7 @@ export class MemoryLive {
   /** A control frame for the writer; beyond `queuedFrames` or `queuedBytes` the socket closes with 1013 instead. */
   private enqueue(socket: Socket, frame: Control): void {
     const queued = [...socket.control, frame];
-    const bytes = queued.reduce((sum, control) => sum + (control.kind === "text" ? Buffer.byteLength(control.text, "utf8") : control.payload.length), 0);
+    const bytes = queued.reduce((sum, control) => sum + control.payload.byteLength, 0);
     if (queued.length > this.limits.queuedFrames || bytes > this.limits.queuedBytes) return this.shut(socket, LIVE_CLOSE.tryLater);
     socket.control.push(frame);
     this.wake(socket);
@@ -409,7 +331,7 @@ export class MemoryLive {
       }
       const control = socket.control.shift();
       if (control !== undefined) {
-        if (control.kind === "text") socket.peer.text(control.text);
+        if (control.kind === "binary") socket.peer.binary(control.payload);
         else socket.peer.ping(control.payload);
         continue;
       }
@@ -423,13 +345,13 @@ export class MemoryLive {
       if (socket.changed || socket.roomsDue || rejected.length > 0 || listChanged) {
         socket.changed = false;
         socket.roomsDue = false;
-        socket.peer.text(frameText(new LiveFrame(LIVE_KIND.rooms, undefined, undefined, undefined, undefined, undefined)));
+        socket.peer.binary(frameBytes(new LiveFrame(LIVE_KIND.rooms, undefined, undefined, undefined, undefined, undefined)));
         continue;
       }
       const room = [...socket.pending].sort()[0];
       if (room === undefined) return;
       socket.pending.delete(room);
-      socket.peer.text(frameText(new LiveFrame(LIVE_KIND.room, undefined, undefined, undefined, room, readable.get(room))));
+      socket.peer.binary(frameBytes(new LiveFrame(LIVE_KIND.room, undefined, undefined, undefined, room, readable.get(room))));
     }
   }
 
@@ -479,9 +401,9 @@ export function directLive(open: (peer: LivePeer) => LiveEndpoint, idle: () => b
     deliver(() => { if (endpoint !== null && !ended) work(endpoint); });
   };
   const wire: LiveWire = {
-    text: (text, final) => toServer((to) => to.text(text, final)),
-    burst: (texts) => toServer((to) => { for (const text of texts) to.text(text, true); }),
-    binary: () => toServer((to) => to.binary()),
+    binary: (bytes, final) => toServer((to) => to.binary(bytes, final)),
+    burst: (frames) => toServer((to) => { for (const bytes of frames) to.binary(bytes, true); }),
+    text: () => toServer((to) => to.unsupported()),
     continuation: () => toServer((to) => to.continuation()),
     pong: (payload) => toServer((to) => to.pong(Buffer.from(payload))),
     close: () => toServer((to) => to.close()),
@@ -499,7 +421,7 @@ export function directLive(open: (peer: LivePeer) => LiveEndpoint, idle: () => b
     connection.closed(code);
   };
   endpoint = open({
-    text: (text) => deliver(() => connection.text(text)),
+    binary: (bytes) => deliver(() => connection.binary(bytes)),
     ping: (payload) => deliver(() => connection.pinged(payload)),
     close: (code) => deliver(() => end(code)),
     drop: () => deliver(() => end(LIVE_CLOSE.abnormal)),
