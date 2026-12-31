@@ -1,4 +1,4 @@
-// Haystack browser API client. All state travels in JSON bodies or the
+// Haystack browser API client. All state travels in UEBA bodies or the
 // HttpOnly cookie (never URLs); saved UI state lives in the URL fragment,
 // which browsers never send to the server.
 export class AuthError extends Error {
@@ -57,7 +57,7 @@ import { MODES, SCORE_TEXT, UNAVAILABLE_REASONS, type RetrievalModeName } from "
 import { WriteCoordinator } from "./pending-write.ts";
 export { PendingWriteBlocked } from "./pending-write.ts";
 import { parseRaw as parse } from "./lossless-json.ts";
-import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
+import { type BaboonBinCodec, BaboonEncoderFailure, encodeUeba, decodeUeba, UEBA_MEDIA_TYPE } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import {
   Ack, AnalyzeResult, CompletionResult, DocumentPayload, Failure, FindRequest, FindResult, GetRequest,
   HistoryRequest, HistoryResult, Identity, Item as WireItem,
@@ -66,11 +66,9 @@ import {
   type FindEvidence, type FindRecord,
 } from "../../generated/typescript/haystack/api/index.ts";
 
-const context = BaboonCodecContext.Default;
 const version = WireItem.BaboonDomainVersion;
-interface Codec<T> {
-  encode(context: BaboonCodecContext, value: T): unknown;
-  decode(context: BaboonCodecContext, json: unknown): T;
+class BadResponse extends ApiError {
+  constructor(status: number) { super(status, { code: "unavailable", message: "bad response" }); }
 }
 /** `serviceUnavailable`: a 503 is decoded like other failures (retrieval reasons) instead of being a network error. */
 async function request(path: string, init: RequestInit, serviceUnavailable = false): Promise<Response> {
@@ -79,42 +77,35 @@ async function request(path: string, init: RequestInit, serviceUnavailable = fal
   if (res.status === 502 || (res.status === 503 && !serviceUnavailable) || res.status === 504) throw new NetworkError();
   return res;
 }
-async function call<T>(path: string, codec: Codec<T>, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
+async function call<T>(path: string, codec: BaboonBinCodec<T>, body?: Uint8Array<ArrayBuffer>, method = "POST", signal?: AbortSignal): Promise<T> {
   const owner = sessionIdentity;
   return callCurrent(path, codec, body, method, () => sessionIdentity === owner, signal);
 }
-async function callCurrent<T>(path: string, codec: Codec<T>, body: unknown, method: string, isCurrent: () => boolean, signal?: AbortSignal,
-  serviceUnavailable = false): Promise<T> {
-  const res = await request(path, {
-    method, headers: { "Content-Type": "application/json", "X-Haystack-Version": version },
-    body: method === "GET" ? undefined : JSON.stringify(body ?? {}), signal,
-  }, serviceUnavailable);
+async function callCurrent<T>(path: string, codec: BaboonBinCodec<T>, body: Uint8Array<ArrayBuffer> | undefined, method: string,
+  isCurrent: () => boolean, signal?: AbortSignal, serviceUnavailable = false): Promise<T> {
+  const headers: Record<string, string> = { Accept: UEBA_MEDIA_TYPE, "X-Haystack-Version": version };
+  if (body !== undefined) headers["Content-Type"] = UEBA_MEDIA_TYPE;
+  const res = await request(path, { method, headers, body, signal }, serviceUnavailable);
   if (!isCurrent()) throw new SupersededRequestError();
+  if (res.headers.get("Content-Type")?.toLowerCase() !== UEBA_MEDIA_TYPE) throw new BadResponse(res.status);
+  let bytes: Uint8Array;
+  try { bytes = new Uint8Array(await res.arrayBuffer()); }
+  catch {
+    if (!isCurrent()) throw new SupersededRequestError();
+    throw new BadResponse(res.status);
+  }
+  if (!isCurrent()) throw new SupersededRequestError();
+  let fault: Failure;
+  try {
+    if (res.ok) return decodeUeba(codec, bytes);
+    fault = decodeUeba(Failure.binCodec(), bytes);
+  } catch { throw new BadResponse(res.status); }
   if (res.status === 401) {
     writes.clear(); sessionIdentity = { key: undefined };
     throw new AuthError();
   }
-  let parsed: unknown;
-  try { parsed = await res.json(); }
-  catch {
-    if (!isCurrent()) throw new SupersededRequestError();
-    throw new ApiError(res.status, { code: "unavailable", message: "bad response" });
-  }
-  if (!isCurrent()) throw new SupersededRequestError();
-  if (!res.ok) {
-    try {
-      const fault = Failure.jsonCodec().decode(context, parsed);
-      if (typeof fault.code !== "string" || typeof fault.message !== "string" || !Array.isArray(fault.spans)) throw new Error("failure");
-      throw new ApiError(res.status, fault);
-    } catch (error) {
-      if (error instanceof ApiError) throw error;
-      throw new ApiError(res.status, { code: "unavailable", message: "bad response" });
-    }
-  }
-  try { return codec.decode(context, parsed); }
-  catch { throw new ApiError(res.status, { code: "unavailable", message: "bad response" }); }
+  throw new ApiError(res.status, fault);
 }
-function encode<T>(codec: Codec<T>, value: T): unknown { return codec.encode(context, value); }
 
 export interface Principal {
   userId: string;
@@ -350,16 +341,17 @@ let sessionIdentity: SessionIdentity = { key: undefined };
 const identityKey = (identity: Identity): string => JSON.stringify([identity.userId, identity.tokenId]);
 const writes = new WriteCoordinator<PutResult>(
   async (op) => {
-    const result = await call("/api/v1/put", PutResult.jsonCodec(), encode(PutRequest.jsonCodec(),
+    const result = await call("/api/v1/put", PutResult.binCodec(), encodeUeba(PutRequest.binCodec(),
       new PutRequest(op.key, new DocumentPayload(op.documentJson), op.expectedRevision, op.requestId)));
     if (result.key !== op.key || !Number.isSafeInteger(result.revision) || result.revision < 1 || typeof result.replayed !== "boolean" ||
         typeof result.metadata.modifiedAt !== "string" || typeof result.metadata.modifiedBy !== "string")
       throw new ApiError(200, { code: "unavailable", message: "bad response" });
     return result;
   },
-  // A decoded terminal client fault establishes an outcome; transport failures,
-  // unreadable 2xx responses, request timeout and server failures do not.
-  (error) => error instanceof AuthError || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408),
+  // Encoding fails before fetch. After sending, only a decoded terminal client fault
+  // establishes an outcome; even a 4xx with an unreadable body can be a proxy response.
+  (error) => error instanceof BaboonEncoderFailure || error instanceof AuthError ||
+    (error instanceof ApiError && !(error instanceof BadResponse) && error.status >= 400 && error.status < 500 && error.status !== 408),
 );
 export const api = {
   pendingWrite: writes.snapshot,
@@ -367,9 +359,9 @@ export const api = {
   subscribePendingWrite: writes.subscribe,
   subscribeConfirmedWrite: writes.subscribeConfirmed,
   retryPendingWrite: () => writes.retry(),
-  logout: async () => { const result = await call("/api/v1/logout", Ack.jsonCodec()); writes.clear(); sessionIdentity = { key: undefined }; return result; },
+  logout: async () => { const result = await call("/api/v1/logout", Ack.binCodec()); writes.clear(); sessionIdentity = { key: undefined }; return result; },
   whoami: async (isCurrent: () => boolean): Promise<Principal> => {
-    const identity = await callCurrent("/api/v1/whoami", Identity.jsonCodec(), undefined, "GET", isCurrent);
+    const identity = await callCurrent("/api/v1/whoami", Identity.binCodec(), undefined, "GET", isCurrent);
     if (isCurrent()) {
       const key = identityKey(identity);
       if (sessionIdentity.key !== undefined && sessionIdentity.key !== key) writes.clear();
@@ -378,13 +370,13 @@ export const api = {
     return { userId: identity.userId, type: identity.userType as Principal["type"], tokenId: identity.tokenId, activityProjectId: identity.activityProjectId };
   },
   /** `signal` aborts the request: its caller has stopped waiting for it. */
-  get: async (key: string, revision?: number, signal?: AbortSignal) => toItem(await call("/api/v1/get", WireItem.jsonCodec(),
-    encode(GetRequest.jsonCodec(), new GetRequest(key, revision)), "POST", signal)),
+  get: async (key: string, revision?: number, signal?: AbortSignal) => toItem(await call("/api/v1/get", WireItem.binCodec(),
+    encodeUeba(GetRequest.binCodec(), new GetRequest(key, revision)), "POST", signal)),
   put: (key: string, documentJson: string, expectedRevision: number, requestId: string) =>
     writes.execute({ key, documentJson, expectedRevision, requestId }),
   search: async (query: string, opts?: { project?: string; limit?: number; cursor?: string; sort?: SearchSort }) => {
     const sort = opts?.sort ?? { field: "key", direction: "asc" };
-    const result = await call("/api/v1/search", SearchResult.jsonCodec(), encode(SearchRequest.jsonCodec(),
+    const result = await call("/api/v1/search", SearchResult.binCodec(), encodeUeba(SearchRequest.binCodec(),
       new SearchRequest(query, opts?.project, opts?.limit ?? 20, opts?.cursor, new WireSearchSort(sort.field, sort.direction))));
     return { items: result.items.map(toSummary), cursor: result.cursor };
   },
@@ -396,7 +388,7 @@ export const api = {
     const owner = sessionIdentity;
     let result: FindResult;
     try {
-      result = await callCurrent("/api/v1/find", FindResult.jsonCodec(), encode(FindRequest.jsonCodec(),
+      result = await callCurrent("/api/v1/find", FindResult.binCodec(), encodeUeba(FindRequest.binCodec(),
         new FindRequest(request.query, request.limit, request.cursor, new WireSearchSort(request.sort.field, request.sort.direction), request.preferRelevance, true)),
         "POST", () => sessionIdentity === owner, undefined, true);
     } catch (error) {
@@ -417,13 +409,13 @@ export const api = {
   },
   /** Diagnostics of the unified language for `query`; the bounds that depend on the answering mode come from `find`. */
   findAnalyze: async (query: string) => {
-    const result = await call("/api/v1/find-analyze", AnalyzeResult.jsonCodec(), encode(QueryRequest.jsonCodec(), new QueryRequest(query, query.length)));
+    const result = await call("/api/v1/find-analyze", AnalyzeResult.binCodec(), encodeUeba(QueryRequest.binCodec(), new QueryRequest(query, query.length)));
     return { valid: result.valid, diagnostics: result.spans };
   },
-  history: (key: string) => call("/api/v1/history", HistoryResult.jsonCodec(), encode(HistoryRequest.jsonCodec(), new HistoryRequest(key))),
-  historyGet: async (key: string, revision: number) => toItem(await call("/api/v1/get", WireItem.jsonCodec(),
-    encode(GetRequest.jsonCodec(), new GetRequest(key, revision)))),
-  complete: (query: string, caret = query.length) => call("/api/v1/complete", CompletionResult.jsonCodec(),
-    encode(QueryRequest.jsonCodec(), new QueryRequest(query, caret))),
-  values: (field: string) => call("/api/v1/values", ValuesResult.jsonCodec(), encode(ValuesRequest.jsonCodec(), new ValuesRequest(field))),
+  history: (key: string) => call("/api/v1/history", HistoryResult.binCodec(), encodeUeba(HistoryRequest.binCodec(), new HistoryRequest(key))),
+  historyGet: async (key: string, revision: number) => toItem(await call("/api/v1/get", WireItem.binCodec(),
+    encodeUeba(GetRequest.binCodec(), new GetRequest(key, revision)))),
+  complete: (query: string, caret = query.length) => call("/api/v1/complete", CompletionResult.binCodec(),
+    encodeUeba(QueryRequest.binCodec(), new QueryRequest(query, caret))),
+  values: (field: string) => call("/api/v1/values", ValuesResult.binCodec(), encodeUeba(ValuesRequest.binCodec(), new ValuesRequest(field))),
 };

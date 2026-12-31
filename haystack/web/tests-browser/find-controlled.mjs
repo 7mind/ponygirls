@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { chromium } from "playwright-core";
+import { liveBytes, liveValue } from "./wire.mjs";
 
 const executablePath = process.env.HAYSTACK_CHROMIUM;
 assert.ok(typeof executablePath === "string" && executablePath.startsWith("/"), "HAYSTACK_CHROMIUM must name the pinned browser executable");
@@ -151,9 +152,9 @@ try {
     await page.routeWebSocket("**/api/v1/live", (socket) => {
       sockets.push(socket);
       socket.onMessage((message) => {
-        const frame = JSON.parse(String(message));
+        const frame = liveValue(message);
         if (frame.kind !== "ping") return;
-        const pong = () => socket.send(JSON.stringify({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
+        const pong = () => socket.send(liveBytes({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
         if (held) unanswered.push(pong); else pong();
       });
     });
@@ -171,7 +172,7 @@ try {
       /** The connection's first verification after the page's load. */
       verify: async () => { held = false; for (const pong of unanswered.splice(0)) pong(); await verified(); await frames(page); },
       /** A record changed. */
-      change: () => taken(() => sockets.at(-1).send(JSON.stringify({ kind: "changed", key: "ops:note-000", revision: 5, nonce: null, clientTs: null, serverTs: null }))),
+      change: () => taken(() => sockets.at(-1).send(liveBytes({ kind: "changed", key: "ops:note-000", revision: 5, nonce: null, clientTs: null, serverTs: null }))),
       /** The dashboard replaces its connection while the old one is alive, as it does when the browser reports a network change. */
       replace: () => taken(() => page.evaluate(() => { window.dispatchEvent(new Event("online")); })),
       /** The connection is lost and the dashboard connects again. */

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { chromium, firefox } from "playwright-core";
 import { writePasswordHash } from "./credentials.mjs";
+import { decodeAccountResponse, liveValue, postData, UEBA_MEDIA_TYPE } from "./wire.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
 
 const CONN = process.env.HAYSTACK_TEST_PG;
@@ -64,13 +65,11 @@ const backendPort = await freePort();
 const parent = express();
 parent.use((req, res) => {
   const headers = { ...req.headers };
-  let body;
-  if (req.body !== undefined) { body = JSON.stringify(req.body); headers["content-length"] = Buffer.byteLength(body); }
   const upstream = http.request({ hostname: "127.0.0.1", port: backendPort, path: req.originalUrl, method: req.method, headers }, (reply) => {
     res.writeHead(reply.statusCode, reply.headers); reply.pipe(res);
   });
-  upstream.on("error", () => { if (!res.headersSent) res.status(503).json({ code: "unavailable", message: "server unreachable", spans: [], currentRevision: null }); else res.destroy(); });
-  if (body !== undefined) upstream.end(body); else req.pipe(upstream);
+  upstream.on("error", () => { if (!res.headersSent) res.set("Cache-Control", "no-store").status(503).end(); else res.destroy(); });
+  req.pipe(upstream);
 });
 server = http.createServer(parent);
 server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
@@ -227,7 +226,7 @@ await check("canonical keys survive browsing", async () => {
     await login(page, humanPassword);
     const response = page.waitForResponse((r) => r.url().endsWith("/api/v1/get"));
     await page.getByText("unicode identity", { exact: true }).click();
-    assert.equal((await response).request().postDataJSON().key, "u%3Ani:caf%C3%A9%20%F0%9F%90%8E");
+    assert.equal(postData((await response).request()).key, "u%3Ani:caf%C3%A9%20%F0%9F%90%8E");
     await page.getByText("canonical key", { exact: true }).waitFor();
   } finally { await ctx.close(); }
 });
@@ -268,11 +267,14 @@ await check("login flow + persisted session", async () => {
   await page.getByRole("button", { name: "Copy secret", exact: true }).click();
   if (FIREFOX) await page.getByRole("status").filter({ hasText: /Secret copied|Clipboard unavailable/ }).first().waitFor();
   else await page.getByRole("status").filter({ hasText: "Secret copied to clipboard" }).waitFor();
-  const issuedWhoami = () => fetch(`${base}/api/v1/whoami`, { headers: { Authorization: `Bearer ${issuedSecret}`, "X-Haystack-Version": "1.0.0" }, signal: AbortSignal.timeout(15000) });
+  const issuedWhoami = () => fetch(`${base}/api/v1/whoami`, { headers: { Accept: UEBA_MEDIA_TYPE, Authorization: `Bearer ${issuedSecret}`, "X-Haystack-Version": "1.0.0" }, signal: AbortSignal.timeout(15000) });
   assert.equal((await issuedWhoami()).status, 200, "issued token authenticates through the real API bearer boundary");
-  const accountResponse = await ctx.request.get(`${base}/api/account/v1`, { headers: { Origin: base } });
+  const accountResponse = await ctx.request.get(`${base}/api/account/v1`, { headers: { Origin: base, Accept: UEBA_MEDIA_TYPE } });
   assert.equal(accountResponse.status(), 200);
-  assert.ok(!(await accountResponse.text()).includes(issuedSecret), "listed metadata must not reveal the one-time token secret");
+  assert.equal(accountResponse.headers()["content-type"], UEBA_MEDIA_TYPE);
+  const accountBytes = await accountResponse.body();
+  decodeAccountResponse("GET", "/api/account/v1", accountResponse.status(), accountBytes);
+  assert.ok(!accountBytes.includes(issuedSecret), "listed metadata must not reveal the one-time token secret");
   await page.getByRole("button", { name: "I have saved it", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Yes, I have saved it", exact: true }).click();
   await secret.waitFor({ state: "detached" });
@@ -423,7 +425,7 @@ await check("silent heartbeat loss opens an overlapping replacement", async () =
       const id = ++count;
       const upstream = socket.connectToServer();
       upstream.onMessage((message) => {
-        if (drop && id === 1 && JSON.parse(String(message)).kind === "pong") { dropped++; resolveDrop(); return; }
+        if (drop && id === 1 && liveValue(message).kind === "pong") { dropped++; resolveDrop(); return; }
         socket.send(message);
       });
     });

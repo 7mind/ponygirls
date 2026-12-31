@@ -124,13 +124,16 @@
   the same database on incoming frames, heartbeat, notification admission and
   frame delivery, including logout performed by another server instance. A failed connection
   or HTTP 502/503/504 preserves the cookie and reports service unavailability.
-  Only HTTP 401 or a WebSocket session rejection (4401) prompts sign-in.
+  Only a typed HTTP 401 or a WebSocket session rejection (4401) prompts sign-in.
   After an outage, refresh or retry revalidates the existing cookie. Its
   browser retention limits and explicit credential revocation still apply.
 
 ## Account settings boundary
 
-The independent JSON protocol is `/api/account/v1`, not a Baboon domain version:
+`/api/account/v1` uses the [shared account Baboon model](../../shared/account-wire/models/accounts.baboon)
+and [UEBA transport](api.md#first-party-http), independently of the Haystack domain version.
+The fields below are local projections. `{}` means the generated `EmptyRequest`,
+not an absent body:
 
 | Method/path suffix | Request | Success |
 |---|---|---|
@@ -151,13 +154,13 @@ the displayed user's `actor`. Missing/duplicate/malformed actor is 400 `invalid`
 a valid actor for another owner is 409 `conflict` with no mutation. The check is
 inside the same JDBC transaction as the session/owner lookup and side effect.
 This prevents another tab's replacement cookie from redirecting a stale settings
-action to its new owner. Legacy domain logout deliberately keeps its old envelope.
+action to its new owner. Domain logout (`/api/v1/logout`) sends no request DTO.
 
 Account routes reject query strings and bearer credentials. Host and Origin must
 match the configured public authority exactly; absent Origin needs explicit
-`Sec-Fetch-Site: same-origin`. Bodies require JSON, at most16KiB, depth8, strict
-UTF8/duplicate-key validation and exact fields. Responses are no-store and
-no-referrer. Errors are sanitized `{error:{code,message}}`; unavailable config/DB
+`Sec-Fetch-Site: same-origin`. Request bodies are a single compact UEBA DTO,
+at most 16 KiB, with strict UTF-8 validation. Responses are no-store and
+no-referrer. Typed account errors project to `{error:{code,message}}`; unavailable config/DB
 is 503, never a fabricated invalid-password response. They do not expose SQL,
 paths, passwords, hashes or submitted content.
 
@@ -343,7 +346,7 @@ a session; an administrator reads empty lists).
   the UI shell carries no item/user/token data. No service workers. Logout
   / identity change clears in-memory client state.
 - `Referrer-Policy: no-referrer` on UI + dynamic responses. Saved UI state
-  in URL fragment only; search text and keys travel in JSON bodies.
+  in URL fragment only; search text and keys travel in UEBA request bodies.
   Fragments stay in browser history — documented, not claimed secret.
 - Per-layer logging allowlists (tests assert approved fields present and
   every unapproved field absent):

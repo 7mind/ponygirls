@@ -8,6 +8,7 @@
 // the page meet, and the loop writes at the minute boundaries of the real clock. A server has no clock to move, so
 // that scenario waits in real time, once, and says for what (RECORDED_POINT_MS).
 import assert from "node:assert/strict";
+import { reply, UEBA_MEDIA_TYPE } from "./wire.mjs";
 import { readFileSync } from "node:fs";
 import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
@@ -144,7 +145,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
       window.modelsViolations = [];
       document.addEventListener("securitypolicyviolation", (event) => window.modelsViolations.push(`${event.violatedDirective}: ${event.blockedURI}`));
     });
-    const refusal = (status, code) => (route) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code, message: code, spans: [], currentRevision: null }) });
+    const refusal = (status, code) => (route) => reply(route, status, { code, message: code, spans: [], currentRevision: null });
     const gate = Promise.withResolvers();
     let summaries = 0;
     if (view === "none") await context.route(`**${MODELS_API}`, refusal(404, "not-found"));
@@ -159,6 +160,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("request", (request) => {
       const { pathname } = new URL(request.url());
+      if (pathname === MODELS_API || pathname.startsWith(`${MODELS_API}/`)) assert.equal(request.headers().accept, UEBA_MEDIA_TYPE);
       if (pathname === MODELS_API) asked.push("summary");
       else if (pathname.startsWith(`${MODELS_API}/`)) asked.push(pathname.slice(MODELS_API.length + 1));
     });

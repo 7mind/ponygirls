@@ -1,8 +1,8 @@
 # Haystack — sole current API (Scala port)
 
 Authoritative model: [`models/current.baboon`](../models/current.baboon),
-`haystack.api` **1.0.0**. Pinned Baboon 0.0.202 generates Scala2.13 and TypeScript;
-handwritten code never patches generated codecs. Only this version is registered.
+`haystack.api` **1.0.0**. Pinned Baboon 0.0.202 generates Scala and TypeScript
+codecs. Only this version is registered.
 No independent deployments require old DTOs/routes/codecs/cursors. Stored data,
 credentials, history and acknowledged outcomes are separately preserved.
 
@@ -12,15 +12,34 @@ credentials, history and acknowledged outcomes are separately preserved.
 all three describe only1.0.0. `X-Haystack-Version: 1.0.0` explicitly selects current;
 an absent header also selects current, but any removed/future value fails
 `version-mismatch`. Every dynamic response, including faults, is no-store and
-no-referrer. Private queries/keys are JSON bodies, never URL query parameters.
+no-referrer. Private queries and keys travel in the request body, never URL query parameters.
 
-Use generated classes **and codecs**, not interface casts or custom legacy JSON:
+**Upgrade the server, dashboard and CLI together.** Structured first-party HTTP
+uses one compact Baboon UEBA value per body. The route and status select the
+codec; there is no outer type envelope. Send `Accept: application/x-baboon-ueba`
+even for GETs, health, version probes and bodyless mutations. Send exactly
+`Content-Type: application/x-baboon-ueba` for a DTO body, without parameters.
+A bodyless request sends no bytes and no `Content-Type`. Missing or incompatible
+Accept is 406; an unsupported request media type is 415. These refusals have no
+body. Security and routing checks may reject a request earlier. The WebSocket
+upgrade and SSO callback navigation do not require these media headers.
+
+Success and typed failures use the same UEBA media type. Clients reject a wrong
+media type, malformed binary data and trailing bytes, never fall back to JSON,
+and do not interpret a proxy failure page as a service refusal. For instance,
+the TypeScript client sends `encodeUeba(GetRequest.binCodec(), new GetRequest(key, undefined))`
+and reads `decodeUeba(Item.binCodec(), bytes)` on success or
+`decodeUeba(Failure.binCodec(), bytes)` on a domain fault. JSON examples in
+these first-party sections are **local projections**, not HTTP payloads.
+External MCP, document JSON, CLI input/output and saved state keep their own formats.
+
+Use generated classes **and codecs**:
 
 | Route | Generated request → response |
 |---|---|
 | `GET /api/v1/health` | none → `Ack` (no data/auth) |
 | `POST /api/v1/login` | legacy `LoginRequest` decoded, then `unauthorized`; never sets a bearer cookie |
-| `POST /api/v1/logout` | empty object → `Ack`; deletes the current browser session and expires its cookie |
+| `POST /api/v1/logout` | none → `Ack`; deletes the current browser session and expires its cookie |
 | `GET /api/v1/whoami` | none → `Identity(userId,userType,tokenId,activityProjectId)` |
 | `POST /api/v1/get` | `GetRequest(key,revision?)` → `Item` |
 | `POST /api/v1/put` | `PutRequest` → `PutResult` |
@@ -37,14 +56,14 @@ Use generated classes **and codecs**, not interface casts or custom legacy JSON:
 
 `Item.document` and `PutRequest.document` are named `DocumentPayload { json:str }`.
 The contained text is validated by shared `LosslessJson`, not Circe doubles. For
-example, the generated PutRequest codec emits:
+example, this `PutRequest` projection preserves a large integer inside the document:
 
 ```json
 {"key":"p:i","document":{"json":"{\"title\":\"t\",\"description\":\"d\",\"fields\":{\"n\":9007199254740993},\"type\":\"fact\",\"status\":\"actual\",\"importance\":\"low\",\"human-attention\":\"cleared\",\"links\":[]}"},"expectedRevision":0,"requestId":"0193e8d5-6f5c-7a1b-8c2d-000000000001"}
 ```
 
-Envelope counters use generated i32 codecs. Optional fields are encoded according
-to generated codecs (JSON null), not handwritten omission conventions. The browser
+Revision counters are i32. Generated codecs encode optional fields using UEBA
+presence flags (absent is `undefined` in TypeScript, null in the domain's JSON projection). The browser
 parses only the inner document with its lossless codec and keeps fields as exact
 text. It never `JSON.parse`s arbitrary document numbers into JS numbers.
 
@@ -90,8 +109,9 @@ that is too slow for the store's time bound by what it reads (a `search`,
 
 ## Independent account API
 
-Password sign-in and browser-only token settings use `/api/account/v1`, with
-strict JSON rather than generated domain DTOs. See [auth.md](auth.md#account-settings-boundary)
+Password sign-in and session-only token settings use `/api/account/v1` and the
+[shared account model](../../shared/account-wire/models/accounts.baboon) over UEBA.
+See [auth.md](auth.md#account-settings-boundary)
 for the complete login/account/list/issue/revoke/logout contract, owner-bound
 `X-Account-Actor` header, immutable declarative tokens and sanitized error wrapper.
 The domain's generated version, audit IDs, bearer access and item policy are unchanged.
@@ -101,7 +121,8 @@ Browser cookies authenticate only durable sessions, never configured/issued API 
 
 `GET /api/models/v1` and `GET /api/models/v1/history/<range>` (`1h`, `24h`, `7d`, `30d`) answer the dashboard's page
 "Models" to a browser session; a bearer token is refused `unauthorized`. They are shared code behind Haystack's
-admission and no operation of the generated contract: the CLI and the MCP tools do not use them. Their handler
+admission, with a [separate generated UEBA model](../../shared/models-wire/models/current.baboon):
+the CLI and the MCP tools do not use them. Their handler
 waits, so its answer or its refusal follows one more check of the session, as above; they read no body. A server
 on ClickHouse does not have them (`not-found`). See the server's README, "The Models view".
 
@@ -145,8 +166,8 @@ score; totals declare ExactMatches or CandidateWindow and rankingLimit. No mutab
 hydration relabels an older published hit.
 
 Partial readiness is declared, not refused. Semantic/hybrid rank only
-publications of the active profile; `RetrieveResult.pending` (i64, a JSON decimal
-string like `total`) counts the sources inside the query's
+publications of the active profile; `RetrieveResult.pending` (i64, projected to a
+decimal string in CLI JSON like `total`) counts the sources inside the query's
 authorization/project/archived/expiry scope whose current revision has no
 readable publication under the active profile. Records with indexing disabled
 for either their creator or their current revision's author do not contribute to
@@ -205,9 +226,8 @@ server's response; upgrade clients with the server.
 is (bearer or session cookie), and the identity is checked once more before
 delivery. `FindRequest`:
 
-- `query`: the query text. `limit`: 1 to 100, judged as the request's codec
-  reads it (the model's 32-bit integer; the pinned codec narrows a larger JSON
-  number, as for `search` and `retrieve`). `cursor`: null, or the cursor of
+- `query`: the query text. `limit`: 1 to 100 (a signed 32-bit integer).
+  `cursor`: absent, or the cursor of
   the page before, of a request with the same `query`, `limit`, `sort` and
   `preferRelevance`.
 - `sort`: the column order, `SearchSort(field,direction)` with the fields and
@@ -239,8 +259,8 @@ delivery. `FindRequest`:
   nearest set holds (100). `pending`: as `RetrieveResult.pending`, the largest
   count over the query's search texts; `"0"` when the mode is lexical or absent.
 
-`total` and `pending` are i64 (JSON decimal strings); an absent optional is JSON
-null; `mode` and `kind` are the enums' names.
+`total` and `pending` are i64. In the JSON projection only, they are decimal strings,
+an absent optional is null, and `mode` and `kind` are the enums' names.
 
 The server chooses the mode of a query with search text and no directive:
 hybrid where it offers it, otherwise lexical, and lexical too when a query
@@ -254,7 +274,8 @@ without search text, and one in lexical mode, calls no model.
 | 200 | | `FindResult` |
 | 400 | `invalid-query` | a diagnostic of the language or of the directive, or a semantic or hybrid query beyond 8 search texts or 2048 UTF-16 code units in one; with spans |
 | 400 | `invalid-cursor` | a cursor that is malformed, of `search`, or of another request or mode |
-| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a URL query parameter; another content type than `application/json` |
+| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a URL query parameter |
+| 406 / 415 | | transport refused (no DTO): incompatible `Accept` / `Content-Type` |
 | 503 | `unavailable` | one of the two fixed messages, for a mode a directive or a cursor names; any failure without a code of its own, with the message `unavailable` |
 
 Credentials, origin, version, rate limit and body size are answered as on every
@@ -264,7 +285,7 @@ the answer: `limit` and `sort`, the query, the cursor, the mode, the bounds of
 a semantic or hybrid query, whether the named mode is offered, the query
 embeddings, the store.
 
-A hybrid answer with evidence, as the native executable gave it in the transport
+A local projection of a hybrid answer with evidence from the transport
 suite (`harbour` without a directive, `limit` 1; the first of three records, found
 by its words and as the nearest):
 
@@ -282,13 +303,17 @@ The access log's `route` label of the two routes is `find` and `find-analyze`.
 
 ## Live/current browser state
 
-Generated `LiveFrame.kind` is `ping | pong | changed` with optional fields. Ping
+Each WebSocket data message carries one binary UEBA `LiveFrame`. The server
+closes on text (1003), malformed application pings (1007) or oversized incoming
+messages (1009); the browser and CLI reject text, too. WebSocket control frames
+are separate. Generated `LiveFrame.kind` is `ping | pong | changed` with optional fields. Ping
 requires bounded nonce and finite clientTs; pong echoes them with serverTs.
 Changed carries canonical key/revision. Session slots are scoped to the actual upgraded stream; invalid/non-upgrade handshakes never reserve capacity and carry no-store. Initial credential validation admits only bounded body reading: all authenticated body routes revalidate the exact captured identity/transport after the read and before dispatch. The result of a handler that waited (`get`, `put`, `search`, `find`, `retrieve`, `history`, `complete`, `values`, an MCP call) is delivered only after one more check of that identity; `whoami`, `capabilities`, `query/analyze` and `find-analyze` cannot wait, so the check that admitted the request, or its body, is the one before delivery. A failure that follows a wait (a body that cannot be read, or that is refused after it was read or dropped; a handler that fails after its read or write) is answered after a check of the same kind: a caller revoked meanwhile is `unauthorized` whatever the failure would have said. The failure of any of these checks is the answer, and no later check replaces it. The legacy `logout` is outside this: its transaction checks the session itself, and its failure is answered with no check after it. What a request's head alone refuses (the query, the content type, a declared length that is refused unread, `/mcp`'s `Accept` and protocol version) is no wait and is answered with no check after it.
 
 Only fresh committed writes publish;
-replay/terminal failure does not. Application frame cap1024bytes, transport safety
-ceiling1MiB, bounded64KiB/64frame outgoing queue, per-token8 sockets, real30second
+replay/terminal failure does not. Client pings are capped at 1,024 bytes. Clients accept
+server messages up to 64 KiB, including long legal keys. Server transport safety
+ceiling 1 MiB, bounded 64 KiB/64-frame outgoing queue, per-token 8 sockets, real 30-second
 protocol heartbeat with nonce validation (Pong frames are deliberately delivered to the service, not filtered by the builder). Revocation is checked on incoming and
 outgoing activity and heartbeat. Session rejection4401 alone asks for sign-in;
 network outages preserve cookies, reconnect/refetch and unsaved editor CAS.
