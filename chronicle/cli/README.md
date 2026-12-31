@@ -149,6 +149,13 @@ revocation and cookie lifetime, not a fabricated local TTL.
 | Deliberate management | `jobs retry`, `retry-failed preview/apply`, `reindex preview/apply/status`, groups/invitations/membership, token mint/revoke, purge, logout |
 | Complete typed application API | `rpc help [Operation]`, `rpc --file PATH\|-` (`call` alias); every current operation has a checked effect policy. Includes expression hints, legacy Archive result, LocateMessage, MCP test catalog/start/read/cancel, durable receipt lookup, and the mass retry of failed indexing jobs (`PreviewMassRetry`, a read, and `ApplyMassRetry`, a mutation): it has no command of its own, and its two operations go with the human session only, being no job operations for tokens. Hello/Ping/Pong are transport-owned, not a raw escape hatch. |
 
+Chronicle HTTP requests and replies (including account, version probes and raw
+manifests) use compact Baboon UEBA only, `application/x-baboon-ueba`. The socket
+sends a binary `ArchiveHelpOffer` with `wantArchiveReader=false` first, then
+`ClientEnvelope` messages, and accepts only binary `ServerEnvelope` responses.
+Upgrade the CLI and server together. Raw file bytes, the MCP JSON-RPC endpoint,
+JSON input documents and `--json` output retain their own formats.
+
 All RPC input is validated against a checked-in boundary schema derived directly
 from `models/chronicle.baboon`, **then** decoded/encoded with its sole current
 Baboon generated codecs. Missing/extra fields, duplicate JSON keys, invalid
@@ -156,8 +163,9 @@ UUIDs, primitives, enum values, unsupported unions, unsafe numeric i64 and
 out-of-range integers fail before transport.
 
 UUID comparisons use their case-insensitive domain identity, including envelope
-correlation, receipt IDs, pinned generations and MCP run keys. Accepted input
-spellings and payload text are not rewritten. Null generation equals only null;
+correlation, receipt IDs, pinned generations and MCP run keys. UEBA carries the
+UUID value, without case; recovery instructions retain the supplied spelling.
+Payload text is not rewritten. Null generation equals only null;
 opaque user/source identifiers, JSON-RPC IDs and profile names remain exact.
 
 `rpc help Operation` describes
@@ -358,10 +366,10 @@ exception is `raw --output`: the deadline bounds each of its requests, not the
 download (see "Raw downloads"). Requests are at
 most 8 MiB (HTTP) and 64 KiB (WS). Answers are bounded by the server's page bound:
 a page of several messages holds at most 64 MiB of stored values, measured as
-PostgreSQL jsonb text, and the server's JSON escapes U+007F..U+009F in six bytes
-where jsonb text needs one or two. A WS answer is therefore at most
-6 × 64 MiB + 1 MiB = 403,701,760 bytes, an MCP response (that JSON again as a JSON
-string: seven bytes for `\u007f`) at most 7 × 64 MiB + 1 MiB = 470,810,624 bytes, and
+PostgreSQL jsonb text. The WS receive limit remains
+6 × 64 MiB + 1 MiB = 403,701,760 bytes even though UEBA no longer escapes text as
+JSON. An MCP response (JSON within a JSON string: seven bytes for `\u007f`) is
+at most 7 × 64 MiB + 1 MiB = 470,810,624 bytes, and
 every other HTTP response at most 8 MiB. The CLI raises pinned Node 24's native
 WebSocket receive limit (128 MiB) to its bound; Node refuses a larger message from
 its frame header, unread, which the CLI reports as a failed connection naming the
