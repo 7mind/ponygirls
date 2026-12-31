@@ -50,6 +50,44 @@ root data LoginRequest { login: str password: str }
 
 root data LoginResponse { user: UserInfo versions: VersionInfo }
 
+root data LogoutAck {}
+
+root data ProfileSwitchPreview {
+  ownerId: str actor: str currentProfile: str targetProfile: str selectionHash: str backfillJobs: i32
+}
+
+root data ProfileSwitchRequest { requestId: uid targetProfile: str selectionHash: str confirm: bit }
+
+root data ProfileSwitchReceipt { requestId: uid targetProfile: str backfillJobs: i32 }
+
+data IndexingSessions {
+  total: i64 indexedCurrent: i64 olderProfile: i64 awaiting: i64 queued: i64 running: i64 failed: i64 orphaned: i64
+}
+
+data IndexingProvenance { model: str count: i64 }
+
+data IndexingWindowBucket { label: str done: i64 queued: i64 }
+
+data IndexingActiveJob { jobId: uid project: str completedWindows: i32 totalWindows: opt[i32] bulk: bit }
+
+data IndexingAnnotation {
+  servingModel: str servingRevision: str servingPolicy: str profileIdentity: str
+  slots: i32 claimOrder: str bulkLanes: i32 largeLanes: i32
+  provenance: lst[IndexingProvenance] windowBuckets: lst[IndexingWindowBucket]
+  knownWindowsCompleted: i64 knownWindowsTotal: i64 activeJobs: lst[IndexingActiveJob]
+}
+
+data IndexingTagging { totalPassages: i64 taggedSessions: i64 totalTags: i64 }
+
+data IndexingEmbedding { model: str revision: str embeddedPieces: i64 pendingPieces: i64 waitingSessions: i64 }
+
+data IndexingFailureGroup { stage: str error: str count: i64 }
+
+root data IndexingProgress {
+  owner: str sessions: IndexingSessions annotation: IndexingAnnotation tagging: IndexingTagging
+  embedding: IndexingEmbedding failures: lst[IndexingFailureGroup]
+}
+
 data VersionInfo { current: str minimum: str supported: lst[str] }
 
 data UserInfo { id: str login: str scopes: lst[Scope] }
