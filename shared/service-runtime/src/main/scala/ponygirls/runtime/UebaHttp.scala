@@ -1,7 +1,9 @@
 package ponygirls.runtime
 
 import baboon.runtime.shared.BaboonBinCodec
-import cats.effect.IO
+import cats.effect.{IO, SyncIO}
+import io.circe.Json
+import org.typelevel.vault.Key
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
 import ponygirls.wire.Ueba
@@ -28,4 +30,18 @@ object UebaHttp {
 
   def response[A](status: Status, codec: BaboonBinCodec[A], value: A): Response[IO] =
     bytes(status, Ueba.encode(codec, value))
+
+  // The account and models dispatchers select a result before the outer route knows the final
+  // status (e.g. delivery-time reauthorization). Keep the projection in memory, never in the body.
+  private val Projection = Key.newKey[SyncIO, Json].unsafeRunSync()
+
+  def projected(status: Status, value: Json): Response[IO] =
+    Response[IO](status).putHeaders(NoStore).withAttribute(Projection, value)
+
+  def deliver(response: Response[IO])(encode: (Int, Json) => Array[Byte]): Response[IO] = {
+    val value = response.attributes.lookup(Projection).getOrElse(throw new IllegalStateException("missing structured response"))
+    val outgoing = response.withAttributes(response.attributes.delete(Projection))
+    if (response.status == Status.SeeOther) outgoing
+    else outgoing.withEntity(encode(response.status.code, value)).putHeaders(Header.Raw(ContentType, Ueba.MediaType))
+  }
 }

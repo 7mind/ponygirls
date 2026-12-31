@@ -39,6 +39,7 @@ let
   # Manure also supplies its own account plane with the test hasher; Blabber runs the snapshot contract.
   accountTestFixtures = testkit ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/http4s/AccountFrames.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/boundary/DigestReaderContract.scala" ];
   manureSharedTestFixtures = accountTestFixtures ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
   blabberSharedTestFixtures = accountTestFixtures ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/boundary/CredentialSnapshotContract.scala" ];

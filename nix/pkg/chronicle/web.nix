@@ -41,7 +41,7 @@ buildNpmPackage {
   checkPhase = ''
     runHook preCheck
     cd web
-    UI_WEB_ROOT=${uiWeb} npm test
+    ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm test
     cd ..
     runHook postCheck
   '';
