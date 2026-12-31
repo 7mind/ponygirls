@@ -21,8 +21,9 @@ import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
   *    counter, a pending administrator, a digest that is not 64 lower-case hexadecimal digits, U+0000 in a text to
   *    store or to look up. Refused in addition, where PostgreSQL does not: text that UTF-8 cannot encode, and an empty
   *    enrollment id. Of an identity what `RowChecks.identity` refuses, and a display value that UTF-8 cannot encode.
-  *  - '''Compare-and-set.''' `updateUser` needs its one stored row and `deleteUser` its one pending row, read in this
-  *    unit; without it the unit ends as `unavailable`. The change lands only if nothing committed since that read.
+  *  - '''Compare-and-set.''' `updateUser` needs its one stored row, `deleteUser` its one pending row and `removeUser`
+  *    its one row that is not pending, read in this unit; without it the unit ends as `unavailable`. The change lands
+  *    only if nothing committed since that read.
   *  - '''Exclusion.''' `lockDirectory` has nothing to take: see [[AccountRows]].
   *
   * A call that fails ends the unit ([[UnitRows.call]]): a refusal here aborts, as the port says. Order: users by id and
@@ -72,6 +73,11 @@ private[clickhouse] final class ImperativeRows(rows: UnitRows) extends Imperativ
   def deleteUser(id: String): Unit = rows.call {
     lookup(id)
     if (!stored(id).exists(_.status == AccountStatus.Pending)) throw AccountFailure("unavailable")
+    rows.delete(ImperativeUser, id)
+  }
+  override def removeUser(id: String): Unit = rows.call {
+    lookup(id)
+    if (!stored(id).exists(_.status != AccountStatus.Pending)) throw AccountFailure("unavailable")
     rows.delete(ImperativeUser, id)
   }
 

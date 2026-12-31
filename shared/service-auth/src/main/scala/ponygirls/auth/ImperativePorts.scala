@@ -28,7 +28,7 @@ object PasswordHasher {
   * pattern; U+0000 in any text. A key is refused so before it is looked up. A row is read with every value or not at
   * all. An identity row is read for a decision, written and deleted only after `lockDirectory`. The four members have
   * a body that refuses, so that a view which wraps a store and states nothing of them keeps compiling
-  * (`AccountReads.unstated`); every store of the library states each.
+  * (`AccountReads.unstated`); every store of the library states each. So has `removeUser`.
   */
 private[auth] trait ImperativeUserRepository {
   /** Level 1 of the lock order (design D22): the same exclusion as `AccountRepository.lockDirectory`. */
@@ -42,6 +42,9 @@ private[auth] trait ImperativeUserRepository {
   def updateUser(row: StoredImperativeUser): Unit
   /** Rejection of a pending application: exactly one pending row; without it the transaction aborts as `unavailable`. */
   def deleteUser(id: String): Unit
+  /** The removal of an account that is no application: exactly one row that is not pending; without it the
+    * transaction aborts as `unavailable`. */
+  def removeUser(id: String): Unit = AccountReads.unstated("removeUser")
   /** Every row, by creation time, then by id. */
   def enrollments: Vector[StoredEnrollment]
   def enrollmentByDigest(digest: String): Option[StoredEnrollment]

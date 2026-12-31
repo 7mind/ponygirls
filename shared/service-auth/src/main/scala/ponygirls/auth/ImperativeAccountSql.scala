@@ -183,6 +183,7 @@ private[auth] final class PostgresImperativeUsers(c: Connection) extends Imperat
   def updateUser(row: StoredImperativeUser): Unit =
     exactlyOne(update(c, s"UPDATE ponygirls_imperative_users SET (${userColumns.mkString(",")})=($placeholders) WHERE id=?", (userValues(row) :+ text(row.id))*))
   def deleteUser(id: String): Unit = exactlyOne(update(c, "DELETE FROM ponygirls_imperative_users WHERE id=? AND status='pending'", text(id)))
+  override def removeUser(id: String): Unit = exactlyOne(update(c, "DELETE FROM ponygirls_imperative_users WHERE id=? AND status<>'pending'", text(id)))
   def enrollments: Vector[StoredEnrollment] = query(c, "SELECT * FROM ponygirls_imperative_enrollments ORDER BY created_at,id")(readEnrollment)
   def enrollmentByDigest(digest: String): Option[StoredEnrollment] =
     query(c, "SELECT * FROM ponygirls_imperative_enrollments WHERE digest=?", text(digest))(readEnrollment).headOption

@@ -983,4 +983,31 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       assertEquals(backend.transaction((users, _) => users.identities), Vector(kept))
     }}
   }
+
+  "25 the user store: an account that is no application is removed by its one row that is not pending; a pending row, an unknown id and a second removal are unavailable, and U+0000 in the id is a fault" in { (fixture: ImperativeFixture) =>
+    withinCase { fixture.withBackend { backend =>
+      def stored(id: String, status: AccountStatus): StoredImperativeUser = StoredImperativeUser(id, status, s"$id@example.test",
+        FastPasswordHasher.hash("synthetic password".toCharArray), SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false,
+        FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, start, CreatedVia.Signup, None, None, None, start, start)
+      def write(change: ImperativeUserRepository => Unit): Unit = backend.transaction((users, _) => change(users))
+      def unavailable(what: String)(change: ImperativeUserRepository => Unit): Unit = assertEquals(intercept[AccountFailure](write(change)).code, "unavailable", what)
+      def held: Vector[(String, AccountStatus)] = backend.transaction((users, _) => users.users.map(row => row.id -> row.status))
+      Vector(stored("alice", AccountStatus.Active), stored("bob", AccountStatus.Disabled), stored("carol", AccountStatus.Pending)).foreach(row => write(_.insertUser(row)))
+      unavailable("a pending row")(_.removeUser("carol"))
+      unavailable("an unknown id")(_.removeUser("dave"))
+      write(_.removeUser("alice"))
+      unavailable("a second removal")(_.removeUser("alice"))
+      val fault = Try(write(_.removeUser("bo\u0000b"))).failed.toOption.getOrElse(fail("the store accepted U+0000 in the id of an account to remove"))
+      assert(!fault.isInstanceOf[AccountFailure], "U+0000 in the id is a fault of the store, not a rejection")
+      assertEquals(held, Vector("bob" -> AccountStatus.Disabled, "carol" -> AccountStatus.Pending))
+      // A unit that fails after a removal keeps the row.
+      intercept[IllegalArgumentException](write { users =>
+        users.removeUser("bob")
+        throw new IllegalArgumentException("synthetic failure of the unit")
+      })
+      assertEquals(held, Vector("bob" -> AccountStatus.Disabled, "carol" -> AccountStatus.Pending))
+      write(_.removeUser("bob"))
+      assertEquals(held, Vector("carol" -> AccountStatus.Pending))
+    }}
+  }
 }

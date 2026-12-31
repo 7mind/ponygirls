@@ -71,6 +71,12 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
     userRows -= id
     written += 1
   }
+  override def removeUser(id: String): Unit = {
+    text(id)
+    if (!userRows.get(id).exists(_.status != AccountStatus.Pending)) throw AccountFailure("unavailable")
+    userRows -= id
+    written += 1
+  }
   def enrollments: Vector[StoredEnrollment] = enrollmentRows.values.toVector.sortBy(row => (row.createdAt, row.id))
   def enrollmentByDigest(digest: String): Option[StoredEnrollment] = { text(digest); enrollmentRows.values.find(_.digest == digest) }
   def putEnrollment(row: StoredEnrollment): Unit = {

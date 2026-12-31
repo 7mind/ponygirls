@@ -36,6 +36,12 @@ private[mongodb] final class ImperativeRows(rows: UnitRows) extends ImperativeUs
     rows.delete(ImperativeUsers, id)
     ()
   }
+  override def removeUser(id: String): Unit = rows.call {
+    lookup(id)
+    if (!stored(id).exists(_.status != AccountStatus.Pending)) throw AccountFailure("unavailable")
+    rows.delete(ImperativeUsers, id)
+    ()
+  }
 
   private def matching(field: String, value: String): Option[StoredEnrollment] =
     rows.first(Enrollments, Query(Filters.eq(field, value))).map(AccountDocuments.enrollment)
