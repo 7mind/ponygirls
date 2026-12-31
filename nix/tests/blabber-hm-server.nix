@@ -281,7 +281,7 @@ assert lib.hasInfix ''if ($http_host !~* "^services\.example\.test(:8448)?$") { 
 assert lib.hasInfix "location /api/ { proxy_pass http://127.0.0.1:47333;" (proxy main);
 assert lib.hasInfix "proxy_read_timeout 90s;" (proxy main);
 assert lib.hasInfix "error_log /dev/null;\nclient_max_body_size 8m;" (proxy main);
-assert lib.hasInfix ''add_header Retry-After 5 always; return 503 '{"code":"unavailable","message":"service unavailable","reason":null}';'' (proxy main);
+# The unavailable response and Retry-After are exercised against the rendered listener by blabber-proxy.
 # The dashboard's files come from the backend (with its page headers and host rule); headless, nothing outside /api/.
 assert lib.hasInfix "location / { proxy_pass http://127.0.0.1:47333;" (proxy main) && !(lib.hasInfix "location / { return 404; }" (proxy main));
 assert lib.hasInfix "location / { return 404; }" (proxy headless) && !(lib.hasInfix "location / { proxy_pass http://127.0.0.1:47333;" (proxy headless));
