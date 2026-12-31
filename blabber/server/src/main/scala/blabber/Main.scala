@@ -24,7 +24,7 @@ import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.auth.boundary.DigestReader
 import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
-import ponygirls.runtime.{CatsIOInjector, CheckedIO, ProductionLauncher, ServerCommand, StartFailure}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO, ProductionLauncher, ServerCommand, StartFailure, UebaHttp}
 import scala.concurrent.duration.*
 
 final class Services(val http: Http, val sweeper: SweepApi)
@@ -177,7 +177,7 @@ object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
     // loop, on the service's clock, and what its routes answer. A server on a store that keeps none has neither.
     val models = storage.models.map(kept => new ServingModels(kept, index.embedding.flatMap(_.measured), time.now, time.sleep, notice))
     AccountLayer.create(storage.accounts, storage.declared, published, runtime, config.indexing,
-      Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
+      UebaHttp.projected, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = messageIndexer(config)
     // Requests through the storage's chat store; retention through its background one (where the store separates
     // one: the background admission of the same pool on PostgreSQL; on ClickHouse an admission of the background's

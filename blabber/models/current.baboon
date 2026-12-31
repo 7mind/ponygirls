@@ -8,8 +8,10 @@ version "0.2.0"
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
 // 2026-11-27T16:00:00Z. Handles are "owner/nick"; the owner part is the account id and is assigned by the server.
 // Message.actor, RoomInfo.createdBy, RoomInfo.archivedBy and Participant.owner are account ids, not Identity.actor.
-// A request body is the exact encoding of its DTO: every member present (an absent optional is null), numbers i32,
-// no other member, no member name twice; anything else is invalid. A request may carry X-Blabber-Version: without it
+// One compact Baboon UEBA DTO per structured request and response, selected by route and status. No JSON, outer type
+// metadata or trailing bytes. Require Accept: application/x-baboon-ueba on HTTP operations (including discovery and
+// health, not the live upgrade); POSTs also require this Content-Type. Exactly one value, no parameters. Negotiation
+// failures are empty 406 and 415 respectively. A request may carry X-Blabber-Version: without it
 // it is served as the current version; a version that GET /api/versions does not list, or the header more than once
 // (also with equal values), is version-mismatch (400). A request authenticated by a browser session carries the header
 // X-Account-Actor with Identity.actor (not whoami, not the socket); another account's actor is conflict.
@@ -19,7 +21,7 @@ version "0.2.0"
 // route it is opened and closed with 4401. Every request but GET /api/versions and GET /api/v1/health names in Host one
 // of the service's hosts and carries at most one Origin, one of its origins (otherwise forbidden). Those two need no
 // credential and ignore Host, Origin and X-Blabber-Version (R52, as Haystack treats its health and discovery routes).
-// The routes under /api/account speak the shared account protocol, its error body ({error:{code,message}}) included;
+// The routes under /api/account speak the shared account protocol, its own typed error body included;
 // Failure is the error body of /api/v1 (R51).
 // Syntax (R28), which a client may check before sending; a violation is invalid: room id [a-z0-9][a-z0-9._-]{0,62};
 // nick [a-z0-9][a-z0-9._-]{0,31}, and not "human", the nick of every person; about and topic at most Limits.aboutChars
@@ -303,9 +305,10 @@ root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMod
 // From the server: "pong" echoes nonce and clientTs and adds serverTs; "room" says that something was committed in
 // a room the account may read now, and gives its head; "rooms" says: read whoami and rooms again (the list, the
 // administrator role or the right to read a room changed). The f64 members of this frame are clock values only.
-// A client frame is one unfragmented text frame of a ping. Close codes (R30): 4401 not signed in, or the session
-// ended; 1000 the peer closed; 1001 the server's heartbeat was not answered; 1003 a frame that is not text; 1007 a
-// text frame that is not a valid ping; 1009 a fragmented message; 1013 too many sockets, too many frames waiting, or
+// One unfragmented binary message per compact LiveFrame in either direction. A client sends only pings. Close codes
+// (R30): 4401 not signed in, or the session ended; 1000 the peer closed; 1001 the server's heartbeat was not answered;
+// 1003 a text message; 1007 a binary message that is not a valid ping; 1009 a fragmented message;
+// 1013 too many sockets, too many frames waiting, or
 // an outage: retry later.
 // The upgrade (R53, R33, R49, R50), the first that applies: the version header (version-mismatch); the Host and Origin
 // rule and the caller: a bearer token, in any case of the scheme, forbidden and not upgraded; then exactly one Origin, one
@@ -327,10 +330,10 @@ root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMod
 // - A hint pending for a room the account may no longer read is dropped and rooms is sent instead; a change of the
 //   account (its role, its being enabled) sends rooms even when the list did not change, or closes with 4401 when the
 //   session no longer authenticates. A join of a new room sends rooms, then the room's hint.
-// - The client's close is answered with 1000 whatever its code. A text frame longer than the service's frame limit ends
-//   the connection without a close frame (the client sees 1006). A ping is the six members of this frame, each once:
-//   nonce 1 to 64 code points without control characters, clientTs a JSON number finite as a 64-bit float (echoed as
-//   that float), serverTs and head null, room null or a room id; anything else is 1007. A pong's serverTs is the
+// - The client's close is answered with 1000 whatever its code. A frame longer than the service's frame limit ends
+//   the connection without a close frame (the client sees 1006). A ping has nonce 1 to 64 code points without control
+//   characters, clientTs a finite 64-bit float (echoed as that float), serverTs and head absent, room absent or a room
+//   id; anything else is 1007. A pong's serverTs is the
 //   service's clock in epoch milliseconds.
 // - 1013 for the frames waiting to be written counts the rendered control frames not yet written, the one being
 //   written included, against the service's bounds. The heartbeat's first ping is one heartbeat after the open, with an

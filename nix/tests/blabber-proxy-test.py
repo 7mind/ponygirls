@@ -20,12 +20,10 @@ from pathlib import Path
 
 cases = json.loads(Path(sys.argv[1]).read_text())
 output = Path(sys.argv[2])
-bodies = Path(sys.argv[3])
 passed = []
 # How long one step may take before the check fails; a deadline, never a wait.
 DEADLINE = 10
 PING_INTERVAL = 30  # LiveTiming.Production: the server pings an open live socket every 30 s
-unavailable = []
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 PAGE_HEADERS = [('Content-Security-Policy', CSP), ('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
@@ -398,7 +396,7 @@ def run(case):
                 assert first + read_exactly(sock, 14) == b'{"messages":[],"next":0}'
             passed.append(name + '-long-poll-unbuffered')
 
-            # An absent backend: the fixed Failure with Retry-After, for the API and (with a web root) the page; nothing of
+            # An absent backend: a bodyless 503 with Retry-After for the API and (with a web root) the page; nothing of
             # the request (query, credential) in nginx's log.
             backend.stop()
             canary = secrets.token_hex(24)
@@ -409,11 +407,10 @@ def run(case):
                 status, received, body = request(public, method, target, [('Host', own), ('Authorization', 'Bearer ' + canary),
                                                                           ('Content-Type', 'application/json')], b'{}' if method == 'POST' else b'')
                 assert status == 503, (target, status)
-                # Decoded with Blabber's generated Failure codec after this script (blabber-proxy.nix).
-                unavailable.append({'case': name, 'target': target.split('?')[0], 'body': json.loads(body)})
+                assert body == b'' and values(received, 'Content-Length') == ['0'], (target, received)
                 assert values(received, 'Retry-After') == ['5'] and values(received, 'Cache-Control') == ['no-store'], received
-                assert values(received, 'Content-Type') == ['application/json'], received
-            passed.append(name + '-absent-backend-fixed-503-retry-after')
+                assert values(received, 'Content-Type') == ['application/octet-stream'], received
+            passed.append(name + '-absent-backend-empty-503-retry-after')
         finally:
             process.terminate()
             try:
@@ -432,5 +429,4 @@ def run(case):
 
 for case in cases:
     run(case)
-bodies.write_text(json.dumps(unavailable, indent=2) + '\n')
 output.write_text(json.dumps({'tests': passed, 'cases': len(passed), 'failures': 0, 'errors': 0, 'skips': 0}, indent=2) + '\n')

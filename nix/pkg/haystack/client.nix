@@ -18,6 +18,10 @@ buildNpmPackage {
     ];
   };
   npmRoot = "cli";
+  ACCOUNT_WEB_ROOT = lib.fileset.toSource {
+    root = ../../../shared/account-web;
+    fileset = ../../../shared/account-web/account-ueba.js;
+  };
   npmDeps = fetchNpmDeps {
     name = "haystack-cli-npm-dependencies";
     src = lib.fileset.toSource {

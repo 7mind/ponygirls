@@ -1,6 +1,7 @@
 package blabber
 
-import blabber.http.Wire
+import blabber.support.ChatHttp
+import ponygirls.wire.Ueba
 import blabber.storage.clickhouse.StoreCollection
 import blabber.storage.TransferPostgres
 import cats.effect.IO
@@ -104,15 +105,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   /** A client whose request travels on a connection of its own. */
   private def alone: HttpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** One request of the configured token of the service account `ci`, through `via`; the status and the body. */
-  private def post(port: Int, operation: String, body: Json, via: HttpClient = client): (Int, Json) = {
-    val (answer, json) = postResponse(port, operation, body, via)
-    (answer.statusCode, json)
-  }
-  private def postResponse(port: Int, operation: String, body: Json, via: HttpClient): (HttpResponse[String], Json) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(60))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = via.send(request, HttpResponse.BodyHandlers.ofString())
-    answer -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+  private def post(port: Int, operation: String, body: Array[Byte], via: HttpClient = client): (Int, Array[Byte]) = {
+    val answer = ChatHttp.post(via, port, token, operation, body, JavaDuration.ofSeconds(60))
+    answer.statusCode -> answer.body
   }
   /** What the paths of the dashboard's Models view are answered on this store, to nobody and to the configured
     * token: the status and the failure's code of each. */
@@ -124,23 +119,26 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     val answer = client.send(credential.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
     // An answer of the view is no failure to decode: it is named as what it is.
     answer.statusCode -> (if (answer.statusCode == 200) "answered"
-      else Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code)
+      else {
+        val json = io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
+        api.Failure.codecJson.decode(baboon.runtime.shared.BaboonCodecContext.Default, json).fold(throw _, _.code)
+      })
   }
   /** The store keeps no readings of the models: the paths are no operation of a server on it, whoever asks. */
   private val NoSuchOperation = List((404, "not-found"))
   private val Room = "selection"
   private val Session = "pi:m1"
-  private def attach(port: Int, session: String = Session, nick: String = "main"): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
+  private def attach(port: Int, session: String = Session, nick: String = "main"): Int = post(port, "attach", Ueba.encode(api.AttachRequest.codecUeba,
     api.AttachRequest(Room, session, api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium"), nick, "", api.Accept.Room, None)))._1
   /** A post of the attached session: the status, and of an answered one the sequence and whether it was a replay. */
   private def say(port: Int, body: String, requestId: String, via: HttpClient = client): (Int, Option[(Int, Boolean)]) = {
-    val answer = post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId)), via)
-    (answer._1, Option.when(answer._1 == 200)(Wire.decode(api.PostResult.codecJson, answer._2)).map(result => result.seq -> result.replayed))
+    val answer = post(port, "post", Ueba.encode(api.PostRequest.codecUeba, api.PostRequest(Room, Session, Nil, body, None, requestId)), via)
+    (answer._1, Option.when(answer._1 == 200)(ChatHttp.decode(api.PostResult.codecUeba, answer._2)).map(result => result.seq -> result.replayed))
   }
   /** The room's Chat messages as the history route answers them: sequence and body. */
   private def history(port: Int, via: HttpClient = client): (Int, List[(Int, String)]) = {
-    val answer = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)), via)
-    (answer._1, if (answer._1 != 200) Nil else Wire.decode(api.HistoryResult.codecJson, answer._2).messages.filter(_.kind == api.MessageKind.Chat).map(message => message.seq -> message.body))
+    val answer = post(port, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)), via)
+    (answer._1, if (answer._1 != 200) Nil else ChatHttp.decode(api.HistoryResult.codecUeba, answer._2).messages.filter(_.kind == api.MessageKind.Chat).map(message => message.seq -> message.body))
   }
 
   store.test("serve on a database that holds nothing lays it out with production's bucket and answers an attach, a post and a history through HTTP from that database; it says at its start that it has no Models view on this store, and the view's paths are no operation of it, whoever asks; SIGTERM ends it with exit 0; a second start on the store it left writes no layout again and serves what the first stored") { case (dir, db) =>
@@ -274,16 +272,16 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         ready(server)
         assertEquals(attach(port), 200)
         val requestId = "collection-loser"
-        val payload = Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId))
-        val pending = CompletableFuture.supplyAsync(() => postResponse(port, "post", payload, client))
+        val payload = Ueba.encode(api.PostRequest.codecUeba, api.PostRequest(Room, Session, Nil, body, None, requestId))
+        val pending = CompletableFuture.supplyAsync(() => ChatHttp.post(client, port, token, "post", payload, JavaDuration.ofSeconds(60)))
         Engines.await(writing)
         val (exit, errors, report) = MainChild.run(dir, ExitBound, "collect-store", operator)
         assertEquals((exit, errors), (0, Nil))
         assert(report.startsWith("head=") && report.contains(" conflicts=0 ") && report.contains(" ended=[] unfinished=[] "), report)
         assertEquals(held(db, "engine.floor").size, 1)
         release.countDown()
-        val (response, json) = pending.get(ExitBound.toMillis, TimeUnit.MILLISECONDS)
-        assertEquals((response.statusCode, Wire.decode(api.Failure.codecJson, json).code, response.headers.firstValue("Retry-After").orElse("")),
+        val response = pending.get(ExitBound.toMillis, TimeUnit.MILLISECONDS)
+        assertEquals((response.statusCode, ChatHttp.decode(api.Failure.codecUeba, response.body).code, response.headers.firstValue("Retry-After").orElse("")),
           (503, "unavailable", "1"))
         assertEquals(history(port), (200, Nil))
         assert(!held(db, "blabber.message").exists(_._2.contains(body)))
@@ -354,26 +352,17 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * tells the body `n` from the others (a sender's body is not stored twice within the duplicate window) and weighs
     * what the others weigh. */
   private def heaviest(bytes: Int, n: Int): String = (0x0E + n).toChar.toString + "\u0001" * (bytes - 1)
-  /** A request whose answer may be tens of megabytes: the status and the answer's bytes, not decoded. */
-  private def heavy(port: Int, operation: String, body: Json): (Int, Array[Byte]) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(120))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
+  /** A request whose answer may be tens of megabytes. */
+  private def heavy(port: Int, operation: String, body: Array[Byte]): (Int, Array[Byte]) = {
+    val answer = ChatHttp.post(client, port, token, operation, body, JavaDuration.ofSeconds(120))
     answer.statusCode -> answer.body
   }
-  /** How often `bytes` holds the six characters by which a JSON document writes U+0001. */
-  private def controls(bytes: Array[Byte]): Long = {
-    val mark = ("\\" + "u0001").getBytes(java.nio.charset.StandardCharsets.US_ASCII)
-    var (count, at) = (0L, 0)
-    while (at <= bytes.length - mark.length) {
-      if ((0 until mark.length).forall(offset => bytes(at + offset) == mark(offset))) { count += 1; at += mark.length } else at += 1
-    }
-    count
-  }
+  /** Count the control characters in message bodies only: metadata also contains bytes of value 1. */
+  private def controls(messages: List[api.Message]): Long = messages.map(_.body.count(_ == '\u0001').toLong).sum
   /** The room list as the token's account reads it: the status and the body. */
-  private def rooms(port: Int): (Int, String) = {
-    val answer = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/rooms")).timeout(JavaDuration.ofSeconds(60))
-      .header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString())
+  private def rooms(port: Int): (Int, Array[Byte]) = {
+    val answer = ChatHttp.checked(client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/rooms")).timeout(JavaDuration.ofSeconds(60))
+      .header("Accept", Ueba.MediaType).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofByteArray()))
     answer.statusCode -> answer.body
   }
   /** `work` beside a server that serves the configuration `path` and is then stopped as a supervisor stops it. */
@@ -397,7 +386,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       val text = "moved from PostgreSQL to ClickHouse under a clear sky"
       serving(dir, source) {
         assertEquals(attach(port), 200)
-        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
+        assertEquals(post(port, "post", Ueba.encode(api.PostRequest.codecUeba,
           api.PostRequest(Room, Session, Nil, text, None, "transfer-main")))._1, 200)
       }
       val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
@@ -406,12 +395,12 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals(old._1, 1)
       assert(old._2.exists(_.contains("PostgreSQL store is retired")))
       serving(dir, path) {
-        val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        val (status, found) = post(port, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)))
         assertEquals(status, 200)
-        assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+        assertEquals(ChatHttp.decode(api.HistoryResult.codecUeba, found).messages.map(_.body), List(text))
         val (searchStatus, hits) = search(port, "skies", api.SearchMode.Lexical)
         assertEquals(searchStatus, 200)
-        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
+        assertEquals(ChatHttp.decode(api.SearchResult.codecUeba, hits).hits.map(_.message.body), List(text))
       }
     }}.unsafeToFuture()
   }
@@ -427,11 +416,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         ready(running)
         assertEquals(attach(port), 200)
         val waitMs = blabber.support.Fixtures.limits.pullMaxWait.toMillis.toInt
-        val body = Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Session, 0, 1, waitMs, api.Activity.Busy)).noSpaces
-        val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/pull")).timeout(JavaDuration.ofSeconds(60))
-          .header("Content-Type", "application/json").header("Authorization", "Bearer " + token)
-          .POST(HttpRequest.BodyPublishers.ofString(body)).build()
-        val pull = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        val body = Ueba.encode(api.PullRequest.codecUeba, api.PullRequest(Room, Session, 0, 1, waitMs, api.Activity.Busy))
+        val request = ChatHttp.request(port, token, "pull", body, JavaDuration.ofSeconds(60))
+        val pull = client.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
         eventually("the first acknowledgement of the pull") {
           val reported = storage.chat.read(_.participantBySession(Room, "ci", Session).exists(_.activity == blabber.domain.Activity.Busy)).unsafeRunSync()
           Option.when(reported)(())
@@ -440,7 +427,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
         val answer = pull.get(ExitBound.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
         assertEquals(answer.statusCode(), 503)
-        val failure = Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body()).fold(throw _, identity))
+        val failure = ChatHttp.decode(api.Failure.codecUeba, ChatHttp.checked(answer).body())
         assertEquals(failure.message, "the PostgreSQL store is retired; use the destination")
         assert(running.output.linesIterator.contains("blabber failure route=pull error=store-retired"))
       } finally running.close()
@@ -467,17 +454,17 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     // read by the page that the record counts, where the limit alone would ask for all ten rows in one statement.
     serving(dir, limited("third", small)) {
       assertEquals(held(db, Layout), Vector(recorded(small), recorded(large)))
-      val history = heavy(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
-      assertEquals((history._1, controls(history._2)), (200, heavyBodies.toLong * (large - 1)))
-      val pull = heavy(port, "pull", Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Reader, 0, 50, 0, api.Activity.Idle)))
-      assertEquals((pull._1, controls(pull._2)), (200, heavyBodies.toLong * (large - 1)))
+      val history = heavy(port, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)))
+      assertEquals((history._1, controls(ChatHttp.decode(api.HistoryResult.codecUeba, history._2).messages)), (200, heavyBodies.toLong * (large - 1)))
+      val pull = heavy(port, "pull", Ueba.encode(api.PullRequest.codecUeba, api.PullRequest(Room, Reader, 0, 50, 0, api.Activity.Idle)))
+      assertEquals((pull._1, controls(ChatHttp.decode(api.PullResult.codecUeba, pull._2).messages)), (200, heavyBodies.toLong * (large - 1)))
       // The list is asked by the token's account, which has two agent sessions and no person in the room: it reads the
       // newest message and makes no unread count, and so answers whichever way a page is counted. It shows that the
       // list is served, not the record; the unread count's page is held against the storage (`ClickHouseStorageSuite`,
       // "the room list's unread count"). What depends on the record here: this start itself (its projection), the
       // history and the pull.
       val listed = rooms(port)
-      assert(listed._1 == 200 && listed._2.contains("\"" + Room + "\""), s"the room list: ${listed._1}")
+      assert(listed._1 == 200 && ChatHttp.decode(api.RoomsResult.codecUeba, listed._2).rooms.exists(_.room.id == Room), s"the room list: ${listed._1}")
       // What this start stores is bounded by its own limit.
       assertEquals(say(port, heaviest(small, 0), "small")._1, 200)
       assertEquals(held(db, Layout), Vector(recorded(small), recorded(large)))
@@ -485,10 +472,10 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   }
 
   /** A request that failed: the status and the failure's code. */
-  private def refused(answer: (Int, Json)): (Int, String) = (answer._1, Wire.decode(api.Failure.codecJson, answer._2).code)
+  private def refused(answer: (Int, Array[Byte])): (Int, String) = (answer._1, ChatHttp.decode(api.Failure.codecUeba, answer._2).code)
   private val Unavailable = (503, "unavailable")
-  private def historyAsked(port: Int, via: HttpClient): (Int, Json) =
-    post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)), via)
+  private def historyAsked(port: Int, via: HttpClient): (Int, Array[Byte]) =
+    post(port, "history", Ueba.encode(api.HistoryRequest.codecUeba, api.HistoryRequest(Room, None, None, 50, false)), via)
   private val ReloadRefused = "blabber: accounts: configuration reload refused: ClickHouseFailure"
   private val ReloadApplied = "blabber: accounts: configuration reload applied"
   /** The request log's line of a request that the store failed. */
@@ -617,16 +604,16 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private val FirstAdoption = "YmxhYmJlcg/0000000000000000001"
   private def credential(dir: Path): Path = Files.writeString(dir.resolve("embedding.credential"), "")
   /** A search of the room for the word in `mode`: the status and the body as the wire carries them. */
-  private def search(port: Int, word: String, mode: api.SearchMode): (Int, Json) =
-    post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest(word, mode, Some(Room), None, None, false, false, 0, 10)))
+  private def search(port: Int, word: String, mode: api.SearchMode): (Int, Array[Byte]) =
+    post(port, "search", Ueba.encode(api.SearchRequest.codecUeba, api.SearchRequest(word, mode, Some(Room), None, None, false, false, 0, 10)))
   /** The bodies a semantic search of the room finds for the word, and how many messages it counts as not embedded yet. */
   private def found(port: Int, word: String): (Int, List[String], Long) = {
     val answer = search(port, word, api.SearchMode.Semantic)
-    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
+    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = ChatHttp.decode(api.SearchResult.codecUeba, answer._2); (200, result.hits.map(_.message.body), result.pending) }
   }
   /** What the wire carries for a search by meaning whose query could not be embedded, written out: the status, and
     * the body's code and message as the frozen contract has them. */
-  private val QueryEmbeddingFailed = (503, io.circe.parser.parse("""{"code":"unavailable","message":"query embedding failed","reason":null}""").fold(throw _, identity))
+  private val QueryEmbeddingFailed = (503, api.Failure("unavailable", "query embedding failed", None))
 
   store.test("with an embedding endpoint that reports its identity and that nothing serves, on a store without a saved manifest: migrate lays the store out and ends with exit 0, for it asks no embedding service; serve does not come up: one failure line of the stage manifest with the code model-identity-unknown, and exit 1; no adoption is a row of the store") { case (dir, db) =>
     val (operationUrl, manifestUrl) = ManifestServer.nowhere()
@@ -692,15 +679,15 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         eventually("the message is embedded and found by meaning")(Option.when(found(port, "harbour") == (200, List(body), 0L))(()))
         service.serve(other).unsafeRunSync()
         // The first answer under the other manifest is refused by its stamp, and the binding asks its service at once.
-        assertEquals(search(port, "harbour", api.SearchMode.Semantic), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, "harbour", api.SearchMode.Semantic)), QueryEmbeddingFailed)
         eventually("the line of a service that reports another manifest")(Option.when(said(server).contains(changed))(()))
         // The binding's state is `Changed` from that line on: both modes by meaning, and nothing is asked of the service.
         val asked = service.received.unsafeRunSync()
-        assertEquals(search(port, "harbour", api.SearchMode.Semantic), QueryEmbeddingFailed)
-        assertEquals(search(port, "harbour", api.SearchMode.Hybrid), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, "harbour", api.SearchMode.Semantic)), QueryEmbeddingFailed)
+        assertEquals(ChatHttp.failure(search(port, "harbour", api.SearchMode.Hybrid)), QueryEmbeddingFailed)
         assertEquals(service.received.unsafeRunSync(), asked)
         val lexical = search(port, "harbour", api.SearchMode.Lexical)
-        assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(body)))
+        assertEquals((lexical._1, ChatHttp.decode(api.SearchResult.codecUeba, lexical._2).hits.map(_.message.body)), (200, List(body)))
         server.terminate()
         assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, NoModelsView, "blabber: ready", changed)))
       } finally server.close()
