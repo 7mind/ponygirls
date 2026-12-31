@@ -33,7 +33,8 @@ export const LONG_TOKEN_NAME = 'W'.repeat(120);
 export const longLogin = id => `${id}${'w'.repeat(60)}`;
 const longEmail = id => `${longLogin(id)}@${'e'.repeat(40)}.example.org`;
 function longStrings(f) {
-  for (const user of [f.user, ...f.users]) { user.login = longLogin(user.id); if (user.email !== null) user.email = longEmail(user.id); }
+  f.user.login = longLogin(f.user.id);
+  for (const user of f.users) { user.login = longLogin(user.id); if (user.email !== null) user.email = longEmail(user.id); }
   f.profile.email = longEmail(f.user.id);
   for (const enrollment of f.enrollments) if (enrollment.kind === 'invite') enrollment.username = longLogin(enrollment.username);
   f.tokens[2].name = LONG_TOKEN_NAME;
