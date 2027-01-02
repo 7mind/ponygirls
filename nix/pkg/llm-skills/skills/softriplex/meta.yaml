@@ -5,7 +5,8 @@ description: >-
   formal spec/oracle/dual-tests, and production code), a mandatory zero-token
   Stage-0 mechanical gate (strict warnings, sanitizers, dual-tests, boundary
   invariant oracles, conditional independent mutation review), and an
-  orthogonal 4-lens read-only review swarm with capped cross-checked repair.
+  orthogonal read-only review swarm (3-4 lenses, cross-family when available)
+  with paired-test, diff-rechecked repair.
   TRIGGER when designing, implementing, or rewriting a state machine,
   reconciliation controller, parser/codec, wire or migration protocol,
   consensus/recovery path, or security boundary where subtle defects are

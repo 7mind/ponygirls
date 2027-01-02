@@ -85,6 +85,11 @@ three independent levels of formality:
    - Uses stable numbered requirement IDs (`R1`, `R2`, ...) covering states and
      transitions, invariants, refusal/error contract, concurrency/freshness/
      crash/resource bounds, and explicit non-goals.
+   - Includes a mandatory 3–5 line **`Forbidden transitions / must-NOTs`**
+     block naming implicit domain traps explicitly (e.g., *"Must NOT step down
+     on same-term RPC while Leader"*, *"Must NOT truncate committed prefix"*,
+     *"Must NOT permanently latch on recoverable `sync()` failure"*), turning
+     folklore into auditable clauses for L1, L4, and Stage 3.4.
 2. **Strand 2 — CI-Executable Formal Specification (Anti-Rot Rule):**
    - **Hard rule:** Strand 2 MUST execute in CI on every build. Detached specs
      that do not execute rot and do not count as Strand 2.
@@ -150,13 +155,29 @@ Run every automated check and capture the exact machine output in
      rather than stopping at an earlier unit assertion `[one pilot]`.
    - Record kill rate and survivor classes in `stage0-report.txt`.
 
-### Stage 3.3 — Orthogonal 4-Specialist Read-Only Review Swarm
+### Stage 3.3 — Orthogonal Read-Only Review Swarm (3 or 4 Lenses)
 
-Launch **4 parallel read-only reviewers** against `CONTRACT.md`, Strand 2, and
-Strand 3. (If subagents are unavailable, run the four lenses sequentially in
-one session as a degraded fallback and label `attack-ledger.md` explicitly as
-non-independent self-review, not a swarm `[pilot v1-v2]`.) Include in every
-brief:
+Launch **parallel fresh-context read-only reviewers** against `CONTRACT.md`,
+Strand 2, and Strand 3:
+- **No same-context self-review fallback:** If fresh-context reviewers cannot
+  be spawned, **skip Stage 3.3** rather than roleplaying 4 sequential passes in
+  the builder's own session (same-context self-review added ~1.5–2.4× wall time
+  without fixing author blind spots and induced over-eager fault latching
+  `[pilot v1-v2]`). Stop after Stage 0 / Stage-0b + boundary-observed invariant
+  oracles and disclose in the owner summary that Stage 3.3 did not run.
+- **Cross-family routing when available:** Route at least **L1** and **L4** to
+  a different model family than Strand 3's author. Same-family reviewers share
+  author blind spots (in a cross-family probe on Trial v2 `raft-core`, `0/4`
+  same-family reviewers caught committed-entry truncation, whereas `3/3`
+  cross-family L1/L2/L4 reviewers caught it `[pilot v1-v2]`).
+- **Conditional L3:** When Stage-0b (`independent-mutation-review`) ran and
+  cleared, **omit L3** and run a 3-lens swarm (`L1`, `L2`, `L4`) — mechanical
+  mutation testing proves test weakness better than LLM test eyeballing. When
+  Stage-0b could not run, keep L3 strictly scoped to tautological/self-reported
+  oracles, silent skips, and missing refusal/fault-injection classes (zero
+  generic coverage-expansion nits `[pilot v1-v2]`).
+
+Include in every brief:
 1. The operating manual's `Reviewer defaults` bar (concrete trigger +
    consequence; no style preferences or cosmetic nits; empty array is valid).
 2. A **`Decided, not a finding`** block stating explicit non-goals, Stage-0
@@ -171,7 +192,7 @@ Each reviewer returns a strict JSON array:
 |---|---|---|
 | **L1** | `State, Invariants & Lifecycle Auditor` | Contract transitions (`R1..Rn`), boundary validation, silent fallbacks, transactional rollback on I/O or sync failure, crash-recovery windows (persist-before-send, torn writes, dir-fsync, partial writes), memory/FD/resource leaks, UB, arithmetic overflow, deadlocks, non-termination. *(Fuses Contract/Fail-Fast with State/Lifecycle: splitting them caused 11/12 overlap `[one pilot]`.)* |
 | **L2** | `Security & Adversarial Input Auditor` | Untrusted frame/input parsing, integer wrap/truncation, buffer/span OOB, amplification/DoS/Slowloris/per-poll starvation loops, payload-magic or protocol smuggling, spoofed peer fields, unbounded allocations. |
-| **L3** | `Test-Validity & Oracle Integrity Auditor` | `constructive-test-taxonomy` violations (restatements, mirrors, cannot-fail checks), tautological or self-reported oracles, missing refusal/degraded-quorum tests, weak fault/delay generators, silent test skips, vacuous oracle checks. |
+| **L3** *(omit when Stage-0b ran)* | `Test-Validity & Oracle Integrity Auditor` | Strictly scoped to `constructive-test-taxonomy` violations (restatements, mirrors, cannot-fail checks), tautological or self-reported oracles, silent skips, and missing refusal or fault-injection classes. Do NOT emit generic "add coverage for X" nits. |
 | **L4** | `Triple-Helix Agreement Auditor` *(receives `stage0-report.txt` + all 3 strands)* | Contradictions or omissions across `CONTRACT.md`, Strand 2, and Strand 3; cross-layer budget mismatches (e.g., batch count vs. wire frame cap); undocumented behaviors; Stage-0b survivor gaps; quiet weakening of `CONTRACT.md` or Strand 2 assertions/oracles to make buggy Strand 3 code pass. |
 
 ### Stage 3.4 — Deduplicated Cross-Checked Repair, Re-Verification & Owner Gate
@@ -181,20 +202,23 @@ Each reviewer returns a strict JSON array:
    blocking vs. non-blocking against `Reviewer defaults` (record any
    disagreement with a specialist explicitly). Cross-check conflicting
    `suggested_fix` proposals across lenses before editing.
-2. **Repair all three strands together:** Fix every blocking defect (and clear
-   non-blocking correctness risks). **Never silently weaken `CONTRACT.md` or a
-   Strand 2 check to silence a Strand 3 failure.** If a defect reveals a real
-   contract ambiguity, update `CONTRACT.md` explicitly and flag the contract
-   change for the owner.
-3. **Re-run Stage 0 & targeted repair re-check:** Re-run the complete Stage-0
-   gate (including sanitizer + oracle runs and affected/new mutation entries).
-   Launch targeted read-only re-checkers on the repair diff — including **L4**
-   fed the `git diff` of Strand 1 and Strand 2 — to confirm repairs closed the
-   defects without introducing regressions or silent spec erosion. Un-rechecked
-   repairs frequently introduce regressions (e.g., buffer-stranding `[one pilot]`
-   or over-tightened input validators rejecting valid boundary replies
-   `[pilot v1-v2]`); pair every newly tightened rejection check with a positive
-   acceptance test for adjacent valid inputs.
+2. **Repair all three strands together (paired tests required):** Fix every
+   blocking defect (and clear non-blocking correctness risks). For every
+   blocking repair, add **paired tests**: (a) a failing reproduction before the
+   fix, and (b) whenever tightening an input validator or state guard, an
+   explicit positive acceptance test for adjacent valid boundary inputs
+   `[pilot v1-v2]`. **Never silently weaken `CONTRACT.md` or a Strand 2 check
+   to silence a Strand 3 failure.** If a defect reveals a real contract
+   ambiguity, update `CONTRACT.md` explicitly and flag the contract change for
+   the owner.
+3. **Re-run Stage 0 & diff-scoped repair re-check:** Re-run the complete
+   Stage-0 gate (including sanitizer + oracle runs and affected/new mutation
+   entries). Launch a **diff-scoped** read-only re-check — **L4** plus the
+   originating lens(es) fed the `git diff` of all three strands and the updated
+   `stage0-report.txt` (cheaper than a full second swarm, strict enough to run
+   unconditionally) — to confirm repairs closed the defects without introducing
+   regressions (e.g., buffer-stranding `[one pilot]` or over-tightened
+   validators rejecting valid replies `[pilot v1-v2]`) or silent spec erosion.
 4. **Capped rounds & exit:** At most **2 repair loops**. If blocking findings
    do not converge, apply the operating manual's exit rule (narrow/remove the
    offending surface, split off the problematic part, or escalate to the owner)

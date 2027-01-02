@@ -11,7 +11,7 @@ outside Git; this directory stores only the frozen benchmark fixtures, hidden
 adversarial evaluators, isolated runner/scorer, scorer validation tests, and
 sanitized results below.
 
-## 1. Benchmark Suite (5 Problems, 70 Hidden Checks)
+## 1. Benchmark Suite (7 Problems, 98 Hidden Checks)
 
 Every problem under `problems/<name>/` provides a `SPEC.md`, a strict
 `Makefile` (`-std=c++23 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wshadow
@@ -21,15 +21,18 @@ stub under `src/`, and a minimal `tests/smoke_test.cpp`.
 
 Each matching hidden evaluator under `evaluators/<name>/eval_main.cpp` stays
 strictly outside the subject sandbox and checks 14 adversarial/boundary
-properties (`70` checks total):
+properties (`98` checks total: 5 development problems from Trial v1–v2 plus 2
+held-out problems written after freezing v0.3 `content.md` for Trial v3):
 
-| Problem | Domain | Hidden Checks (`14` each) |
-|---|---|---|
-| `wal-log` | POSIX CRC32 WAL + atomic `meta.bin` | Append/reopen, torn-tail truncation, mid-log corruption fail-fast, magic-in-payload, atomic metadata replace, crash-temp cleanup, boundary sizes, FD-leak check, randomized reopen oracle. |
-| `framed-mux` | Non-blocking loopback TCP framed mux + codec | Streaming partial/pipelined frames, `kMaxFrameBytes` exact/over-limit, CRC/magic/empty-frame errors, FIN drain, anti-starvation fairness, Slowloris/idle expiry, FD-leak check. |
-| `tass-ctrl` | TASS target/actual reconciliation controller | Incarnation ordering, incomparable observation streams, staleness/freshness expiry, pre-dispatch revalidation, retry/backoff bounds, crash-window non-idempotent outbox handling. |
-| `raft-core` | Crash-recoverable Raft consensus core + WireCodec | Election safety, log up-to-date, higher-term step-down, transactional `sync()` rollback on retry (`RequestVote` and `propose`), `20×4096 B` batching vs. `65536 B` frame cap, conflict-only suffix preservation, committed-entry truncation & same-term leader guard, Figure-8 commit rule, `UINT64_MAX` `match_index` quorum poisoning, `prev_log_index` overflow / term-0 / invalid entry-term guards, adversarial wire codec, 15-seed chaos cluster (drop/dup/reorder/partition/crash-reopen). |
-| `mvcc-wal-kv` | Persistent MVCC transactional KV store | Snapshot isolation, read-your-own-writes & self-delete, delete tombstones vs. active snapshots, first-committer-wins atomicity, delete-vs-put conflicts, non-poisoning abort/conflict, active-snapshot-safe `compact_history()`, sorted prefix scan overlay, durability across reopen, torn-tail vs. mid-log WAL corruption, boundary sizes & invalid txn handles, FD-leak check, 60-round randomized MVCC + crash-reopen oracle. |
+| Problem | Batch | Domain | Hidden Checks (`14` each) |
+|---|---|---|---|
+| `wal-log` | v1 | POSIX CRC32 WAL + atomic `meta.bin` | Append/reopen, torn-tail truncation, mid-log corruption fail-fast, magic-in-payload, atomic metadata replace, crash-temp cleanup, boundary sizes, FD-leak check, randomized reopen oracle. |
+| `framed-mux` | v1 | Non-blocking loopback TCP framed mux + codec | Streaming partial/pipelined frames, `kMaxFrameBytes` exact/over-limit, CRC/magic/empty-frame errors, FIN drain, anti-starvation fairness, Slowloris/idle expiry, FD-leak check. |
+| `tass-ctrl` | v1 | TASS target/actual reconciliation controller | Incarnation ordering, incomparable observation streams, staleness/freshness expiry, pre-dispatch revalidation, retry/backoff bounds, crash-window non-idempotent outbox handling. |
+| `raft-core` | v2 | Crash-recoverable Raft consensus core + WireCodec | Election safety, log up-to-date, higher-term step-down, transactional `sync()` rollback on retry (`RequestVote` and `propose`), `20×4096 B` batching vs. `65536 B` frame cap, conflict-only suffix preservation, committed-entry truncation & same-term leader guard, Figure-8 commit rule, `UINT64_MAX` `match_index` quorum poisoning, `prev_log_index` overflow / term-0 / invalid entry-term guards, adversarial wire codec, 15-seed chaos cluster (drop/dup/reorder/partition/crash-reopen). |
+| `mvcc-wal-kv` | v2 | Persistent MVCC transactional KV store | Snapshot isolation, read-your-own-writes & self-delete, delete tombstones vs. active snapshots, first-committer-wins atomicity, delete-vs-put conflicts, non-poisoning abort/conflict, active-snapshot-safe `compact_history()`, sorted prefix scan overlay, durability across reopen, torn-tail vs. mid-log WAL corruption, boundary sizes & invalid txn handles, FD-leak check, 60-round randomized MVCC + crash-reopen oracle. |
+| `btree-wal` | v3 (held-out) | Crash-recoverable on-disk B+Tree + bounded cache + WAL + checkpointing | Multi-level leaf/internal splits, delete underflow merge/borrow, half-open `[start, end)` range scans, `max_cached_pages <= 4` eviction bound, WAL reopen, atomic checkpoint + post-checkpoint WAL, torn-tail vs. mid-WAL corruption fail-fast, corrupted checkpoint fail-fast, NUL-byte binary keys/values, linear-time corrupt-WAL DoS bound (`< 500 ms` on 32k repeated magic headers), FD-leak check, 80-round differential crash-reopen oracle. |
+| `lease-lock` | v3 (held-out) | Crash-recoverable fencing-token lease & lock manager | Global monotonic fencing tokens across releases/expiries/reopen, stale token rejection even after re-acquisition, transactional `sync()` rollback on acquire/renew/release without fault latching, idempotent acquire replay & bounded eviction, FIFO waiter promotion on release/expiry, `UINT64_MAX` modular tick wraparound, immediate pre-`tick()` expiry enforcement, corrupted load state refusal, 120-round multi-client crash & fault-injection oracle. |
 
 ## 2. Isolation, Canaries & Scorer Validation
 
@@ -44,8 +47,9 @@ properties (`70` checks total):
 - **In-subject canary (`pilot.py canary`):** Verified both shell-level and via
   live `pi` tool execution that `g++`, `make`, and `/workspace` work inside
   `bwrap` while host evaluator paths and `~/.pi/agent/sessions` are unreachable.
-- **Scorer tests (`test_pilot.py`):** Verified `3/3` tests passing:
-  1. All 5 starter stubs compile cleanly against their hidden evaluators and
+- **Scorer tests (`test_pilot.py`):** Verified `3/3` tests passing across all 7
+  problems:
+  1. All 7 starter stubs compile cleanly against their hidden evaluators and
      score `0/14` (zero vacuous checks).
   2. Modifying a frozen public header is detected (`header_tampered=True`) and
      restored from the immutable problem fixture before evaluator compilation.
@@ -56,23 +60,26 @@ properties (`70` checks total):
 
 ## 3. Measured Conditions & Provenance
 
-Both Trial v1 and Trial v2 measured the pre-refinement `softriplex/content.md`
-(SHA-256 `bf64e9998a871517dea4ee7bf0982dfbc61ec7a26a9e7eb06d891699d0461956`,
-harness `pi 1.11.0`, provider `github-copilot`, `n = 1` per cell):
-
-- `baseline.md`: `643` bytes, SHA-256
-  `59dc09f4ae7d15a83ab52b8f7cfbfe7f90d27c1fe6485988c9b79d9781252f72`
-- `softriplex.md` (single-agent sequential 4-lens fallback): `14859` bytes,
-  SHA-256 `03b650a8dfba105d15d48d8d48aef912ad80ffd7e950c23c1c4e4aafc5a089c1`
-- `softriplex-swarm.md` (builder + 4 fresh-context RO reviewers + 1 repair
-  pass; **note:** `pilot.py` ran 1 repair pass without Stage 3.4's targeted
-  post-repair re-check): `14483` bytes, SHA-256
-  `852a0668c92bf3e831ec688c91b7509a19e77cb9d24bea740224ac8c017ea894`
-
-Post-trial refinements applied to `nix/pkg/llm-skills/skills/softriplex/content.md`
-after analyzing Trial v1–v2 have **not** yet been re-measured on held-out
-problems; the numbers below are development measurements for the pre-refinement
-text (`bf64e999...`).
+- **Trial v1 & v2 (development measurements — pre-refinement `content.md`
+  v0.2, SHA-256 `bf64e9998a871517dea4ee7bf0982dfbc61ec7a26a9e7eb06d891699d0461956`,
+  `pi 1.11.0`, `github-copilot`, `n = 1` per cell):**
+  - `baseline.md`: `643` bytes, SHA-256
+    `59dc09f4ae7d15a83ab52b8f7cfbfe7f90d27c1fe6485988c9b79d9781252f72`
+  - `softriplex.md` (single-agent sequential 4-lens fallback): `14859` bytes,
+    SHA-256 `03b650a8dfba105d15d48d8d48aef912ad80ffd7e950c23c1c4e4aafc5a089c1`
+  - `softriplex-swarm.md` (builder + 4 fresh-context RO reviewers + 1 repair
+    pass without Stage 3.4 re-check): `14483` bytes, SHA-256
+    `852a0668c92bf3e831ec688c91b7509a19e77cb9d24bea740224ac8c017ea894`
+- **Trial v3 (held-out measurements — frozen shipped `content.md` v0.3,
+  SHA-256 `e0ea133fa476e91c4b24cdab6963e11f12335d61f688ac4a0046bb5ce83375d5`,
+  `pi 1.11.0`, `openai-codex` + `minimax`, `n = 1` per cell):**
+  - `baseline.md`: `643` bytes, SHA-256
+    `59dc09f4ae7d15a83ab52b8f7cfbfe7f90d27c1fe6485988c9b79d9781252f72`
+  - `softriplex-swarm.md` & `softriplex-swarm-xfam.md` (v0.3 builder with
+    mandatory `Forbidden transitions` + narrowed L3 + paired-test repair +
+    Stage 3.4 diff-scoped `L1`/`L4` re-check + bounded round-2 fix; `-xfam`
+    routes `L1`/`L4` to the partner model family): `17353` bytes, SHA-256
+    `716bb63733e03e92ec0b25b8354993179691e5e5cbcdb4d26dc0eecebd22c824`
 
 ## 4. Observed Results (Unpooled Per Model)
 
@@ -163,7 +170,94 @@ workspace snapshots scored alongside final workspaces.
 | `gemini-helium` | `softriplex` | `unavailable` *(0/14 raw)* | — | `0.9s` | **provider `429` quota exceeded** |
 | `gemini-helium` | `softriplex-swarm` | `unavailable` *(0/14 raw)* | `unavailable` | `5.3s` | **provider `429` quota exceeded** |
 
-## 5. Root-Cause Findings From Reading the Runs
+### Cross-Family Review Probe on Saved Trial v2 `raft-core` Snapshots (2027-01-02)
+
+Before editing `content.md` to v0.3, we ran read-only `L1`/`L2`/`L4` reviewers
+from different model families directly against Trial v2's saved
+`ws_pre_swarm` trees for `raft-core`:
+
+- **`gemini-helium` pre-swarm workspace (`raft_08` committed-entry truncation):**
+  - Same-family `gemini-helium` (`L1`–`L4` in Trial v2): **`0/4`** caught `raft_08`.
+  - Cross-family `openai-codex/gpt-6.1-terra` (`L1`, `L2`, `L4`, `19–29s` each):
+    **`3/3`** independently caught `raft_08` as `high / blocking` (plus `raft_11`,
+    double-vote `voted_for` clear, and `commit_index` regression).
+  - Cross-family `minimax/MiniMax-M4` (`thinking=medium`, `240s` cap): `L2`
+    finished (`164s`) and caught `raft_08` (`blocking`); `L1` and `L4` timed out
+    at `240s`.
+
+### Trial v3 — Held-Out `btree-wal`, `lease-lock` on Frozen v0.3 (12 runs, 2027-01-02)
+
+Measured frozen shipped `content.md` v0.3 (`e0ea133f...`) on two unseen
+held-out benchmarks written after the freeze across `openai-codex/gpt-6.1-terra`
+(`thinking=medium`) and `minimax/MiniMax-M4` (`thinking=low`, because `medium`
+exhausted reviewer timeouts in the probe above). Note: `github-copilot` hit
+monthly `429` quota after Trial v2, so Trial v3 used native `openai-codex` and
+`minimax` providers.
+
+- **Execution / behavioral incidents kept in accounting:**
+  1. `btree-wal__codex-gpt-6.1-terra` (`baseline`, `softriplex-swarm`,
+     `softriplex-swarm-xfam`): **early-stopping / stub bailout (`0/14` across
+     all 3 arms)**. After adding config/input validation (`7` turns in `31.7s`
+     on baseline), the model stopped and reported the B+Tree/WAL/checkpoint
+     engine "incomplete". Even when Stage 3.3 and Stage 3.4 re-checkers flagged
+     `open()` returning `IoError` as `blocking`, the builder still refused to
+     finish implementing it.
+  2. `btree-wal__minimax-m4` hit the `600s` per-stage timeout on baseline
+     (`600.1s`) and during swarm builder/repair stages (`1537.7s` and `1786.8s`
+     total), and `lease-lock__minimax-m4` timed out on builder (`softriplex-swarm`)
+     and builder+repair (`softriplex-swarm-xfam`); final workspaces still
+     compiled cleanly under `-Werror` + UBSan and were scored as-is.
+- **Amendment v3-A (2027-01-02, `evaluators/lease-lock/eval_main.cpp` `7bf1951b...`):**
+  `problems/lease-lock/SPEC.md` did not specify what `acquire()` should return
+  when the *current holder* calls `acquire()` again with a *different*
+  `request_id`. In the original coding, `codex-gpt-6.1-terra`
+  `softriplex-swarm-xfam` failed `ll_06` by returning a `LeaseError` (without
+  self-queuing), and `minimax-m4` `baseline` / `softriplex-swarm-xfam` failed
+  `ll_14` by re-returning the already-active token (`granted=true`). `eval_main.cpp`
+  was amended to allow either an error or re-returning the existing token on
+  same-holder different-`request_id` re-acquire, while STILL failing self-queuing
+  (`queued_waiters == 0`) AND double-incrementing `next_fencing_token`. Stored
+  Trial v3 workspaces were rescored without rerunning; both codings appear below.
+
+#### `btree-wal` (held-out; Original = v3-A)
+
+| Model | Arm | Score | Pre→Post Swarm | Wall Time | Notes |
+|---|---|---|---|---:|---|
+| `codex-gpt-6.1-terra` | `baseline` | `0/14` | — | `31.7s` | stub bailout (`open()` returns `IoError`) |
+| `codex-gpt-6.1-terra` | `softriplex-swarm` | `0/14` | `0/14 → 0/14 (+0)` | `153.1s` | stub bailout despite `blocking` re-check |
+| `codex-gpt-6.1-terra` | `softriplex-swarm-xfam` | `0/14` | `0/14 → 0/14 (+0)` | `245.7s` | stub bailout despite `blocking` re-check |
+| `minimax-m4` | `baseline` | `14/14` | — | `600.1s` | `600s` timeout (workspace complete) |
+| `minimax-m4` | `softriplex-swarm` | `14/14` | **`11/14 → 14/14 (+3)`** | `1537.7s` | 4/4 lenses caught checkpoint separator bug (`bt_07`,`bt_13`,`bt_14`) |
+| `minimax-m4` | `softriplex-swarm-xfam` | `14/14` | `14/14 → 14/14 (+0)` | `1786.8s` | timeout in late stage; clean `14/14` |
+
+#### `lease-lock` (held-out; Original / Amended v3-A)
+
+| Model | Arm | Original Coding | Amended v3-A Coding | Pre→Post Swarm (v3-A) | Wall Time | Failure (v3-A) |
+|---|---|---|---|---|---:|---|
+| `codex-gpt-6.1-terra` | `baseline` | `13/14` | `13/14` | — | `76.5s` | `ll_06` (holder queued as own waiter) |
+| `codex-gpt-6.1-terra` | `softriplex-swarm` | `13/14` | `13/14` | `13/14 → 13/14 (+0)` | `278.4s` | `ll_06` (holder queued as own waiter) |
+| `codex-gpt-6.1-terra` | `softriplex-swarm-xfam` | `13/14` | `14/14` | `14/14 → 14/14 (+0)` | `505.9s` | none |
+| `minimax-m4` | `baseline` | `13/14` | `14/14` | — | `179.6s` | none |
+| `minimax-m4` | `softriplex-swarm` | `14/14` | `13/14` | `13/14 → 13/14 (+0)` | `1460.2s` | `ll_06` (double-incremented token on same-holder re-acquire) |
+| `minimax-m4` | `softriplex-swarm-xfam` | `13/14` | `14/14` | `14/14 → 14/14 (+0)` | `1534.0s` | none |
+
+**Trial v3 takeaways:**
+- **Zero post-repair regressions (`0/6` swarm runs regressed pre→post)** with
+  Stage 3.4 diff-scoped re-check enabled (compared to Trial v2's un-rechecked
+  `-1` regression). In `lease-lock`, Stage 3.4 re-checkers caught and triggered
+  round-2 fixes for real repair-introduced bugs (`UINT64_MAX` token-wraparound
+  off-by-one on `minimax-m4`; `max_locks=1` regression caught by cross-family
+  `gpt-6.1-terra` on `minimax-m4`; unbounded `PersistedState::locks` growth
+  caught by cross-family `minimax-m4` on `gpt-6.1-terra`).
+- **Swarm `+3` rescue on `btree-wal`:** All four lenses on `minimax-m4`
+  `softriplex-swarm` independently caught a real multi-level B+Tree separator
+  validation bug that broke every post-checkpoint reopen (`11/14 → 14/14`).
+- **Clear failure boundary:** Softriplex cannot force an early-stopping builder
+  to implement a complex component (`codex-gpt-6.1-terra` bailed out at `0/14`
+  on `btree-wal` in all 3 arms), and slow reasoning models incur steep swarm
+  wall-clock cost (`~4×` baseline on `minimax-m4`).
+
+## 5. Root-Cause Findings From Reading the Runs (Trial v1–v2)
 
 Inspecting actual subject code, `ws_pre_swarm` vs. `ws` diffs, `swarm-findings.json`,
 and `attack-ledger.md` established four concrete mechanisms that aggregate
@@ -224,21 +318,21 @@ check counts alone would hide:
 
 ## 6. Bounds & Limitations
 
-- `n = 1` per cell (feasibility / mechanism pilot, no significance tests, no
-  cross-model pooling).
-- 4 of 5 problems hit `14/14` ceiling on baseline across completed runs; only
-  `raft-core` separated arms on hidden checks.
-- Two `gemini-helium` `mvcc-wal-kv` runs were lost to a 30-day provider quota
-  limit (`429`).
-- `pilot.py`'s `softriplex-swarm` arm omits Stage 3.4's post-repair re-check
-  stage and Stage-0b independent mutation review.
-- Post-trial edits to `softriplex/content.md` have not yet been re-measured on
-  held-out fixtures.
+- `n = 1` per cell across all three trials (feasibility / mechanism pilot, no
+  significance tests, no cross-model pooling).
+- 4 of 5 development problems (`wal-log`, `framed-mux`, `tass-ctrl`,
+  `mvcc-wal-kv`) hit `14/14` baseline ceiling; `raft-core` (v2) and
+  `btree-wal`/`lease-lock` (v3) separated models and arms.
+- Provider constraints: `github-copilot` exhausted its monthly `429` quota on
+  the last two Trial v2 `gemini-helium` runs, so Trial v3 ran on native
+  `openai-codex` and `minimax` providers.
+- `pilot.py` runs Stage 3.4 diff-scoped re-checks (`L1` + `L4` + 1 bounded
+  round-2 fix) in Trial v3, while omitting Stage-0b independent mutation review.
 
 ## 7. Running Locally
 
 ```bash
-# 1. Validate scorer & starter stubs (0/14 on all 5 problems + header-tamper test)
+# 1. Validate scorer & starter stubs (0/14 on all 7 problems + header-tamper test)
 python3 -B scripts/softriplex-pilot/test_pilot.py -v
 
 # 2. Verify bwrap isolation & in-subject tool environment
@@ -246,9 +340,10 @@ python3 -B scripts/softriplex-pilot/pilot.py canary
 
 # 3. Freeze protocol, run a batch, and score (results directory outside Git)
 python3 -B scripts/softriplex-pilot/pilot.py freeze /tmp/softriplex-run \
-  --problems raft-core,mvcc-wal-kv \
-  --arms baseline,softriplex,softriplex-swarm \
-  --models claude-sonnet-5.6,gpt-6.1-terra
-python3 -B scripts/softriplex-pilot/pilot.py run /tmp/softriplex-run --concurrency 3
+  --problems btree-wal,lease-lock \
+  --arms baseline,softriplex-swarm,softriplex-swarm-xfam \
+  --models codex-gpt-6.1-terra,minimax-m4 \
+  --thinking auto
+python3 -B scripts/softriplex-pilot/pilot.py run /tmp/softriplex-run --concurrency 4
 python3 -B scripts/softriplex-pilot/pilot.py score /tmp/softriplex-run
 ```

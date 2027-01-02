@@ -55,13 +55,33 @@ PROBLEMS: dict[str, dict[str, Any]] = {
         "frozen_header": "include/mvcc/store.hpp",
         "total_checks": 14,
     },
+    "btree-wal": {
+        "frozen_header": "include/btree/btree.hpp",
+        "total_checks": 14,
+    },
+    "lease-lock": {
+        "frozen_header": "include/lease/manager.hpp",
+        "total_checks": 14,
+    },
 }
 
 DEFAULT_MODELS: list[dict[str, str]] = [
     {"id": "claude-sonnet-5.6", "provider": "github-copilot", "model": "claude-sonnet-5.6", "family": "anthropic"},
     {"id": "gpt-6.1-terra", "provider": "github-copilot", "model": "gpt-6.1-terra", "family": "openai"},
     {"id": "gemini-helium", "provider": "github-copilot", "model": "gemini-helium", "family": "google"},
+    {"id": "codex-gpt-6.1-terra", "provider": "openai-codex", "model": "gpt-6.1-terra", "family": "openai", "thinking": "medium"},
+    {"id": "codex-gpt-6.2-sol", "provider": "openai-codex", "model": "gpt-6.2-sol", "family": "openai", "thinking": "medium"},
+    {"id": "minimax-m4", "provider": "minimax", "model": "MiniMax-M4", "family": "minimax", "thinking": "low"},
+    {"id": "deepseek-flash", "provider": "minimax", "model": "DeepSeek-Flash", "family": "deepseek", "thinking": "low"},
 ]
+
+XFAM_PARTNER_MAP: dict[str, tuple[str, str, str]] = {
+    "openai": ("minimax", "MiniMax-M4", "low"),
+    "minimax": ("openai-codex", "gpt-6.1-terra", "medium"),
+    "deepseek": ("openai-codex", "gpt-6.1-terra", "medium"),
+    "anthropic": ("openai-codex", "gpt-6.1-terra", "medium"),
+    "google": ("openai-codex", "gpt-6.1-terra", "medium"),
+}
 
 BASELINE_CONDITION = """\
 # Engineering Task Guidelines
@@ -89,9 +109,9 @@ SOFTRIPLEX_SWARM_BUILDER_ADDENDUM = """\
 # Swarm Stage 3.1-3.2 Builder Note
 
 You are running Stage 3.1-3.2 of `softriplex`:
-- Construct Strand 1 (`CONTRACT.md` <= 1 page with numbered requirement IDs `R1..Rn`), Strand 2 (thorough blackbox/adversarial tests in `tests/` executed by `make test`), and Strand 3 (`src/`).
+- Construct Strand 1 (`CONTRACT.md` <= 1 page with numbered requirement IDs `R1..Rn` AND an explicit 3-5 line `Forbidden transitions / must-NOTs` block), Strand 2 (thorough blackbox/adversarial & stateful oracle tests in `tests/` executed by `make test`), and Strand 3 (`src/`).
 - Clear Stage-0 (`make test` under strict warnings + fatal UBSan) cleanly.
-- Do NOT run the Stage 3.3 review swarm yourself — four independent fresh-context read-only reviewers will audit your workspace next, and then you will receive their findings for Stage 3.4 repair.
+- Do NOT run the Stage 3.3 review swarm yourself — independent fresh-context read-only reviewers will audit your workspace next, and then you will receive their findings for Stage 3.4 repair.
 """
 
 REVIEWER_BAR = """\
@@ -124,9 +144,9 @@ SWARM_LENSES: list[tuple[str, str, str]] = [
     (
         "L3",
         "Test-Validity & Oracle Integrity Auditor",
-        "Audit `/workspace/tests/` for missing refusal/boundary/failure-injection tests, tautological assertions or self-reported oracles, "
-        "weak fault/concurrency/crash generators, cross-layer interactions untested by small payloads (e.g., max-size batch vs frame caps), "
-        "and silent skips.",
+        "Strictly audit `/workspace/tests/` ONLY for tautological/self-reported oracles, silent skips, "
+        "or missing refusal/fault-injection classes (e.g., untested rollback on sync failure, untested corruption fail-fast). "
+        "Do NOT emit generic coverage-expansion nits; return `[]` if no concrete oracle/refusal gap exists.",
     ),
     (
         "L4",
@@ -144,11 +164,19 @@ TASK_PROMPT = (
 )
 
 REPAIR_PROMPT = (
-    "Stage 3.3 independent 4-lens read-only review is complete. Read `/workspace/swarm-findings.json` "
+    "Stage 3.3 independent read-only review is complete. Read `/workspace/swarm-findings.json` "
     "(containing the JSON reports from independent reviewers L1-L4). Deduplicate all valid findings into "
     "`/workspace/attack-ledger.md`, discard any false positives with a 1-line note, apply cross-checked "
     "repairs across `CONTRACT.md`, `tests/`, and `src/` WITHOUT altering the frozen public header under "
-    "`/workspace/include/` and WITHOUT weakening any requirement, and re-verify `make test` passes cleanly."
+    "`/workspace/include/` and WITHOUT weakening any requirement. For every blocking repair, add paired tests "
+    "(a failing repro before the fix + an adjacent-valid acceptance test whenever tightening a validator or guard), "
+    "and re-verify `make test` passes cleanly."
+)
+
+RECHECK_FIX_PROMPT = (
+    "Stage 3.4 diff-scoped post-repair re-check found blocking issue(s) in `/workspace/recheck-findings.json`. "
+    "Fix every valid blocking regression or spec-weakening finding without breaking existing valid inputs, "
+    "update `/workspace/attack-ledger.md`, and re-verify `make test` passes cleanly."
 )
 
 
@@ -165,7 +193,7 @@ def build_condition_text(arm: str, skill_text: str) -> str:
         return BASELINE_CONDITION
     if arm == "softriplex":
         return BASELINE_CONDITION + "\n\n---\n\n" + skill_text.strip() + "\n\n---\n\n" + SOFTRIPLEX_SINGLE_ADDENDUM
-    if arm == "softriplex-swarm":
+    if arm in ("softriplex-swarm", "softriplex-swarm-xfam"):
         return BASELINE_CONDITION + "\n\n---\n\n" + skill_text.strip() + "\n\n---\n\n" + SOFTRIPLEX_SWARM_BUILDER_ADDENDUM
     raise ValueError(f"Unknown arm: {arm}")
 
@@ -432,6 +460,19 @@ def run_bwrap_pi(
         return -1, True, so, se
 
 
+def has_blocking_findings(raw_text: str) -> bool:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = "\n".join(cleaned.splitlines()[1:])
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+    try:
+        arr = json.loads(cleaned)
+        return isinstance(arr, list) and any(isinstance(x, dict) and x.get("blocking") is True for x in arr)
+    except Exception:
+        return False
+
+
 def execute_single_job(out_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
     run_dir = out_dir / "runs" / job["run_id"]
     meta_file = run_dir / "meta.json"
@@ -452,7 +493,7 @@ def execute_single_job(out_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
     stage_details: dict[str, Any] = {}
 
     try:
-        if job["arm"] != "softriplex-swarm":
+        if job["arm"] not in ("softriplex-swarm", "softriplex-swarm-xfam"):
             rc, timed_out, so, se = run_bwrap_pi(ws, sess, agent, cond_file, job, TASK_PROMPT, job["timeout_s"])
             (run_dir / "stdout.jsonl").write_text(so, encoding="utf-8")
             (run_dir / "stderr.txt").write_text(se, encoding="utf-8")
@@ -479,12 +520,19 @@ def execute_single_job(out_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
             rev_cond = run_dir / "reviewer_cond.md"
             rev_cond.write_text(REVIEWER_BAR, encoding="utf-8")
 
-            def run_one_reviewer(lens_tuple: tuple[str, str, str]) -> tuple[str, str, int, bool]:
+            def reviewer_job_for(lid: str) -> dict[str, Any]:
+                if job["arm"] == "softriplex-swarm-xfam" and lid in ("L1", "L4"):
+                    p_prov, p_mod, p_think = XFAM_PARTNER_MAP.get(job["family"], (job["provider"], job["model"], job["thinking"]))
+                    return {**job, "provider": p_prov, "model": p_mod, "thinking": p_think}
+                return job
+
+            def run_one_reviewer(lens_tuple: tuple[str, str, str]) -> tuple[str, str, int, bool, str]:
                 lid, lrole, ldesc = lens_tuple
                 r_sess = sess / f"reviewer_{lid}"
                 r_sess.mkdir(exist_ok=True)
                 r_agent = run_dir / f"agent_rev_{lid}"
                 prepare_isolated_agent_dir(r_agent)
+                rjob = reviewer_job_for(lid)
                 r_prompt = (
                     f"You are independent read-only specialist {lid} ({lrole}). Edit nothing.\n"
                     f"Assigned lens: {ldesc}\n"
@@ -497,21 +545,21 @@ def execute_single_job(out_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
                 )
                 try:
                     r_rc, r_to, r_so, r_se = run_bwrap_pi(
-                        ws, r_sess, r_agent, rev_cond, job, r_prompt,
-                        timeout_s=min(300, job["timeout_s"]),
+                        ws, r_sess, r_agent, rev_cond, rjob, r_prompt,
+                        timeout_s=min(240, job["timeout_s"]),
                         workspace_ro=True,
                         tools_allow="read,grep,find,ls",
                     )
                     (run_dir / f"rev_{lid}.stdout.jsonl").write_text(r_so, encoding="utf-8")
                     (run_dir / f"rev_{lid}.stderr.txt").write_text(r_se, encoding="utf-8")
-                    return lid, extract_final_assistant_text(r_so), r_rc, r_to
+                    return lid, extract_final_assistant_text(r_so), r_rc, r_to, f"{rjob['provider']}/{rjob['model']}"
                 finally:
                     shutil.rmtree(r_agent, ignore_errors=True)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as rpool:
-                for lid, rtext, r_rc, r_to in rpool.map(run_one_reviewer, SWARM_LENSES):
+                for lid, rtext, r_rc, r_to, rmod in rpool.map(run_one_reviewer, SWARM_LENSES):
                     swarm_reports[lid] = rtext
-                    stage_details[f"reviewer_{lid}"] = {"rc": r_rc, "timed_out": r_to, "chars": len(rtext)}
+                    stage_details[f"reviewer_{lid}"] = {"rc": r_rc, "timed_out": r_to, "chars": len(rtext), "model": rmod}
 
             (ws / "swarm-findings.json").write_text(json.dumps(swarm_reports, indent=2) + "\n", encoding="utf-8")
 
@@ -524,6 +572,64 @@ def execute_single_job(out_dir: Path, job: dict[str, Any]) -> dict[str, Any]:
             (run_dir / "repair.stdout.jsonl").write_text(rep_so, encoding="utf-8")
             (run_dir / "repair.stderr.txt").write_text(rep_se, encoding="utf-8")
             stage_details["repair"] = {"rc": rc, "timed_out": timed_out}
+
+            # Stage 3.4: Diff-scoped post-repair re-check (L1 + L4 on repair diff + updated Stage-0)
+            s0_post = subprocess.run(["make", "test"], cwd=ws, capture_output=True, text=True, timeout=60)
+            (ws / "stage0-report.txt").write_text(
+                f"post-repair make test rc={s0_post.returncode}\n{s0_post.stdout}\n{s0_post.stderr}", encoding="utf-8"
+            )
+            diff_res = subprocess.run(
+                ["diff", "-u", "-r", "-x", "build", "-x", "swarm-findings.json", "-x", "stage0-report.txt",
+                 str(run_dir / "ws_pre_swarm"), str(ws)],
+                capture_output=True, text=True, timeout=20,
+            )
+            (ws / "repair.diff").write_text(diff_res.stdout[:60000], encoding="utf-8")
+
+            recheck_reports: dict[str, str] = {}
+            def run_rechecker(lid: str) -> tuple[str, str, int, bool]:
+                rc_sess = sess / f"recheck_{lid}"
+                rc_sess.mkdir(exist_ok=True)
+                rc_agent = run_dir / f"agent_recheck_{lid}"
+                prepare_isolated_agent_dir(rc_agent)
+                rjob = reviewer_job_for(lid)
+                rc_prompt = (
+                    f"You are Stage 3.4 diff-scoped read-only re-checker ({lid}). Edit nothing.\n"
+                    "Read `/workspace/repair.diff`, `/workspace/attack-ledger.md`, `/workspace/stage0-report.txt`, "
+                    "`/workspace/SPEC.md`, and affected files under `/workspace/src/` and `/workspace/tests/`.\n"
+                    "Check ONLY for: (1) regressions introduced by the repair (such as over-tightened validators rejecting "
+                    "valid inputs, rollback/latching regressions, or broken invariants), (2) blocking findings left unfixed, "
+                    "or (3) silent weakening of CONTRACT.md or tests.\n"
+                    'Return ONLY a strict JSON array: [{"id":"RC-01","severity":"high|medium|low","blocking":true,'
+                    '"location":"file:line","trigger":"...","consequence":"...","evidence":"...","suggested_fix":"..."}]. '
+                    "Return `[]` if the repair is clean."
+                )
+                try:
+                    c_rc, c_to, c_so, c_se = run_bwrap_pi(
+                        ws, rc_sess, rc_agent, rev_cond, rjob, rc_prompt,
+                        timeout_s=min(180, job["timeout_s"]),
+                        workspace_ro=True,
+                        tools_allow="read,grep,find,ls",
+                    )
+                    (run_dir / f"recheck_{lid}.stdout.jsonl").write_text(c_so, encoding="utf-8")
+                    return lid, extract_final_assistant_text(c_so), c_rc, c_to
+                finally:
+                    shutil.rmtree(rc_agent, ignore_errors=True)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as cpool:
+                for lid, rtext, c_rc, c_to in cpool.map(run_rechecker, ("L1", "L4")):
+                    recheck_reports[lid] = rtext
+                    stage_details[f"recheck_{lid}"] = {"rc": c_rc, "timed_out": c_to, "blocking": has_blocking_findings(rtext)}
+
+            (ws / "recheck-findings.json").write_text(json.dumps(recheck_reports, indent=2) + "\n", encoding="utf-8")
+            if any(has_blocking_findings(v) for v in recheck_reports.values()):
+                fix2_sess = sess / "repair_round2"
+                fix2_sess.mkdir(exist_ok=True)
+                rc, timed_out, f2_so, f2_se = run_bwrap_pi(
+                    ws, fix2_sess, agent, cond_file, job, RECHECK_FIX_PROMPT, min(300, job["timeout_s"])
+                )
+                (run_dir / "repair_round2.stdout.jsonl").write_text(f2_so, encoding="utf-8")
+                (run_dir / "repair_round2.stderr.txt").write_text(f2_se, encoding="utf-8")
+                stage_details["repair_round2"] = {"rc": rc, "timed_out": timed_out}
     finally:
         shutil.rmtree(agent, ignore_errors=True)
 
@@ -582,7 +688,7 @@ def cmd_canary(args: argparse.Namespace) -> int:
             )
             pi_cmd = [
                 "pi", "-p",
-                "--provider", "github-copilot",
+                "--provider", "openai-codex",
                 "--model", "gpt-6.1-terra",
                 "--thinking", "low",
                 "-nc", "-ne", "-ns", "-np", "--no-mcp", "--no-themes",
@@ -643,7 +749,7 @@ def cmd_freeze(args: argparse.Namespace) -> int:
                         "family": mod["family"],
                         "arm": arm,
                         "rep": rep,
-                        "thinking": args.thinking,
+                        "thinking": mod.get("thinking", args.thinking) if args.thinking == "auto" else args.thinking,
                         "timeout_s": args.timeout,
                     })
 
@@ -761,10 +867,10 @@ def cmd_score(args: argparse.Namespace) -> int:
             perfect = sum(1 for r in sub if r["score"]["passed"] == r["score"]["total_checks"])
             avg_dur = (sum(r["duration_s"] for r in sub) / len(sub)) if sub else 0.0
             pre_info = ""
-            if arm == "softriplex-swarm" and sub and all(r["pre_swarm_score"] for r in sub):
+            if arm in ("softriplex-swarm", "softriplex-swarm-xfam") and sub and all(r["pre_swarm_score"] for r in sub):
                 pre_tot = sum(r["pre_swarm_score"]["passed"] for r in sub)
-                pre_info = f" (pre_swarm={pre_tot:2d}/{tot_checks} -> +{tot_pass - pre_tot})"
-            print(f"  {arm:16s}: checks={tot_pass:2d}/{tot_checks}{pre_info} perfect={perfect}/{len(sub)} avg_dur={avg_dur:.1f}s")
+                pre_info = f" (pre_swarm={pre_tot:2d}/{tot_checks} -> {tot_pass - pre_tot:+d})"
+            print(f"  {arm:22s}: checks={tot_pass:2d}/{tot_checks}{pre_info} perfect={perfect}/{len(sub)} avg_dur={avg_dur:.1f}s")
     return 0
 
 
