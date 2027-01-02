@@ -1,0 +1,15 @@
+name: softriplex
+description: >-
+  Build and adversarially verify one high-leverage, invariant-dense software
+  unit using three non-isomorphic strands (compact CONTRACT.md, CI-executable
+  formal spec/oracle/dual-tests, and production code), a mandatory zero-token
+  Stage-0 mechanical gate (strict warnings, sanitizers, dual-tests, boundary
+  invariant oracles, conditional independent mutation review), and an
+  orthogonal read-only review swarm (3-4 lenses, cross-family when available)
+  with paired-test, diff-rechecked repair.
+  TRIGGER when designing, implementing, or rewriting a state machine,
+  reconciliation controller, parser/codec, wire or migration protocol,
+  consensus/recovery path, or security boundary where subtle defects are
+  costly. SKIP for ordinary CRUD, UI wiring, glue code, one-off scripts, minor
+  bug fixes, or codebase-wide cleanup (use code-quality-review). Grants no
+  merge, push, deploy, or owner-decision authority.
