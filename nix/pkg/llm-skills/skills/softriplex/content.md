@@ -6,9 +6,10 @@ behavioral contract, a CI-executable formal specification, and production code
 orthogonal specialist review swarm.
 
 Nothing here grants merge, push, deploy, or owner-decision authority. Marks
-such as `[one pilot]` indicate observations from a single dogfood run (a C++23
-Raft node with POSIX WAL and loopback TCP transport) rather than cross-model
-proof.
+such as `[one pilot]` indicate observations from the initial dogfood run (a
+C++23 Raft node with POSIX WAL and loopback TCP transport); `[pilot v1-v2]`
+marks observations from the 3-model, 5-problem, 36-run behavioral pilot recorded
+in `scripts/softriplex-pilot/README.md`.
 
 ## 0. When to Use, When to Skip, and Sibling Boundaries
 
@@ -19,6 +20,9 @@ primitives, migration protocols, and security/policy boundaries.
 
 **Skip** for ordinary CRUD, UI wiring, glue code, one-off scripts, minor bug
 fixes with an obvious reproduction, or post-hoc codebase simplification.
+Softriplex adds material latency and token cost (~1.5–2× single-agent,
+~2.5–3× with a 4-lens swarm `[pilot v1-v2]`), so apply it only where the
+defect cost justifies the verification budget.
 
 **Compose with, do not duplicate:**
 
@@ -102,9 +106,15 @@ three independent levels of formality:
      Enforce per-run non-vacuity and fail fast on unknown event kinds.
 3. **Strand 3 — Clean Production Implementation:**
    - Wired behind Strand 2 interfaces; explicit error values at boundaries;
-     fail fast on violated internal invariants; transactional rollback (or
-     explicit fault latching) when persistence fails mid-transition; zero
-     `if (test)` branches or ambient globals.
+     fail fast on violated internal invariants; zero `if (test)` branches or
+     ambient globals.
+   - **Persistence-failure policy (`[pilot v1-v2]`):** When persistence fails
+     mid-transition and the storage seam provides rollback/discard semantics,
+     roll back cleanly to the last durable state so retries succeed; latch the
+     unit as permanently faulted only when rollback itself fails or durability
+     state is genuinely indeterminate. Pin recovery vs. fault-latching policy
+     in Phase 1–2 — do not unilaterally switch a recoverable unit to permanent
+     fault latching during review.
 
 ### Stage 3.2 — Stage-0 Zero-Token Mechanical Gate (Mandatory Before Swarm)
 
@@ -143,7 +153,10 @@ Run every automated check and capture the exact machine output in
 ### Stage 3.3 — Orthogonal 4-Specialist Read-Only Review Swarm
 
 Launch **4 parallel read-only reviewers** against `CONTRACT.md`, Strand 2, and
-Strand 3. Include in every brief:
+Strand 3. (If subagents are unavailable, run the four lenses sequentially in
+one session as a degraded fallback and label `attack-ledger.md` explicitly as
+non-independent self-review, not a swarm `[pilot v1-v2]`.) Include in every
+brief:
 1. The operating manual's `Reviewer defaults` bar (concrete trigger +
    consequence; no style preferences or cosmetic nits; empty array is valid).
 2. A **`Decided, not a finding`** block stating explicit non-goals, Stage-0
@@ -177,9 +190,11 @@ Each reviewer returns a strict JSON array:
    gate (including sanitizer + oracle runs and affected/new mutation entries).
    Launch targeted read-only re-checkers on the repair diff — including **L4**
    fed the `git diff` of Strand 1 and Strand 2 — to confirm repairs closed the
-   defects without introducing regressions (repairs frequently introduce edge
-   bugs such as buffer-stranding or starvation `[one pilot]`) or silent spec
-   erosion.
+   defects without introducing regressions or silent spec erosion. Un-rechecked
+   repairs frequently introduce regressions (e.g., buffer-stranding `[one pilot]`
+   or over-tightened input validators rejecting valid boundary replies
+   `[pilot v1-v2]`); pair every newly tightened rejection check with a positive
+   acceptance test for adjacent valid inputs.
 4. **Capped rounds & exit:** At most **2 repair loops**. If blocking findings
    do not converge, apply the operating manual's exit rule (narrow/remove the
    offending surface, split off the problematic part, or escalate to the owner)
